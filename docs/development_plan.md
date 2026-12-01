@@ -3772,6 +3772,47 @@ Track MS 确立**零存量污染、零 `BASE_VERSION = 2.0.0` 变更、零 58 �
 
 ---
 
+### 2.39 2026-11-30 成本锚 `fill`/`reference` 切换与 `--execution-price next_open` 下的 Rule 9 消融（`CA1`，共 1 项 = 0 `[x]` + 1 `[ ]`）
+
+> **编号与 Rule 8 交叉对照说明（2026-11-30 登记，只追加、零生产代码改动、零配置改动）**：
+> 编号取新族 `CA`（`CA` = Cost Anchor），与既有 `L2.*`、`M*`、`MS*`、`NV*`、`LV*`、`AT*`、`HY*`、
+> `W*`、`S*`、`D*`、`R*`、`C*`、`WU*`、`WV*`、`ZR*`、`CQ*`、`AF*`、`CL*`、`PT*`、`VT*`、`TV*`、`ML*`
+> 族**零碰撞、不重编号**。登记前已执行
+> `grep -n -E '\bCA[0-9]+\b' docs/development_plan.md docs/development_plan_archive.md docs/version.md`，
+> 返回空（退出码 `1`，三份文档零命中），确认 `CA1` 为净新增编号。
+>
+> **Rule 8 交叉引用（已完成项与负结果对照）**：
+> - `CL1`（§2.34，`data_load_telemetry` 与回测只读缓存，`[x]`）：覆盖的是**数据装载**口径与只读缓存隔离，
+>   从不覆盖「成本锚 = 哪一天的哪个价格」。本项与 `CL1` 正交，不重复。
+> - `TV1`（§2.37，`[x]` 负结果闭环）：为宏观推力层绕过前置 VETO 门禁的 Rule 9 NO-GO 先例，
+>   与本项共用「只读实证 → 依判据裁决 → 不达门槛则零改动」的纪律，但研究对象完全不同。
+> - 本轮刚落的 parity 修复（Rule 11）：回测与 live 两侧共用同一成本基准语义，
+>   本项即在其之上做两臂裁决，不是新提案。
+> - 交叉核对结论：既有 `CL*` 族只覆盖数据加载链路，**从不覆盖成本锚**；
+>   `docs/development_plan.md` / `docs/development_plan_archive.md` / `docs/version.md`
+>   对 `cost_anchor` 的既有留痕仅为接线实现（默认 `fill`），无任何消融任务登记，故为净新增。
+>
+> **背景与实验有效性前提（关键）**：
+> 回测的 `entry_price` 原先被硬绑在决策日收盘价
+> （`common/position_policy.py:1323` 与 `:1373` 的 `st.entry_price = ctx.price`）。
+> 在 `--execution-price close`（默认）下，成本锚 = 实际成交价 = 当日收盘价，
+> 于是 `fill` 与 `reference` 两臂**按构造相同**，任何在此模式下的对比都必然零差分。
+> 因此本消融**只能**在 `--execution-price next_open`（或 `next_vwap`）下进行；
+> `close` 模式的结论固定为「实验无效」，**不得**据此判定该切换无害（Rule 10）。
+
+| 任务编号 | 状态 | 任务名称 | 涉及核心文件与符号 | 核心交付内容与验收标准 | 配套离线单测 | 规模 | 前置依赖 |
+| :--- | :---: | :--- | :--- | :--- | :--- | :---: | :--- |
+| **`CA1`** | `[ ]` | `--cost-anchor` 两臂（`fill` vs `reference`）在 `next_open` 执行价下的 Rule 9 消融与默认值裁决<br>（Tier P2，优先级 **中**，2026-11-30 立项，本轮 parity 修复衍生） | `common/allocation_backtester.py`（`cost_anchor`、`build_entry_anchor_prices`、`COST_ANCHOR_MODES`、`entry_anchor_source`）<br>`common/position_lifecycle.py`（`entry_anchor_prices`）<br>`backtester/run_backtest.py`（`--cost-anchor`，默认 `fill`）<br>`scripts/run_live_strategy.py`（`--use-operator-cost-basis`，默认 OFF）<br>单测：`backtester/tests/test_cost_anchor.py` | 1. **执行价前提**：只在 `--execution-price next_open`（或 `next_vwap`）下跑；`close` 模式下两臂按构造相同，结论固定为「实验无效」，<br>不得据此判定无害，也不得写入任何结论性表述；<br>2. **阈值先写死（开工前固定，跑后不许回调）**：通过 = ΔSharpe ≥ 0 **且** MaxDD 不劣化超过 1pp **且** 年化换手增幅 ≤ 20% **且** 硬止损次数不为 0（若为 0 视为样本未触达，判「无结论」）；<br>退化 = 任一指标越过上述界；无结论 = 两臂产出的 `walkforward_report.csv` / `_rebalances.csv` sha256 相同；<br>3. **样本规模**：折数 ≥ 18、标的池 ≥ 20（若实际 N 不同，须在报告中明确写出实际采用的 N 与统计功效说明）；<br>4. **Rule 10 判别性探针**：逐笔开仓记录 `entry_anchor_price`（`reference` 臂的 100 基准 vs 实际成交价）与 `loss_pct`；<br>必须列出至少一个「换锚后会触发硬止损 / 不会触发硬止损」的具名标的，并给出两侧数值；<br>5. **Rule 11 parity**：回测 `fill` 臂 == live `--use-operator-cost-basis`，回测 `reference` 臂 == live 默认，逐位一致（`< 1e-12`）；<br>6. **Rule 13**：先 `--smoke`（1–2 折、少量标的，同一 `main()` 通路）跑通再全量，产物隔离到 `/tmp/opencode/`，不得覆盖既有报告；<br>7. **裁决产出**：给出「翻默认 / 保持 OFF / 无结论」三选一的结论与完整依据，并同步追加 `docs/version.md` 留痕。 | `backtester/tests/test_cost_anchor.py`（两臂锚价构造、`entry_anchor_source` 透传、`close` 模式零差分、live parity 逐位一致；100% 离线合成夹具） | **M** | `CL1`（已闭环）、本轮 `--cost-anchor` 接线（已落地，默认 `fill`） |
+
+> **（2026-11-30 已有机制证明，非绩效结论）**：
+> 11-30 那次 live 重放已实测到换锚的机制差异：`601919` 的持仓收益率从 `+5.10%` 翻到 `-2.645%`，
+> `601728` 从 `-0.87%` 变为 `+33.97%`；但同一重放的 29 列订单票据**逐行无差异**，
+> 且 `601919` 距 `-8%` 硬止损线尚余 `5.35pp`（`-2.645%` → `-8%`）。
+> 该证据只证明「锚价切换确实改变了 `loss_pct`」，**探针命中 ≠ 阈值跨越**，
+> 不得当作 Rule 9 结论，也不构成把默认值翻为 `reference` 的依据 —— 裁决仍须由 `CA1` 的两臂 18 折消融给出。
+
+---
+
 ## 三、 六级主优先级执行路线图与并行波次编排（`Tier P0` $\to$ `Tier P5`）
 
 ```mermaid
