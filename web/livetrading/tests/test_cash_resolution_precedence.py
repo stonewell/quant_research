@@ -386,7 +386,7 @@ def test_run_completion_writes_the_engine_mark_back_into_the_nav_box():
     assert "applyRunResultTimebase(bundle);" in _extract_js_function(src, "renderRunBundle")
     deploy = _extract_js_function(src, "refreshHoldingsAfterDeploy")
     assert "applyRunResultTimebase(data);" in deploy
-    assert deploy.find("applyRunResultTimebase(data);") < deploy.find("renderHoldingsTable(state.holdings)"), (
+    assert deploy.find("applyRunResultTimebase(data);") < deploy.find("renderHoldingsTable(state.holdings,"), (
         "the timebase must be bound BEFORE the table is repainted, or the first recalc is stale"
     )
 

@@ -4,12 +4,15 @@ Provides REST APIs for live quantitative trading operations, dynamic path config
 custom universe management, interactive holdings, daily archival, and responsive UI serving.
 """
 
+import math
 import os
 from typing import Any, Dict, List, Optional
 
 from fastapi import FastAPI, HTTPException, Query, Request, Response
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, PlainTextResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import Field
 from starlette.concurrency import run_in_threadpool
@@ -27,7 +30,16 @@ try:
         RunResponse,
         SettingsModel,
     )
-    from .storage import StorageManager, UnconfirmedPlanBookSaveError
+    from .storage import (
+        ENTRY_COST_BASIS_SOURCE_FIELD,
+        ENTRY_COST_BASIS_SOURCE_OPERATOR_FILL,
+        ENTRY_PRICE_APPROX_FIELD,
+        ENTRY_PRICE_REFERENCE_FIELD,
+        ENTRY_PRICES_FIELD,
+        ENTRY_PRICES_SOURCE_DATE_FIELD,
+        StorageManager,
+        UnconfirmedPlanBookSaveError,
+    )
 except (ImportError, ValueError):
     from execution_service import ExecutionService, normalize_intraday_publish_after
     from models import (
@@ -41,7 +53,16 @@ except (ImportError, ValueError):
         RunResponse,
         SettingsModel,
     )
-    from storage import StorageManager, UnconfirmedPlanBookSaveError
+    from storage import (
+        ENTRY_COST_BASIS_SOURCE_FIELD,
+        ENTRY_COST_BASIS_SOURCE_OPERATOR_FILL,
+        ENTRY_PRICE_APPROX_FIELD,
+        ENTRY_PRICE_REFERENCE_FIELD,
+        ENTRY_PRICES_FIELD,
+        ENTRY_PRICES_SOURCE_DATE_FIELD,
+        StorageManager,
+        UnconfirmedPlanBookSaveError,
+    )
 
 
 #: (D8, 2026-11-11) Version-metadata fields an `account_state.json` carries. They are
@@ -81,6 +102,17 @@ class HoldingsSaveRequest(HoldingsUpdateModel):
     )
 
 
+def _json_safe(value: Any) -> Any:
+    """Recursively replace non-finite floats so a JSON response can always be encoded."""
+    if isinstance(value, float) and not math.isfinite(value):
+        return str(value)
+    if isinstance(value, dict):
+        return {key: _json_safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(item) for item in value]
+    return value
+
+
 def create_app(storage: Optional[StorageManager] = None) -> FastAPI:
     """Application factory for FastAPI live trading web app."""
     if storage is None:
@@ -106,15 +138,45 @@ def create_app(storage: Optional[StorageManager] = None) -> FastAPI:
     @app.middleware("http")
     async def add_no_cache_headers(request, call_next):
         response = await call_next(request)
-        if request.url.path.startswith("/api/"):
+        path = request.url.path
+        if path.startswith("/api/"):
             response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
             response.headers["Pragma"] = "no-cache"
             response.headers["Expires"] = "0"
+        elif path in ("/", "/static/index.html") or (
+            path.endswith(".html") and "text/html" in request.headers.get("accept", "").lower()
+        ):
+            # (CACHE, 2026-12-01) The HTML shell must NEVER be cached: it names the exact
+            # js/css build via the `?v=` query string, so a stale copy re-points the browser
+            # at the previous build.  That mixed pair ("new app.js + old index.html") is what
+            # painted the weighted-cost input under the 市值 header on the operator's screen.
+            response.headers["Cache-Control"] = "no-store"
+            response.headers["Pragma"] = "no-cache"
+            response.headers["Expires"] = "0"
+        elif path.startswith("/static/"):
+            # Versioned js/css may be cached forever: `?v=<date>` in index.html changes the
+            # URL whenever they change, so a new build is a new cache key.
+            response.headers.setdefault("Cache-Control", "public, max-age=31536000, immutable")
         return response
 
     # Attach storage and service to app state for testability and route access
     app.state.storage = storage
     app.state.execution_service = execution_service
+
+    @app.exception_handler(RequestValidationError)
+    async def _request_validation_error_handler(request: Request, exc: RequestValidationError):
+        """Return the standard 422 `{"detail": [...]}` shape, JSON-safe.
+
+        WHY THIS EXISTS (Phase A, 2026-11-30): the `entry_prices` validator must reject a
+        non-finite float (`NaN` / `Infinity`) with 422 -- but pydantic echoes the offending
+        value back in `errors()[*]["input"]`, and the DEFAULT handler serialises that echo
+        with `allow_nan=False`, which raises while BUILDING the error response.  A real
+        client that posts `NaN` would therefore see a server error instead of a validation
+        refusal.  Non-finite floats are stringified here; every other value (and the shape
+        of the body) is untouched.
+        """
+        content = {"detail": _json_safe(jsonable_encoder(exc.errors()))}
+        return JSONResponse(status_code=422, content=content)
 
     # --------------------------------------------------------------------------
     # API Routes: Configuration & Settings
@@ -174,7 +236,48 @@ def create_app(storage: Optional[StorageManager] = None) -> FastAPI:
         strategy_key: Optional[str] = Query(None, alias="strategy"),
         universe_key: Optional[str] = Query(None, alias="universe"),
     ) -> Dict[str, Any]:
-        return storage.get_holdings(date_str, strategy_key=strategy_key, universe_key=universe_key)
+        book = storage.get_holdings(date_str, strategy_key=strategy_key, universe_key=universe_key)
+        # (Phase A, 2026-11-30) ADDITIVE fill-back only: when this session's manual-save
+        # sidecar carries the operator's weighted cost basis, return it as an extra key so
+        # the holdings panel can repaint the 加权成交价 column.  ABSENT when there is no
+        # sidecar entry -- not `{}` -- so `GET /api/holdings` keeps its historical
+        # `{symbol: shares}` shape byte-for-byte for every archive that predates this field.
+        #
+        # (Phase A carry-over, 2026-11-30) The value may be carried over from an EARLIER
+        # session (a deploy never writes `operator_holdings.json`, so the next trading day
+        # starts without one).  `entry_prices_source_date` names the day the winning sidecar
+        # was actually written on, so a carried Tuesday number can never be read as "typed
+        # today".  It is returned NEXT TO the map, never inside it.
+        #
+        # (2026-12-01, state-inheritance contract) `resolve_entry_cost_basis` is the single
+        # reader: same-session sidecar -> INHERITED from the previous round's
+        # `account_state.entry_cost_basis` (unbounded -- an unchanged basis must not change)
+        # -> bounded sidecar backfill, and a liquidated / re-opened position is filtered out.
+        # `entry_cost_basis_source` is attached ONLY when it has something to disclose: a
+        # same-session `operator_fill` basis keeps this route's historical three-key shape
+        # (pinned by `test_holdings_entry_prices.py`), while an inherited value says so.
+        resolved = storage.resolve_entry_cost_basis(
+            date_str, strategy_key=strategy_key, universe_key=universe_key
+        )
+        entry_prices = resolved.get(ENTRY_PRICES_FIELD)
+        entry_prices_source_date = resolved.get(ENTRY_PRICES_SOURCE_DATE_FIELD)
+        if entry_prices and isinstance(book, dict):
+            book = dict(book)
+            book[ENTRY_PRICES_FIELD] = entry_prices
+            if entry_prices_source_date:
+                book[ENTRY_PRICES_SOURCE_DATE_FIELD] = entry_prices_source_date
+            basis_source = resolved.get(ENTRY_COST_BASIS_SOURCE_FIELD)
+            if basis_source and basis_source != ENTRY_COST_BASIS_SOURCE_OPERATOR_FILL:
+                book[ENTRY_COST_BASIS_SOURCE_FIELD] = basis_source
+            # DISCLOSED APPROXIMATION: a position opened in this round has no operator cost,
+            # so the panel gets the engine reference price SEPARATELY (never inside
+            # `entry_prices`) and can label it instead of pretending it was filled in.
+            if resolved.get(ENTRY_PRICE_REFERENCE_FIELD):
+                book[ENTRY_PRICE_APPROX_FIELD] = True
+                book[ENTRY_PRICE_REFERENCE_FIELD] = dict(
+                    resolved[ENTRY_PRICE_REFERENCE_FIELD]
+                )
+        return book
 
     @app.post("/api/holdings", summary="Save current holdings")
     async def save_holdings(payload: HoldingsSaveRequest) -> Dict[str, Any]:
@@ -190,6 +293,7 @@ def create_app(storage: Optional[StorageManager] = None) -> FastAPI:
                 strategy_key=payload.strategy_key,
                 universe_key=payload.universe_key,
                 confirm_plan_book=payload.confirm_plan_book,
+                entry_prices=payload.entry_prices,
             )
         except UnconfirmedPlanBookSaveError as exc:
             raise HTTPException(status_code=409, detail=str(exc))
@@ -382,6 +486,11 @@ def create_app(storage: Optional[StorageManager] = None) -> FastAPI:
                 # (P1-1, 2026-11-12) Explicit forward (see above): dropping it would make
                 # the deploy judge a different 5m publication window than the gate.
                 intraday_publish_after=publish_after,
+                # (Phase B, 2026-11-30) Explicit forward (same silent-drop hazard):
+                # `RunDeployRequest.use_operator_cost_basis` now defaults to False (Rule 9
+                # revert), so omitting it here would keep the service's `False` default and
+                # silently ignore a TICKED checkbox -- i.e. the checkbox would be cosmetic.
+                use_operator_cost_basis=payload.use_operator_cost_basis,
             )
         except Exception as exc:
             raise HTTPException(status_code=500, detail=str(exc))

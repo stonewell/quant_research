@@ -55,13 +55,24 @@ that the run directory really is keyed by the valuation session it writes into
 
 import json
 import logging
+import math
 import os
 import re
 import subprocess
 import sys
 import time
-from datetime import datetime, timezone
-from typing import Any, Dict, FrozenSet, List, Mapping, Optional, Sequence, Tuple
+from datetime import date, datetime, timezone
+from typing import (
+    Any,
+    Dict,
+    FrozenSet,
+    Iterable,
+    List,
+    Mapping,
+    Optional,
+    Sequence,
+    Tuple,
+)
 
 import pandas as pd
 
@@ -82,6 +93,15 @@ except ImportError:
 
 try:
     from .storage import (
+        ENTRY_COST_BASIS_FIELD,
+        ENTRY_COST_BASIS_SOURCE_DATE_FIELD,
+        ENTRY_COST_BASIS_SOURCE_FIELD,
+        ENTRY_COST_BASIS_SOURCE_OPERATOR_FILL,
+        ENTRY_PRICE_APPROX_FIELD,
+        ENTRY_PRICE_REFERENCE_FIELD,
+        ENTRY_PRICES_FIELD,
+        ENTRY_PRICES_INPUT_AT_FIELD,
+        ENTRY_PRICES_SOURCE_DATE_FIELD,
         PHANTOM_REFERENCE_ENTRY,
         HoldingsInputMismatchError,
         LiveSeedBookMissingError,
@@ -99,6 +119,15 @@ try:
     )
 except (ImportError, ValueError):
     from storage import (
+        ENTRY_COST_BASIS_FIELD,
+        ENTRY_COST_BASIS_SOURCE_DATE_FIELD,
+        ENTRY_COST_BASIS_SOURCE_FIELD,
+        ENTRY_COST_BASIS_SOURCE_OPERATOR_FILL,
+        ENTRY_PRICE_APPROX_FIELD,
+        ENTRY_PRICE_REFERENCE_FIELD,
+        ENTRY_PRICES_FIELD,
+        ENTRY_PRICES_INPUT_AT_FIELD,
+        ENTRY_PRICES_SOURCE_DATE_FIELD,
         PHANTOM_REFERENCE_ENTRY,
         HoldingsInputMismatchError,
         LiveSeedBookMissingError,
@@ -715,6 +744,20 @@ CASH_AS_OF_SOURCE_MISSING = "missing"
 #: unchanged), and the operator should see that before the order ticket is built. The
 #: archive decides nothing on it.
 CASH_AS_OF_WARNING_IDENTICAL = "identical_to_previous_round_residual"
+
+# --------------------------------------------------------------------------- #
+# (D6', 2026-11-30) Cost-basis HEALTH CHECK thresholds -- warn-only, read-only
+# --------------------------------------------------------------------------- #
+#: Relative distance between the operator's weighted cost and the latest close at which
+#: `cost_basis_outlier` is reported. WARN-ONLY: nothing is re-sized or re-baselined off it.
+COST_BASIS_OUTLIER_THRESHOLD = 0.40
+#: Relative difference (%) under which a previous `entry_prices` reference and this round's
+#: `entry_cost_basis` are "the same basis" (percentage rounding must not read as a switch).
+COST_BASIS_RESET_THRESHOLD_PCT = 0.1
+#: Degradation reasons inside the health blocks. `checked=False` + one of these says
+#: "this could not be measured", which must never be read as "measured and clean".
+COST_BASIS_UNCHECKED_PRICE = "price_unavailable"
+COST_BASIS_UNCHECKED_DATE = "date_unavailable"
 
 #: Machine-readable failure classes.  They are written into `nav_warnings` (prefixed as
 #: `reason=<class>: ...`) and into the refusal text, so the two failure families below can
@@ -2034,6 +2077,679 @@ class ExecutionService:
             return
         if created_for_today:
             self._assert_seeded_state_version(account_state_file, version_triple, val_date)
+
+    # ------------------------------------------------------------------
+    # (Phase A, 2026-11-30) Operator entry cost basis -- PROVENANCE ONLY
+    # ------------------------------------------------------------------
+    # The operator's hand-maintained WEIGHTED cost (元/股) arrives in the
+    # `operator_holdings.json` sidecar.  This records it beside the engine's own
+    # `account_state.entry_prices` as `entry_cost_basis` + its source label.
+    #
+    # CONTRACT (Phase A): not a decision input.  It must not overwrite `entry_prices`,
+    # `lifecycle_states[*].entry_price`, any action, weight or share count.  That wiring is
+    # Phase B and needs its own Rule 9 ablation; until then this block only ADDS two keys.
+    #
+    # (2026-12-01, state-inheritance) The WRITE side reads through the same single reader the
+    # PANEL reads through -- `storage.resolve_entry_cost_basis` -- instead of the sidecar walk
+    # below.  Two readers would drift: a basis inherited from yesterday's `account_state` would
+    # be re-persisted as `operator_fill` (losing the "not typed today" fact) and a full
+    # liquidation would never clear the number (the round seed copies the previous state
+    # verbatim).  `_entry_cost_basis_and_source_from_sidecar` survives only as the low-level
+    # SIDECAR read pinned by the bounded-walk unit tests; no round path calls it.
+    def _entry_cost_basis_from_sidecar(
+        self, run_dir: Optional[str]
+    ) -> Optional[Dict[str, float]]:
+        """This session's operator weighted cost basis, or None (no sidecar / empty)."""
+        prices, _source_date = self._entry_cost_basis_and_source_from_sidecar(run_dir)
+        return prices
+
+    def _entry_cost_basis_and_source_from_sidecar(
+        self, run_dir: Optional[str]
+    ) -> Tuple[Optional[Dict[str, float]], Optional[str]]:
+        """`(prices, source_date)` for this session's operator weighted cost basis.
+
+        (Phase A carry-over, 2026-11-30) `source_date` is the dated directory the winning
+        sidecar lives in and may be EARLIER than this session: a deploy never writes
+        `operator_holdings.json`, so the next trading day has no sidecar of its own and Stage 2
+        carries the last entered basis forward (bounded by
+        `ENTRY_PRICES_BACKFILL_MAX_SESSIONS`).  Callers MUST disclose it in
+        `account_state.entry_cost_basis_source_date` rather than presenting the carried value
+        as if it had been entered today.
+        """
+        try:
+            return self.storage.operator_entry_prices_with_source_for_run_dir(run_dir)
+        except Exception as exc:  # provenance must never block a round
+            logging.warning("[ENTRY COST BASIS] 读取边车失败（忽略）: %s", exc)
+            return None, None
+
+    def _resolve_round_entry_cost_basis(
+        self,
+        val_date: Optional[str],
+        strat_key: Optional[str],
+        univ_key: Optional[str],
+    ) -> Dict[str, Any]:
+        """This round's cost basis, read through the ONE reader `resolve_entry_cost_basis`.
+
+        Precedence (owned by `storage`, never re-implemented here): this session's sidecar ->
+        `prior_state` inheritance (unbounded) -> bounded `sidecar_backfill`.  The returned map
+        is already restricted to symbols this book holds AND the previous book held, so a full
+        liquidation drops the number and a re-entry starts blank -- the reason the round path
+        must NOT filter by hand.
+
+        Returns the resolver's dict unchanged (`entry_prices` = the resolved cost basis,
+        `entry_prices_source_date`, `entry_cost_basis_source`, `entry_price_approx`,
+        `entry_price_reference`).  An empty dict means "could not resolve: disclose nothing".
+        Warn-only: a bookkeeping read must never refuse a round.
+        """
+        try:
+            resolved = self.storage.resolve_entry_cost_basis(
+                val_date, strategy_key=strat_key, universe_key=univ_key
+            )
+        except Exception as exc:  # provenance must never block a round
+            logging.warning("[ENTRY COST BASIS] 解析成本基准失败（忽略）: %s", exc)
+            return {}
+        return resolved if isinstance(resolved, dict) else {}
+
+    @staticmethod
+    def _round_entry_cost_basis_source_date(
+        resolved: Mapping[str, Any],
+    ) -> Optional[str]:
+        """`entry_cost_basis_source_date` to persist, or None for a same-session entry.
+
+        ONLY an inherited / backfilled basis is stamped with the day it was actually typed
+        (`prior_state` / `sidecar_backfill`).  An `operator_fill` value belongs to THIS round,
+        so it must carry no source date at all: the ABSENCE of the key is what distinguishes
+        "typed today" from "carried over" on disk.
+        """
+        source = resolved.get(ENTRY_COST_BASIS_SOURCE_FIELD)
+        if not source or source == ENTRY_COST_BASIS_SOURCE_OPERATOR_FILL:
+            return None
+        source_date = resolved.get(ENTRY_PRICES_SOURCE_DATE_FIELD)
+        return str(source_date) if source_date else None
+
+    @classmethod
+    def _apply_entry_cost_basis_state(
+        cls,
+        state: Dict[str, Any],
+        entry_prices: Optional[Mapping[str, Any]],
+        *,
+        source: Optional[str] = None,
+        source_date: Optional[str] = None,
+        reference: Optional[Mapping[str, Any]] = None,
+    ) -> bool:
+        """Merge ONE resolved cost basis into an `account_state` dict, in place.
+
+        `entry_prices` here is the RESOLVED cost basis (`resolve_entry_cost_basis`'s
+        `entry_prices`), NEVER `account_state.entry_prices`: this method never writes, reads
+        for comparison, or deletes the engine's rolling reference map.  That separation is the
+        whole point of the ledger discipline -- the operator's weighted cost and the engine's
+        reference price must not be able to overwrite each other.
+
+        Keys written:
+          * `entry_cost_basis` -- the merged map;
+          * `entry_cost_basis_source` -- `operator_fill` / `prior_state` / `sidecar_backfill`;
+          * `entry_cost_basis_source_date` -- ONLY when supplied, i.e. only for a basis that did
+            not originate in this round (see `_round_entry_cost_basis_source_date`).
+
+        An EMPTY basis CLEARS all three.  The round seed copies the previous
+        `account_state.json` verbatim (`_seed_round_account_state`), so without the clear a
+        fully liquidated book would keep yesterday's map and present it as still in force.
+
+        `reference` marks the DISCLOSED approximation on each affected symbol's lifecycle
+        state -- `entry_price_approx`, the flag `common/position_lifecycle.py` already
+        persists -- and a symbol that DOES carry a real cost has that stale flag cleared.
+        `entry_price` / `peak_price` are never re-anchored here (Phase A contract).
+
+        Returns True when the dict actually changed, so callers can skip a pointless rewrite.
+        """
+        if not isinstance(state, dict):
+            return False
+        changed = False
+        basis = cls._entry_price_map(entry_prices)
+        if basis:
+            if state.get(ENTRY_COST_BASIS_FIELD) != basis:
+                state[ENTRY_COST_BASIS_FIELD] = basis
+                changed = True
+            resolved_source = (
+                str(source) if source else ENTRY_COST_BASIS_SOURCE_OPERATOR_FILL
+            )
+            if state.get(ENTRY_COST_BASIS_SOURCE_FIELD) != resolved_source:
+                state[ENTRY_COST_BASIS_SOURCE_FIELD] = resolved_source
+                changed = True
+            if source_date:
+                if state.get(ENTRY_COST_BASIS_SOURCE_DATE_FIELD) != str(source_date):
+                    state[ENTRY_COST_BASIS_SOURCE_DATE_FIELD] = str(source_date)
+                    changed = True
+            elif ENTRY_COST_BASIS_SOURCE_DATE_FIELD in state:
+                state.pop(ENTRY_COST_BASIS_SOURCE_DATE_FIELD, None)
+                changed = True
+        else:
+            for key in (
+                ENTRY_COST_BASIS_FIELD,
+                ENTRY_COST_BASIS_SOURCE_FIELD,
+                ENTRY_COST_BASIS_SOURCE_DATE_FIELD,
+            ):
+                if key in state:
+                    state.pop(key, None)
+                    changed = True
+        lifecycle = state.get("lifecycle_states")
+        if isinstance(lifecycle, dict):
+            for symbol in (reference or {}):
+                block = lifecycle.get(str(symbol))
+                if isinstance(block, dict) and block.get(ENTRY_PRICE_APPROX_FIELD) is not True:
+                    block[ENTRY_PRICE_APPROX_FIELD] = True
+                    changed = True
+            for symbol in basis:
+                block = lifecycle.get(str(symbol))
+                if isinstance(block, dict) and block.get(ENTRY_PRICE_APPROX_FIELD):
+                    block[ENTRY_PRICE_APPROX_FIELD] = False
+                    changed = True
+        return changed
+
+    def _install_entry_cost_basis(
+        self,
+        account_state_file: str,
+        entry_prices: Optional[Dict[str, float]],
+        source_date: Optional[str] = None,
+        *,
+        source: Optional[str] = None,
+        reference: Optional[Mapping[str, Any]] = None,
+    ) -> None:
+        """Write this round's RESOLVED cost basis into `account_state.json`, additively.
+
+        Best-effort and NEVER touching `entry_prices`: a missing/unreadable state file simply
+        leaves the ticket's own provenance untouched (the same tolerance `_seed_round_account_state`
+        shows), because a bookkeeping write must not refuse a round.
+
+        `entry_prices` is the RESOLVED basis from `_resolve_round_entry_cost_basis` -- never the
+        engine's reference map.  `source` is the mechanism that produced it and defaults to
+        `operator_fill` for callers that only know the sidecar value.
+
+        `source_date` (Phase A carry-over, 2026-11-30) is the day the cost basis was actually
+        entered.  It is written ONLY when supplied, so a same-session value keeps the exact
+        pre-carry-over key set and every pre-existing assertion stays byte-identical -- the
+        round path enforces that rule by supplying it only for an inherited/backfilled basis
+        (`_round_entry_cost_basis_source_date`).
+
+        An empty basis CLEARS the three keys instead (`_apply_entry_cost_basis_state`), and the
+        file is left untouched when nothing changed.
+        """
+        try:
+            state = self.storage._load_json(account_state_file, default=None)
+            if not isinstance(state, dict):
+                return
+            if not self._apply_entry_cost_basis_state(
+                state,
+                entry_prices,
+                source=source,
+                source_date=source_date,
+                reference=reference,
+            ):
+                return
+            self.storage._save_json(account_state_file, state)
+        except Exception as exc:  # provenance must never block a round
+            logging.warning("[ENTRY COST BASIS] 写入失败（忽略）: %s", exc)
+
+    @staticmethod
+    def _ticket_order_symbols(
+        ticket_records: Optional[Iterable[Any]],
+    ) -> List[str]:
+        """Symbols this round actually ORDERED (BUY / SELL rows), full exits included.
+
+        Third source of the audit's symbol scope: a row that liquidates a position to zero
+        shares is exactly the row whose price reference disappears from the post-round
+        `entry_prices` map (see `_entry_cost_basis_mismatch`), so the ticket itself has to
+        keep it in scope. `HOLD` rows are not orders and are ignored here.
+        """
+        symbols = set()
+        for row in ticket_records or ():
+            if not isinstance(row, Mapping):
+                continue
+            if str(row.get("action") or "").upper() not in ("BUY", "SELL"):
+                continue
+            symbol = str(row.get("symbol") or "").strip()
+            if symbol:
+                symbols.add(symbol)
+        return sorted(symbols)
+
+    @staticmethod
+    def _entry_price_map(raw: Any) -> Dict[str, float]:
+        """`{symbol: price}` from a raw `entry_prices`-shape map, positive finite only."""
+        if not isinstance(raw, Mapping):
+            return {}
+        prices: Dict[str, float] = {}
+        for symbol, value in raw.items():
+            try:
+                numeric = float(value)
+            except (TypeError, ValueError):
+                continue
+            if numeric > 0 and math.isfinite(numeric):
+                prices[str(symbol)] = numeric
+        return prices
+
+    @classmethod
+    def _prior_entry_prices_from_state(
+        cls, state: Optional[Mapping[str, Any]]
+    ) -> Dict[str, float]:
+        """`state.prior_state.entry_prices` -- the PREVIOUS round's engine reference.
+
+        Source #2 of the audit's ticket side. A same-day rerun seeds `account_state.json`
+        from the earlier instance, whose own post-round map has already dropped everything
+        that instance sold; the previous round's reference survives ONLY in this lineage
+        block, which is why it is read instead of assumed.
+        """
+        if not isinstance(state, Mapping):
+            return {}
+        prior = state.get("prior_state")
+        if not isinstance(prior, Mapping):
+            return {}
+        return cls._entry_price_map(prior.get(ENTRY_PRICES_FIELD))
+
+    @classmethod
+    def _merged_entry_prices(cls, *maps: Optional[Mapping[str, Any]]) -> Dict[str, float]:
+        """Merge `entry_prices` maps; LATER maps win (positive finite values only)."""
+        merged: Dict[str, float] = {}
+        for mapping in maps:
+            merged.update(cls._entry_price_map(mapping))
+        return merged
+
+    @classmethod
+    def _entry_cost_basis_mismatch(
+        cls,
+        state: Optional[Dict[str, Any]],
+        *,
+        ticket_entry_prices: Optional[Mapping[str, Any]] = None,
+        round_symbols: Optional[Iterable[Any]] = None,
+    ) -> Dict[str, Dict[str, float]]:
+        """Compare the operator basis with the ticket's own `entry_prices`, record-only.
+
+        `diff_pct` is the signed relative difference `(operator - ticket) / ticket * 100`.
+        Only symbols present in BOTH maps are compared (a one-sided value is never an
+        inconsistency), and only actual differences are reported, so a round whose basis
+        agrees with the ticket adds no key at all.
+
+        SCOPE -- the union of every symbol the round touched, NOT just the post-round book:
+
+          * `account_state.entry_cost_basis` keys -- what the operator typed;
+          * this round's `account_state.entry_prices` keys -- the engine's own reference
+            (merged by `ticket_entry_prices`, which also carries the PRE-round reference);
+          * `round_symbols` -- everything the ticket ordered, SELL-full-exit rows included.
+
+        WHY THE DEPARTED SYMBOLS MUST BE HERE. `entry_prices` is a HOLDINGS-shaped map: the
+        child drops a symbol as soon as the round liquidates it. On 2026-11-30/145159 the
+        vol-ceiling force exit sold 600900.SH, so post-round `entry_prices` no longer had
+        it -- and an audit that iterated only the post-round book lost exactly that row,
+        the one whose operator cost (27.825) sat 8.4% below the ticket's 30.38. Its
+        reference survives in `prior_state.entry_prices` / the pre-child snapshot, which is
+        why the ticket side is the merged map rather than `state["entry_prices"]` alone.
+        """
+        if not isinstance(state, dict):
+            return {}
+        basis = state.get(ENTRY_COST_BASIS_FIELD)
+        if not isinstance(basis, Mapping) or not basis:
+            return {}
+        current = state.get("entry_prices")
+        if ticket_entry_prices is None:
+            ticket = cls._merged_entry_prices(
+                cls._prior_entry_prices_from_state(state), current
+            )
+        else:
+            ticket = cls._merged_entry_prices(ticket_entry_prices, current)
+
+        symbols: List[str] = []
+        seen = set()
+        for source in (basis, current, round_symbols):
+            if source is None:
+                continue
+            candidates = source.keys() if isinstance(source, Mapping) else source
+            for raw_symbol in candidates:
+                symbol = str(raw_symbol)
+                if not symbol or symbol in seen:
+                    continue
+                seen.add(symbol)
+                symbols.append(symbol)
+
+        mismatches: Dict[str, Dict[str, float]] = {}
+        for symbol in symbols:
+            if symbol not in basis or symbol not in ticket:
+                continue
+            try:
+                operator_numeric = float(basis[symbol])
+                ticket_price = float(ticket[symbol])
+            except (TypeError, ValueError):
+                continue
+            if ticket_price <= 0 or not math.isfinite(operator_numeric):
+                continue
+            if abs(operator_numeric - ticket_price) <= 1e-9:
+                continue
+            mismatches[symbol] = {
+                "ticket": ticket_price,
+                "operator": operator_numeric,
+                "diff_pct": (operator_numeric - ticket_price) / ticket_price * 100.0,
+            }
+        return mismatches
+
+    # ------------------------------------------------------------------
+    # (D6', 2026-11-30) Cost-basis HEALTH CHECKS -- read-only, warn-only
+    # ------------------------------------------------------------------
+    # Three ADDITIVE round fields beside Phase A's `entry_cost_basis_mismatch`:
+    #
+    #   * `cost_basis_outlier`     -- the operator's weighted cost is >40% away from the
+    #                                 latest close ALREADY loaded by the valuation engine;
+    #   * `cost_basis_stale`       -- `entry_prices_input_at` predates the round's (only
+    #                                 provable) trade date;
+    #   * `entry_basis_reset`      -- the ticket's own `entry_prices` reference changed to
+    #                                 the operator's basis (>0.1%).
+    #
+    # HARD CONTRACT (same as Phase A): none of these is a decision input. Nothing here
+    # touches an order, a weight, a share count, an exit, or `entry_streak` /
+    # `peak_price` / `held_bars`; an exception is a WARNING and the round proceeds. Each
+    # block is emitted ONLY when it has something to say, so every pre-D6' summary keeps
+    # its exact shape.
+
+    @staticmethod
+    def _latest_closes_from_nav(
+        *payloads: Optional[Mapping[str, Any]],
+    ) -> Dict[str, float]:
+        """``symbol -> latest close`` from NAV payloads the round ALREADY computed.
+
+        Reads ``per_symbol[*].raw_close`` (the engine's own mark, `valuation.py`) from the
+        Stage-2 mark first and then the Stage-1 gate snapshot.  Deliberately NO new fetch:
+        a health check must never turn into a second, drifting price source -- and never
+        into network I/O.  Symbols the engine could not mark are simply absent, which the
+        outlier check reports as ``price_unavailable`` instead of guessing.
+        """
+        closes: Dict[str, float] = {}
+        for payload in payloads:
+            if not isinstance(payload, Mapping):
+                continue
+            per_symbol = payload.get("per_symbol")
+            if not isinstance(per_symbol, Mapping):
+                continue
+            for symbol, entry in per_symbol.items():
+                key = str(symbol)
+                if key in closes or not isinstance(entry, Mapping):
+                    continue
+                try:
+                    value = float(entry.get("raw_close"))
+                except (TypeError, ValueError):
+                    continue
+                if value > 0 and math.isfinite(value):
+                    closes[key] = value
+        return closes
+
+    @staticmethod
+    def _parse_cost_basis_date(value: Any) -> Optional[date]:
+        """Calendar date of an ISO-8601 stamp (``2026-11-25`` or ``...T02:00:00+00:00``).
+
+        The timestamp's OWN calendar day is used (no timezone conversion): the operator's
+        "when did I type this" is compared with a session date, and shifting the stamp into
+        another zone could move it across a session boundary for no benefit.
+        """
+        if value is None:
+            return None
+        if isinstance(value, datetime):
+            return value.date()
+        if isinstance(value, date):
+            return value
+        text = str(value).strip()
+        if not text:
+            return None
+        try:
+            return datetime.fromisoformat(text).date()
+        except ValueError:
+            return None
+
+    @staticmethod
+    def _cost_basis_outliers(
+        cost_basis: Optional[Mapping[str, Any]],
+        latest_closes: Optional[Mapping[str, float]],
+    ) -> Dict[str, Any]:
+        """``{symbol: {cost_basis, latest_close, diff_pct}}`` for >40% deviations.
+
+        ``diff_pct`` is ``(cost_basis / latest_close - 1) * 100`` (percent, signed; -7.4
+        means the cost is 7.4% BELOW the close).  Empty when nothing is off, and
+        ``{"checked": False, "reason": "price_unavailable"}`` when NO cost-basis symbol has
+        a price at all -- "we could not look" must never read as "everything is fine".
+        """
+        if not cost_basis:
+            return {}
+        closes = latest_closes or {}
+        outliers: Dict[str, Any] = {}
+        checked_any = False
+        for symbol, raw_cost in cost_basis.items():
+            key = str(symbol)
+            close = closes.get(key)
+            if close is None:
+                continue
+            try:
+                cost = float(raw_cost)
+                close_value = float(close)
+            except (TypeError, ValueError):
+                continue
+            if close_value <= 0 or cost <= 0 or not math.isfinite(cost):
+                continue
+            checked_any = True
+            relative = cost / close_value - 1.0
+            if abs(relative) <= COST_BASIS_OUTLIER_THRESHOLD:
+                continue
+            outliers[key] = {
+                "cost_basis": cost,
+                "latest_close": close_value,
+                "diff_pct": relative * 100.0,
+            }
+        if outliers:
+            return outliers
+        if not checked_any:
+            return {"checked": False, "reason": COST_BASIS_UNCHECKED_PRICE}
+        return {}
+
+    @staticmethod
+    def _cost_basis_staleness(
+        input_at: Any,
+        last_trade_dates: Optional[Mapping[str, Any]],
+    ) -> Dict[str, Any]:
+        """``{symbol: {input_at, last_trade_date}}`` when the cost was typed BEFORE the trade.
+
+        Day granularity on purpose: a same-session input is fresh.  Empty when nothing is
+        stale, and ``{"checked": False, "reason": "date_unavailable"}`` when either side of
+        the comparison is unavailable -- an unprovable verdict is never reported as clean.
+        """
+        if not last_trade_dates:
+            return {"checked": False, "reason": COST_BASIS_UNCHECKED_DATE}
+        input_date = ExecutionService._parse_cost_basis_date(input_at)
+        if input_date is None:
+            return {"checked": False, "reason": COST_BASIS_UNCHECKED_DATE}
+        stale: Dict[str, Any] = {}
+        for symbol, raw_last in last_trade_dates.items():
+            last_date = ExecutionService._parse_cost_basis_date(raw_last)
+            if last_date is None or input_date >= last_date:
+                continue
+            stale[str(symbol)] = {
+                "input_at": str(input_at),
+                "last_trade_date": last_date.isoformat(),
+            }
+        return stale
+
+    @staticmethod
+    def _entry_basis_resets(
+        cost_basis: Optional[Mapping[str, Any]],
+        prior_ticket_entry_prices: Optional[Mapping[str, Any]],
+    ) -> Dict[str, Any]:
+        """``{symbol: {old, new, source}}`` where the ticket's reference basis CHANGED.
+
+        ``old`` is the PRE-round `entry_prices` reference (the deploy path merges
+        `account_state.prior_state.entry_prices` with the pre-child snapshot, so a symbol the
+        round SOLD OUT -- e.g. 600900.SH, 30.38 -> 27.825 on 2026-11-30/145159 -- still has
+        an ``old`` even though the post-round holdings map no longer names it), ``new`` this
+        round's `entry_cost_basis`.  Recorded ONLY (no `entry_streak` / `peak_price` /
+        `held_bars` reset): the point is to make "the basis moved" auditable, not to change
+        what the engine does with it.  A symbol with no provable ``old`` produces nothing:
+        an absent reference is not a switch.
+        """
+        if not cost_basis or not prior_ticket_entry_prices:
+            return {}
+        resets: Dict[str, Any] = {}
+        for symbol, raw_new in cost_basis.items():
+            old_raw = prior_ticket_entry_prices.get(symbol)
+            if old_raw is None:
+                old_raw = prior_ticket_entry_prices.get(str(symbol).upper())
+            if old_raw is None:
+                continue
+            try:
+                old = float(old_raw)
+                new = float(raw_new)
+            except (TypeError, ValueError):
+                continue
+            if old <= 0 or new <= 0 or not (math.isfinite(old) and math.isfinite(new)):
+                continue
+            if abs(new - old) / old * 100.0 <= COST_BASIS_RESET_THRESHOLD_PCT:
+                continue
+            resets[str(symbol)] = {
+                "old": old,
+                "new": new,
+                "source": ENTRY_COST_BASIS_SOURCE_OPERATOR_FILL,
+            }
+        return resets
+
+    @classmethod
+    def _cost_basis_health_checks(
+        cls,
+        cost_basis: Optional[Mapping[str, Any]],
+        *,
+        latest_closes: Optional[Mapping[str, float]] = None,
+        input_at: Any = None,
+        last_trade_dates: Optional[Mapping[str, Any]] = None,
+        prior_ticket_entry_prices: Optional[Mapping[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """The three D6' blocks that apply this round (possibly none).
+
+        ``cost_basis`` is the sidecar's weighted cost.  ``None``/empty means the operator
+        supplied no basis: NO key is produced (not even a ``checked`` marker) and nothing
+        is compared -- an absent input is not a verdict.  Each block is built in its own
+        ``try`` so one malformed cell can never suppress the others or fail the round.
+        """
+        if not cost_basis:
+            return {}
+        blocks: Dict[str, Any] = {}
+
+        try:
+            outliers = cls._cost_basis_outliers(cost_basis, latest_closes)
+        except Exception as exc:  # warn-only: never block a round
+            logging.warning("[COST BASIS HEALTH] cost_basis_outlier 生成失败（忽略）: %s", exc)
+            outliers = {}
+        if outliers:
+            blocks["cost_basis_outlier"] = outliers
+
+        try:
+            stale = cls._cost_basis_staleness(input_at, last_trade_dates)
+        except Exception as exc:
+            logging.warning("[COST BASIS HEALTH] cost_basis_stale 生成失败（忽略）: %s", exc)
+            stale = {}
+        if stale:
+            blocks["cost_basis_stale"] = stale
+
+        try:
+            resets = cls._entry_basis_resets(cost_basis, prior_ticket_entry_prices)
+        except Exception as exc:
+            logging.warning("[COST BASIS HEALTH] entry_basis_reset 生成失败（忽略）: %s", exc)
+            resets = {}
+        if resets:
+            blocks["entry_basis_reset"] = resets
+
+        if blocks:
+            logging.info(
+                "[COST BASIS HEALTH] 只读体检：%s（不参与下单 / 权重 / 离场）",
+                ", ".join(sorted(blocks)),
+            )
+        return blocks
+
+    def _ticket_entry_prices(self, account_state_file: str) -> Dict[str, float]:
+        """The ticket's own `entry_prices` reference map currently in `account_state.json`.
+
+        Read BEFORE the child runs: the child rewrites this file (and sets `entry_prices`
+        for newly opened positions), so a post-child read could no longer tell "the basis
+        the operator replaced" from "the basis the engine just wrote".
+        """
+        try:
+            state = self.storage._load_json(account_state_file, default=None)
+        except Exception as exc:
+            logging.warning("[ENTRY COST BASIS] 读取票面 entry_prices 失败（忽略）: %s", exc)
+            return {}
+        if not isinstance(state, Mapping):
+            return {}
+        raw = state.get(ENTRY_PRICES_FIELD)
+        if not isinstance(raw, Mapping):
+            return {}
+        prices: Dict[str, float] = {}
+        for symbol, value in raw.items():
+            try:
+                numeric = float(value)
+            except (TypeError, ValueError):
+                continue
+            if numeric > 0 and math.isfinite(numeric):
+                prices[str(symbol)] = numeric
+        return prices
+
+    def _entry_prices_input_at_from_sidecar(self, run_dir: Optional[str]) -> Optional[str]:
+        """`entry_prices_input_at` from the SAME sidecar that supplied the prices, or None.
+
+        The precedence walk is `storage`'s (`_operator_sidecar_envelopes`), not a second
+        copy of it: the prices and their stamp must come from one file, or a cost basis
+        could be paired with another instance's timestamp.
+        """
+        try:
+            for envelope in self.storage._operator_sidecar_envelopes(run_dir):
+                if self.storage._entry_prices_from_envelope(envelope) is None:
+                    continue
+                value = envelope.get(ENTRY_PRICES_INPUT_AT_FIELD)
+                if value is None:
+                    return None
+                text = str(value).strip()
+                return text or None
+        except Exception as exc:  # provenance only: never block a round
+            logging.warning("[ENTRY COST BASIS] 读取 entry_prices_input_at 失败（忽略）: %s", exc)
+        return None
+
+    @staticmethod
+    def _last_trade_dates_from_ticket(
+        ticket_payload: Any,
+        ticket_records: Optional[Sequence[Mapping[str, Any]]],
+        *,
+        session_date: Optional[str],
+    ) -> Dict[str, str]:
+        """``symbol -> date of the most recent trade this round can PROVE``, traded rows only.
+
+        There is no broker fill channel in this system (see `storage.py`), so two dates
+        exist: the round's own session and the ticket envelope's `execution_date`.
+        `execution_date` names the PLANNED FUTURE open, so treating it as "already traded"
+        would flag every same-session cost input as stale; it is therefore used only when it
+        does not post-date the session (a replay / backdated ticket).  Symbols with no traded
+        row get no entry at all -- an untouched position's cost basis has no new trade to be
+        stale against, and inventing one would make the field pure noise.
+        """
+        traded = set()
+        for row in ticket_records or ():
+            if not isinstance(row, Mapping):
+                continue
+            if str(row.get("action") or "") not in ("BUY", "SELL"):
+                continue
+            symbol = str(row.get("symbol") or "").strip()
+            if symbol:
+                traded.add(symbol)
+        if not traded:
+            return {}
+        reference = str(session_date or "").strip()
+        if not reference:
+            return {}
+        session_parsed = ExecutionService._parse_cost_basis_date(reference)
+        if isinstance(ticket_payload, Mapping) and session_parsed is not None:
+            declared = ExecutionService._parse_cost_basis_date(
+                ticket_payload.get("execution_date")
+            )
+            if declared is not None and declared <= session_parsed:
+                reference = declared.isoformat()
+        return {symbol: reference for symbol in sorted(traded)}
 
     @staticmethod
     def _install_prior_state(
@@ -4019,6 +4735,17 @@ class ExecutionService:
         #: appended after `edited` (still last), and ONLY forwarded when supplied
         #: (`None` = the child keeps its 20:00 default and argv is unchanged).
         intraday_publish_after: Optional[str] = None,
+        #: (Phase B, 2026-11-30) Forwarded LAST, and ONLY when true: `False` reproduces the
+        #: pre-toggle Stage-2 argv byte for byte (the documented fallback).  The SERVICE
+        #: default is `False` on purpose -- direct/batch callers keep their old behaviour;
+        #: the WEB default lives on `models.RunDeployRequest.use_operator_cost_basis` (also
+        #: `False` since the 2026-11-30 Rule 9 revert, so the checkbox is opt-in),
+        #: and `server.py` re-lists this keyword EXPLICITLY (a model field that is not
+        #: re-listed there is silently dropped -- the trap that lost `cash`).  The child's
+        #: `LIVETRADING_DISABLE_OPERATOR_COST_BASIS=1` kill-switch still wins over `True`;
+        #: see `_get_subprocess_env` (it starts from `os.environ`, so the web host's
+        #: environment reaches the child unchanged).
+        use_operator_cost_basis: bool = False,
     ) -> Dict[str, Any]:
         """Execute Stage 2 Live Deployment.
 
@@ -4228,6 +4955,36 @@ class ExecutionService:
             version_triple=self._round_version_triple(strat_path),
             install_prior_state=False,
         )
+        # (Phase A, 2026-11-30 / state-inheritance, 2026-12-01) Record the cost basis IN FORCE
+        # for this round through the ONE reader (`storage.resolve_entry_cost_basis`): the write
+        # side must not re-derive "sidecar vs inherited vs backfill" on its own, or the number
+        # persisted here could disagree with the number `GET /api/holdings` paints and the
+        # chain would quietly break at the next session.  Written BEFORE the child starts so
+        # its `account_state.json` read already carries the provenance; re-applied after the
+        # child returns (below) because the child rewrites the file.  Pure bookkeeping: no
+        # action / weight / share / entry_price value is derived from it.
+        round_entry_cost_basis = self._resolve_round_entry_cost_basis(
+            val_date, strat_key, univ_key
+        )
+        operator_entry_cost_basis = self._entry_price_map(
+            round_entry_cost_basis.get(ENTRY_PRICES_FIELD)
+        )
+        self._install_entry_cost_basis(
+            account_state_file,
+            operator_entry_cost_basis,
+            source_date=self._round_entry_cost_basis_source_date(
+                round_entry_cost_basis
+            ),
+            source=round_entry_cost_basis.get(ENTRY_COST_BASIS_SOURCE_FIELD),
+            reference=round_entry_cost_basis.get(ENTRY_PRICE_REFERENCE_FIELD),
+        )
+        # (D6', 2026-11-30) Inputs for the read-only cost-basis health checks, captured
+        # BEFORE the child runs: the child rewrites `account_state.json` (and sets
+        # `entry_prices` for positions it just opened), so a post-child read could no longer
+        # say which reference basis the operator replaced. `_install_entry_cost_basis` above
+        # never touches `entry_prices`, so the snapshot below is the previous round's basis.
+        prior_ticket_entry_prices = self._ticket_entry_prices(account_state_file)
+        operator_entry_prices_input_at = self._entry_prices_input_at_from_sidecar(run_dir)
 
         # (NAV) Mark the book BEFORE any further side effect or argv assembly.  Fails
         # closed: a book that cannot be valued is a refusal by default (see `_resolve_nav`),
@@ -4372,6 +5129,13 @@ class ExecutionService:
         # stages judge the same 5m availability axis.
         if publish_after:
             cmd.extend([INTRADAY_PUBLISH_AFTER_FLAG, publish_after])
+        # (Phase B, 2026-11-30) Operator-maintained weighted cost basis as the lifecycle
+        # anchor. Appended LAST and ONLY for `True`, so `False`/unsupplied keeps the child
+        # argv byte-identical to the pre-toggle one and the round is trivially rollback-able.
+        # The child decides `env kill-switch > this flag > OFF`; no argv token is invented
+        # for the "off" request (a hypothetical `--no-use-operator-cost-basis` does not exist).
+        if use_operator_cost_basis:
+            cmd.append("--use-operator-cost-basis")
 
         print(f"[ExecutionService] Running Stage 2 Live Deployment: {' '.join(cmd)}")
         # (LV11) An explicit "人工覆盖净值" IS the operator's assertion that the book could not
@@ -4488,6 +5252,32 @@ class ExecutionService:
             # form of the cross-round merge the de-merge prevents.
             self.storage._save_json(health_rep_local_file, health_data)
 
+        # (Phase A + state-inheritance) Re-apply after the child: it rewrites
+        # `account_state.json` from its own dict, and the provenance keys must survive that
+        # round-trip.  Re-RESOLVED here (not the pre-child dict) on purpose: the inheritance
+        # filter is "held now AND held before", and only now is the POST-trade book on disk --
+        # a symbol this round fully liquidated must drop out of the cost map, and a same-day
+        # re-entry must not inherit the old lot's number.  `entry_prices` (the engine's rolling
+        # reference) is never written by this block.
+        round_entry_cost_basis = self._resolve_round_entry_cost_basis(
+            val_date, strat_key, univ_key
+        )
+        entry_price_reference = dict(
+            round_entry_cost_basis.get(ENTRY_PRICE_REFERENCE_FIELD) or {}
+        )
+        if isinstance(state_data, dict):
+            try:
+                self._apply_entry_cost_basis_state(
+                    state_data,
+                    round_entry_cost_basis.get(ENTRY_PRICES_FIELD),
+                    source=round_entry_cost_basis.get(ENTRY_COST_BASIS_SOURCE_FIELD),
+                    source_date=self._round_entry_cost_basis_source_date(
+                        round_entry_cost_basis
+                    ),
+                    reference=entry_price_reference,
+                )
+            except Exception as exc:  # provenance must never block a round
+                logging.warning("[ENTRY COST BASIS] 回写失败（忽略）: %s", exc)
         if state_data:
             self.storage.save_account_state(
                 state_data,
@@ -4496,6 +5286,45 @@ class ExecutionService:
                 universe_key=univ_key,
                 run_dir=run_dir,
             )
+        # (D6', 2026-11-30b) THE AUDIT'S SYMBOL SCOPE: the union of the operator basis, the
+        # engine reference AND every ordered symbol -- never just the post-round book.
+        # `entry_prices` is holdings-shaped, so a round that liquidates a position deletes it
+        # from the map and both blocks below used to iterate only the survivors.
+        # 2026-11-30/145159 sold 600900.SH on the vol ceiling; its ticket reference (30.38)
+        # survived ONLY in `prior_state.entry_prices`, so the operator's 27.825 (-8.4%) was
+        # never reported.  `prior_round_reference` is the PRE-round basis `entry_basis_reset`
+        # compares against (adding post-round values there would let a position opened TODAY
+        # read as "the basis moved"); `round_ticket_reference` adds this round's values for
+        # the mismatch's `ticket` side.
+        try:
+            prior_round_reference = self._merged_entry_prices(
+                self._prior_entry_prices_from_state(state_data),
+                prior_ticket_entry_prices,
+            )
+            round_ticket_reference = self._merged_entry_prices(
+                prior_round_reference,
+                state_data.get("entry_prices")
+                if isinstance(state_data, Mapping)
+                else None,
+            )
+        except Exception as exc:  # warn-only: an audit input must never block a round
+            logging.warning("[ENTRY COST BASIS] 参考价并集构建失败（忽略）: %s", exc)
+            prior_round_reference = self._merged_entry_prices(prior_ticket_entry_prices)
+            round_ticket_reference = dict(prior_round_reference)
+        # (Phase A) Record-only reconciliation against the ticket's own `entry_prices`.
+        # Never refuses, never re-sizes: a divergence is evidence about the operator's
+        # estimate, not an order.
+        try:
+            entry_cost_basis_mismatch = self._entry_cost_basis_mismatch(
+                state_data,
+                ticket_entry_prices=round_ticket_reference,
+                round_symbols=self._ticket_order_symbols(ticket_records),
+            )
+        except Exception as exc:  # warn-only: never block a round
+            logging.warning(
+                "[ENTRY COST BASIS] entry_cost_basis_mismatch 生成失败（忽略）: %s", exc
+            )
+            entry_cost_basis_mismatch = {}
 
         # (C6) Classify a gate/staleness refusal out of the child's traceback so the UI
         # can say why (and what to do) instead of only `code N`; `stderr` stays raw.
@@ -4634,6 +5463,35 @@ class ExecutionService:
             "post_holdings_reason": post_holdings_write.get("reason"),
             "post_holdings_meta_source": post_holdings_write.get("source"),
         }
+        # (Phase A) Additive, and ONLY when something actually differs: an agreeing (or
+        # absent) basis adds no key, so every pre-Phase-A summary keeps its exact shape.
+        if entry_cost_basis_mismatch:
+            round_fields["entry_cost_basis_mismatch"] = entry_cost_basis_mismatch
+        # (D6', 2026-11-30) READ-ONLY cost-basis health checks (outlier / stale / basis
+        # switch). ADDITIVE and best-effort: each block appears only when it has something
+        # to say, every internal failure is a WARNING (see `_cost_basis_health_checks`), and
+        # nothing here feeds an order, a weight, a share count or an exit -- nor does it
+        # reset `entry_streak` / `peak_price` / `held_bars`.
+        round_fields.update(
+            self._cost_basis_health_checks(
+                operator_entry_cost_basis,
+                latest_closes=self._latest_closes_from_nav(nav_info, gate_nav),
+                input_at=operator_entry_prices_input_at,
+                last_trade_dates=self._last_trade_dates_from_ticket(
+                    ticket_payload, ticket_records, session_date=val_date
+                ),
+                prior_ticket_entry_prices=prior_round_reference,
+            )
+        )
+        # (state-inheritance, 2026-12-01) DISCLOSED APPROXIMATION.  A position opened in THIS
+        # round has no operator cost (a number that belonged to a closed lot is never reused),
+        # so the round says WHICH held symbols were valued off the engine's own reference
+        # price instead of presenting that number as a filled-in cost.  ADDITIVE: the two keys
+        # appear only when at least one held symbol lacked a basis, and the reference map stays
+        # SEPARATE from `entry_prices` (never merged into it).
+        if entry_price_reference:
+            round_fields[ENTRY_PRICE_APPROX_FIELD] = True
+            round_fields[ENTRY_PRICE_REFERENCE_FIELD] = entry_price_reference
         summary.update(round_fields)
         owned_keys = set(round_fields)
         if failure:

@@ -16,11 +16,12 @@ of ``update_settings`` so the UI can never rewrite the template.  See ``L2.16`` 
 import copy
 import json
 import logging
+import math
 import os
 import re
 import sys
 from datetime import datetime, timedelta
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 import pandas as pd
 
 logger = logging.getLogger(__name__)
@@ -330,6 +331,83 @@ OPERATOR_HOLDINGS_FILENAME = "operator_holdings.json"
 #: pre_trade_fallback, snapshot}`; `resolve_seed_holdings` adds it to its own legal set too
 #: (`operator_snapshot` / `previous_post_holdings` / `none`).
 OPERATOR_MANUAL_CORRECTION_SOURCE = "operator_manual_correction"
+
+#: (Phase A, 2026-11-30) The operator's hand-maintained WEIGHTED fill cost, kept in the
+#: `operator_holdings.json` sidecar as `entry_prices` + the two provenance keys below.
+#:
+#: WHY IT LIVES IN THE SIDECAR, NEVER IN `holdings.json`: `holdings.json` is a
+#: `{symbol: shares}` map with several readers that depend on exactly that shape (see
+#: `save_holdings`'s docstring).  Mixing prices into it would silently turn a symbol into
+#: an object/dict for every reader that expects a share count.
+#:
+#: `entry_prices_source` names WHERE the numbers came from (`operator_fill`), while
+#: `entry_prices_semantics` names WHAT they mean (`operator_weighted_cost`): the value is a
+#: weighted cost the operator updates after each add/reduce, not a single fill price, and
+#: nothing rolls it forward automatically.
+ENTRY_PRICES_FIELD = "entry_prices"
+ENTRY_PRICES_SOURCE_FIELD = "entry_prices_source"
+ENTRY_PRICES_SEMANTICS_FIELD = "entry_prices_semantics"
+ENTRY_PRICES_INPUT_AT_FIELD = "entry_prices_input_at"
+ENTRY_PRICES_SOURCE_OPERATOR_FILL = "operator_fill"
+ENTRY_PRICES_SEMANTICS_OPERATOR_WEIGHTED_COST = "operator_weighted_cost"
+
+#: `account_state.json` provenance keys written by the Stage-2 deploy path from the sidecar.
+#: Kept OUT of `entry_prices` on purpose: the engine's rolling reference prices must never be
+#: overwritten by (or confused with) the operator's weighted cost.
+ENTRY_COST_BASIS_FIELD = "entry_cost_basis"
+ENTRY_COST_BASIS_SOURCE_FIELD = "entry_cost_basis_source"
+ENTRY_COST_BASIS_SOURCE_OPERATOR_FILL = ENTRY_PRICES_SOURCE_OPERATOR_FILL
+
+#: (Phase A carry-over, 2026-11-30) WHERE a returned / recorded cost basis actually
+#: originated, as `YYYY-MM-DD`, for the case that matters most in live operation: the
+#: operator types the weighted cost once, and every LATER session's dated directory has no
+#: `operator_holdings.json` of its own.  The readers below therefore walk back a bounded
+#: number of earlier SESSIONS (see `ENTRY_PRICES_BACKFILL_MAX_SESSIONS`) instead of
+#: returning nothing -- and every carried value is stamped with the date it was entered on,
+#: so a Tuesday panel can never present Monday's number as "filled in today".
+#:
+#: `GET /api/holdings` returns these NEXT TO their map (never inside it): the map keeps its
+#: `{symbol: price}` shape and a symbol can never be mistaken for a date.  The names carry
+#: the same `_source_date` suffix the archive already uses for provenance (`as_of`,
+#: `cash_as_of`, `health_report_source`).
+ENTRY_PRICES_SOURCE_DATE_FIELD = "entry_prices_source_date"
+ENTRY_COST_BASIS_SOURCE_DATE_FIELD = "entry_cost_basis_source_date"
+
+#: (State-inheritance contract, 2026-12-01) *WHICH* mechanism produced a session's cost basis.
+#: The operator's rule: "成本如果 operator 不改，就不应该发生变化" -- a number entered once must
+#: survive a day boundary, a holiday week and every deploy, so the PRIMARY mechanism is STATE
+#: INHERITANCE, not a bounded sidecar walk.
+#:
+#:   * `operator_fill`      -- this session's `operator_holdings.json.entry_prices` (the
+#:                            operator's own assertion; also what Stage 2 records);
+#:   * `prior_state`        -- INHERITED from an earlier round's
+#:                            `account_state.entry_cost_basis`, i.e. the SAME chain
+#:                            `entry_prices` / `holding_bars` / `lifecycle_states` already
+#:                            follow.  No time limit.
+#:   * `sidecar_backfill`   -- the LAST-RESORT bounded sidecar walk
+#:                            (`ENTRY_PRICES_BACKFILL_MAX_SESSIONS`), reached only when the
+#:                            state chain is missing or broken (an archive whose rounds predate
+#:                            the basis keys: restored copy, pre-Phase-A history).
+ENTRY_COST_BASIS_SOURCE_PRIOR_STATE = "prior_state"
+ENTRY_COST_BASIS_SOURCE_SIDECAR_BACKFILL = "sidecar_backfill"
+
+#: A position OPENED in this round has no operator cost (a cost that belonged to a closed lot
+#: may never be reused).  Its value is the engine's own reference price, DISCLOSED as such:
+#: `entry_price_approx = True` plus the map that was used.  Approximation never enters
+#: `entry_prices` -- the iron rule is that only a sidecar entry (or a value inherited FROM one)
+#: is a cost basis, never `account_state.entry_prices`.
+ENTRY_PRICE_APPROX_FIELD = "entry_price_approx"
+ENTRY_PRICE_REFERENCE_FIELD = "entry_price_reference"
+
+#: How many EARLIER sessions the cost-basis readers may walk back.  Deliberately bounded:
+#: an unbounded walk would resurrect a stale basis entered months ago as if it were current
+#: (a wrong cost basis is worse than a blank one -- blank is visibly "not filled in").  Five
+#: covers a long public-holiday week plus a suspension; beyond that the panel asks again.
+#:
+#: (2026-12-01) This is now the SIDECAR-BACKFILL-only bound: the primary path inherits from the
+#: previous round's `account_state` and is intentionally unbounded (see
+#: `ENTRY_COST_BASIS_SOURCE_PRIOR_STATE`).  It still applies when the state chain is unusable.
+ENTRY_PRICES_BACKFILL_MAX_SESSIONS = 5
 
 # --------------------------------------------------------------------------- #
 # (D5, evidence `2026-11-11/205137`) "empty book" is NOT "no book"
@@ -944,6 +1022,27 @@ def _date_from_run_dir(run_dir: str) -> Optional[str]:
         if _DATE_RE.match(candidate or ""):
             return candidate
     return None
+
+
+def clean_price_map(raw: Any) -> Optional[Dict[str, float]]:
+    """`{symbol: price}` with malformed cells dropped; `None` when nothing survives.
+
+    Shared by BOTH cost-basis readers (the sidecar envelope and the `account_state`
+    inheritance chain), so a hand-edited or half-written file is normalised one way.  A
+    non-positive / non-finite value is DROPPED rather than coerced to 0.0: a 0.0 cost basis
+    would look like a real, fully-lost position to any later consumer.
+    """
+    if not isinstance(raw, dict):
+        return None
+    cleaned: Dict[str, float] = {}
+    for symbol, price in raw.items():
+        try:
+            numeric = float(price)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(numeric) and numeric > 0:
+            cleaned[str(symbol)] = numeric
+    return cleaned or None
 
 
 def apply_post_holdings_meta_backfill(
@@ -2701,6 +2800,51 @@ class StorageManager:
         holdings = data.get("holdings")
         return holdings if isinstance(holdings, dict) else None
 
+    def _operator_sidecar_candidate_dirs(self, run_dir: Optional[str]) -> List[str]:
+        """Every dir that may carry `operator_holdings.json` for this session, in read order.
+
+        `run_dir` itself first, then this session's instance dirs newest-first, then the
+        session's FLAT `<date>/` dir.  A manual save with no `run_dir` lands in the flat
+        dir while the UI usually asks about `<date>/<HHMMSS>/`, so the walk must cover the
+        whole session (same reasoning as `_operator_correction_for_run_dir`).
+
+        One owner for the walk: the BOOK reader and the ENTRY-PRICE reader must agree on
+        WHICH sidecar they are reading, or a book from one instance could be paired with a
+        cost basis from another.
+        """
+        if not run_dir:
+            return []
+        dirs = [run_dir]
+        base_dir = (
+            os.path.dirname(os.path.abspath(run_dir))
+            if is_instance_dir_name(os.path.basename(run_dir))
+            else run_dir
+        )
+        if not base_dir or not os.path.isdir(base_dir):
+            return dirs
+        candidates = list(reversed(list_instances_for_date(base_dir)))
+        if base_dir not in candidates:
+            candidates.append(base_dir)
+        for candidate in candidates:
+            if os.path.abspath(candidate) == os.path.abspath(run_dir):
+                continue
+            dirs.append(candidate)
+        return dirs
+
+    def _operator_sidecar_envelope_dirs(self, run_dir: Optional[str]):
+        """Yield `(dir, envelope)` for this session's `operator_holdings.json`, in read order."""
+        for candidate in self._operator_sidecar_candidate_dirs(run_dir):
+            data = self._load_json(
+                os.path.join(candidate, OPERATOR_HOLDINGS_FILENAME), default=None
+            )
+            if isinstance(data, dict):
+                yield candidate, data
+
+    def _operator_sidecar_envelopes(self, run_dir: Optional[str]):
+        """Yield the parsed `operator_holdings.json` envelopes of this session, in order."""
+        for _candidate, envelope in self._operator_sidecar_envelope_dirs(run_dir):
+            yield envelope
+
     def _operator_correction_for_run_dir(
         self, run_dir: Optional[str]
     ) -> Optional[Dict[str, Any]]:
@@ -2712,29 +2856,443 @@ class StorageManager:
         just the dir handed in.  When `run_dir` IS an instance dir, its parent `<date>/` is
         the base of that session; when it is the flat dir, the parent is the date dir itself.
         """
-        if not run_dir:
-            return None
-        book = self._operator_correction_from_dir(run_dir)
-        if book is not None:
-            return book
-
-        base_dir = (
-            os.path.dirname(os.path.abspath(run_dir))
-            if is_instance_dir_name(os.path.basename(run_dir))
-            else run_dir
-        )
-        if not base_dir or not os.path.isdir(base_dir):
-            return None
-        candidates = list(reversed(list_instances_for_date(base_dir)))
-        if base_dir not in candidates:
-            candidates.append(base_dir)
-        for candidate in candidates:
-            if os.path.abspath(candidate) == os.path.abspath(run_dir):
-                continue
+        for candidate in self._operator_sidecar_candidate_dirs(run_dir):
             book = self._operator_correction_from_dir(candidate)
             if book is not None:
                 return book
         return None
+
+    def _entry_prices_from_envelope(
+        self, envelope: Dict[str, Any]
+    ) -> Optional[Dict[str, float]]:
+        """The sidecar's `entry_prices` map, normalised, or None when absent/empty.
+
+        Defensive normalisation only (see `clean_price_map`): the API validates, but this file
+        is also hand-editable and a malformed cell must not poison every later round.
+        """
+        return clean_price_map(envelope.get(ENTRY_PRICES_FIELD))
+
+    def _session_date_dir_for_run_dir(self, run_dir: Optional[str]) -> Optional[str]:
+        """The DATED dir that owns `run_dir` (an `HHMMSS` instance resolves to its parent).
+
+        Same base-dir rule `_operator_sidecar_candidate_dirs` uses, kept in one place so the
+        cross-session walk below always starts from the session directory and never from an
+        instance stamp (`2026-11-30/093000` would otherwise look like a session of its own).
+        """
+        if not run_dir:
+            return None
+        abs_run = os.path.abspath(run_dir)
+        if is_instance_dir_name(os.path.basename(abs_run)):
+            return os.path.dirname(abs_run)
+        return abs_run
+
+    def _earlier_session_date_dirs(
+        self,
+        run_dir: Optional[str],
+        max_sessions: Optional[int] = ENTRY_PRICES_BACKFILL_MAX_SESSIONS,
+    ) -> List[str]:
+        """Sibling dated dirs of `run_dir`'s session that are STRICTLY earlier, newest first.
+
+        (Phase A carry-over, 2026-11-30) The bounded cross-session walk.  ISO date directory
+        names sort lexicographically, so a reverse `sorted(os.listdir(...))` IS newest-first
+        and needs no market calendar -- the same rule `get_previous_multi_netting_post_holdings`
+        already uses (mtime is never consulted: a restored/copied archive would reorder it).
+
+        `max_sessions=None` means UNBOUNDED.  (2026-12-01, state-inheritance contract) The
+        primary cost-basis path walks back until it finds a round whose `account_state`
+        carries `entry_cost_basis`, because an unchanged operator basis must not change on a
+        day boundary, a deploy or a holiday.  The bound survives for the SIDECAR backfill,
+        where "carry the operator's basis forward" must still stop being "resurrect a number
+        entered months ago".
+
+        At most `max_sessions` siblings are returned (all of them when it is `None`).
+
+        Both archive layouts work unchanged: scoped `<archive>/<strategy>/<universe>/<date>`
+        walks its own session root, and the legacy flat `<archive>/<date>` walks `archive_dir`
+        (its siblings there are other date dirs plus non-date strategy folders, which the
+        `_DATE_RE` filter drops).
+        """
+        date_dir = self._session_date_dir_for_run_dir(run_dir)
+        if not date_dir:
+            return []
+        current = os.path.basename(date_dir)
+        if not _DATE_RE.match(current or ""):
+            # `run_dir` is a session root (no date component) -- there is no "earlier
+            # session" to anchor a walk to.  Returning [] keeps the read session-local
+            # instead of guessing which order the caller meant.
+            return []
+        root = os.path.dirname(date_dir)
+        if not root or not os.path.isdir(root):
+            return []
+        try:
+            entries = sorted(os.listdir(root), reverse=True)
+        except OSError:
+            return []
+        earlier: List[str] = []
+        for entry in entries:
+            if entry == current or not _DATE_RE.match(entry) or entry >= current:
+                continue
+            candidate = os.path.join(root, entry)
+            if os.path.isdir(candidate):
+                earlier.append(candidate)
+            if max_sessions is not None and len(earlier) >= max_sessions:
+                break
+        return earlier
+
+    def _entry_prices_in_session(
+        self, run_dir: Optional[str]
+    ) -> Tuple[Optional[Dict[str, float]], Optional[str]]:
+        """`(prices, source_date)` for ONE session's sidecars, or `(None, None)`.
+
+        First sidecar in `_operator_sidecar_candidate_dirs` order whose `entry_prices` is
+        non-empty wins -- the same file precedence the BOOK reader uses, so the cost basis and
+        the book describe the same operator assertion.  `source_date` is the DATED directory
+        that sidecar lives in (never the instance stamp), so a caller can always say which
+        day the number was entered on.
+        """
+        for candidate, envelope in self._operator_sidecar_envelope_dirs(run_dir):
+            prices = self._entry_prices_from_envelope(envelope)
+            if prices is not None:
+                return prices, _date_from_run_dir(candidate)
+        return None, None
+
+    def operator_entry_prices_with_source_for_run_dir(
+        self,
+        run_dir: Optional[str],
+        max_backfill: int = ENTRY_PRICES_BACKFILL_MAX_SESSIONS,
+    ) -> Tuple[Optional[Dict[str, float]], Optional[str]]:
+        """The operator's weighted cost basis for a run dir PLUS the date it came from.
+
+        (Phase A carry-over, 2026-11-30) Live behaviour that made this necessary: the operator
+        types the weighted cost once, and the NEXT trading day's dated directory has no
+        `operator_holdings.json` of its own (a deploy never writes one -- see
+        `OPERATOR_HOLDINGS_FILENAME`).  A session-local read therefore returned None, which
+        blanked the 加权成交价 column and, worse, dropped `entry_cost_basis` from Stage 2.
+
+        Read order: THIS session's sidecars first (unchanged precedence), then up to
+        `max_backfill` earlier sessions newest-first.  The returned `source_date` is the dated
+        directory the winning sidecar actually lives in; it is NEVER rewritten to the requested
+        date, so a carried value stays visibly "entered on <earlier day>".
+
+        Returns `(None, None)` when nothing within the bound carries `entry_prices` -- callers
+        turn that into an ABSENT response key, never `{}` (which would read as "the operator
+        cleared every fill price").
+        """
+        prices, source_date = self._entry_prices_in_session(run_dir)
+        if prices is not None:
+            return prices, source_date
+        for earlier_dir in self._earlier_session_date_dirs(run_dir, max_backfill):
+            prices, source_date = self._entry_prices_in_session(earlier_dir)
+            if prices is not None:
+                return prices, source_date or os.path.basename(earlier_dir)
+        return None, None
+
+    def operator_entry_prices_for_run_dir(
+        self, run_dir: Optional[str]
+    ) -> Optional[Dict[str, float]]:
+        """The operator's weighted cost basis in force for this session, or None.
+
+        Same read order as `operator_entry_prices_with_source_for_run_dir`: this session's
+        sidecars, then the bounded cross-session carry-over.  This is the accessor Stage 2 and
+        every book reader use; the source-date variant is for callers that must DISCLOSE where
+        the number came from (`GET /api/holdings`, `account_state.entry_cost_basis_source_date`).
+        """
+        prices, _source_date = self.operator_entry_prices_with_source_for_run_dir(run_dir)
+        return prices
+
+    def get_operator_entry_prices_with_source(
+        self,
+        date_str: Optional[str] = None,
+        strategy_key: Optional[str] = None,
+        universe_key: Optional[str] = None,
+    ) -> Tuple[Optional[Dict[str, float]], Optional[str]]:
+        """`(prices, source_date)` for `GET /api/holdings` fill-back, or `(None, None)`.
+
+        Same addressing as `get_operator_entry_prices` (dated read resolves that session's
+        base dir; undated scoped read resolves the latest run), plus one addition for the
+        cross-day case: when the requested date has NO directory yet (a fresh morning, before
+        this strategy has run today), the path is SYNTHESISED so the walk can still start from
+        its session root.  A missing date dir is exactly when the operator most needs
+        yesterday's entered costs on screen.
+
+        (2026-12-01) Delegates to `resolve_entry_cost_basis`, i.e. this is the path that
+        INHERITS from the previous round's `account_state` before falling back to the bounded
+        sidecar walk.  Kept as a two-tuple for every existing caller; readers that must also
+        disclose WHICH mechanism produced the number (and the approximated re-entry prices) use
+        `resolve_entry_cost_basis` directly.
+        """
+        resolved = self.resolve_entry_cost_basis(
+            date_str, strategy_key=strategy_key, universe_key=universe_key
+        )
+        return (
+            resolved.get(ENTRY_PRICES_FIELD),
+            resolved.get(ENTRY_PRICES_SOURCE_DATE_FIELD),
+        )
+
+    def get_operator_entry_prices(
+        self,
+        date_str: Optional[str] = None,
+        strategy_key: Optional[str] = None,
+        universe_key: Optional[str] = None,
+    ) -> Optional[Dict[str, float]]:
+        """Operator entry prices for `GET /api/holdings` fill-back, or None when absent.
+
+        Mirrors `get_holdings`'s own addressing: a dated read resolves that session's base
+        dir; an undated scoped read resolves the latest run.  `None` means "no operator cost
+        basis exists", which the route turns into an ABSENT response key -- never an empty
+        dict, because an empty map would be indistinguishable from "the operator cleared
+        every fill price".
+
+        Carries the value forward across up to `ENTRY_PRICES_BACKFILL_MAX_SESSIONS` earlier
+        sessions (see `get_operator_entry_prices_with_source`); callers that must disclose the
+        origin date use the `_with_source` variant.
+        """
+        prices, _source_date = self.get_operator_entry_prices_with_source(
+            date_str, strategy_key=strategy_key, universe_key=universe_key
+        )
+        return prices
+
+    # --------------------------------------------------------------------- #
+    # (2026-12-01, state-inheritance contract) THE cost-basis read path
+    # --------------------------------------------------------------------- #
+    # Operator rule: 成本如果 operator 不改，就不应该发生变化.  The weighted cost is typed
+    # ONCE; every later session must therefore READ it out of the previous round's
+    # `account_state.entry_cost_basis` (the chain `entry_prices` / `holding_bars` already
+    # follow) instead of depending on a bounded sidecar walk that expires after five sessions.
+    def _cost_basis_from_state_lineage(
+        self, session_dir: Optional[str]
+    ) -> Tuple[Optional[Dict[str, float]], Optional[str]]:
+        """`(prices, entered_on)` from ONE session's `account_state` lineage, or `(None, None)`.
+
+        Walks the session's instances NEWEST-first (the state a completed round left), then the
+        flat dir, and inside each file follows up to four `prior_state` layers -- a same-day
+        rerun seeds its state from the earlier instance, so the basis can be one or two
+        lineage hops down.  Only `entry_cost_basis` is read: `account_state.entry_prices` is the
+        engine's rolling REFERENCE price and must never be handed out as a cost basis.
+
+        `entered_on` is the day the value was ACTUALLY typed (`entry_cost_basis_source_date`
+        recorded by the round that captured it), falling back to the dated dir it was read
+        from -- never to the requesting date.
+        """
+        if not session_dir:
+            return None, None
+        candidates = list(reversed(list_instances_for_date(session_dir)))
+        if os.path.abspath(session_dir) not in {
+            os.path.abspath(c) for c in candidates
+        }:
+            candidates.append(session_dir)
+        for candidate in candidates:
+            state = self._load_json(
+                os.path.join(candidate, "account_state.json"), default=None
+            )
+            if not isinstance(state, dict):
+                continue
+            layer: Any = state
+            depth = 0
+            while isinstance(layer, dict) and depth < 4:
+                prices = clean_price_map(layer.get(ENTRY_COST_BASIS_FIELD))
+                if prices:
+                    entered_on = layer.get(ENTRY_COST_BASIS_SOURCE_DATE_FIELD)
+                    return prices, (
+                        str(entered_on)
+                        if entered_on
+                        else _date_from_run_dir(candidate)
+                    )
+                layer = layer.get("prior_state")
+                depth += 1
+        return None, None
+
+    def _reference_prices_for_session(
+        self, session_dir: Optional[str]
+    ) -> Dict[str, float]:
+        """The engine's own reference prices (`account_state.entry_prices`) of one session.
+
+        DISCLOSED APPROXIMATION source: used ONLY to label a freshly (re)opened position with
+        `entry_price_approx`, never to fill `entry_prices` (the operator's column).
+        """
+        if not session_dir:
+            return {}
+        for candidate in reversed(list_instances_for_date(session_dir)) or [session_dir]:
+            state = self._load_json(
+                os.path.join(candidate, "account_state.json"), default=None
+            )
+            if isinstance(state, dict):
+                prices = clean_price_map(state.get(ENTRY_PRICES_FIELD))
+                if prices:
+                    return prices
+        return {}
+
+    def _session_book_symbols(
+        self,
+        session_dir: Optional[str],
+        strategy_key: Optional[str],
+        universe_key: Optional[str],
+    ) -> Optional[Set[str]]:
+        """Symbols the session's displayed book holds, or `None` when no book is known.
+
+        `None` (unknown) is deliberately distinct from an empty set (confirmed flat): the
+        lineage filter below must not silently drop every cost because one dated dir happens
+        not to carry a book file.
+        """
+        if not session_dir:
+            return None
+        date_str = _date_from_run_dir(session_dir)
+        if not date_str:
+            return None
+        book = self.get_holdings(
+            date_str, strategy_key=strategy_key, universe_key=universe_key
+        )
+        if not isinstance(book, dict) or not book:
+            return None
+        return {
+            str(symbol)
+            for symbol in book
+            if str(symbol).upper() not in ("BIL", "CASH")
+        }
+
+    def resolve_entry_cost_basis(
+        self,
+        date_str: Optional[str] = None,
+        strategy_key: Optional[str] = None,
+        universe_key: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """The cost basis IN FORCE for a session, plus WHICH mechanism produced it.
+
+        Precedence (the operator's contract -- an unchanged basis must not change):
+          1. THIS session's manual sidecar (`operator_holdings.json.entry_prices`)
+             -> `operator_fill`.  It is the operator's own assertion: returned VERBATIM
+             (never book-filtered) and merged OVER anything inherited, so editing one
+             symbol's cost cannot wipe the rest of the map.
+          2. The nearest EARLIER session whose `account_state` carries
+             `entry_cost_basis` -> `prior_state`.  UNBOUNDED in time: no day boundary,
+             holiday or deploy may drop a basis the operator did not change.
+          3. The bounded sidecar walk (`ENTRY_PRICES_BACKFILL_MAX_SESSIONS`)
+             -> `sidecar_backfill`.  LAST RESORT, reached only when the state chain is
+             missing or broken -- e.g. an archive restored from a copy, or rounds that predate
+             the `entry_cost_basis` keys.
+
+        INHERITED maps (2 and 3) are restricted to symbols this session's book holds AND
+        that the previous session's book already held.  That single rule implements both
+        halves of the contract: a full liquidation drops the number (the symbol is gone from
+        the book), and a re-entry starts blank (it was absent from the previous book, so the
+        old lot's cost is never reused).
+
+        Symbols held with NO basis are reported in `entry_price_reference` with
+        `entry_price_approx = True`; they are NEVER put into `entry_prices`.
+        """
+        date_str = validate_date_str(date_str)
+        run_dir: Optional[str] = None
+        if date_str:
+            run_dir = self.find_existing_run_base_dir(
+                strategy_key, universe_key, date_str
+            )
+            if run_dir is None and strategy_key and universe_key:
+                # Synthesis keeps the walk anchored to this strategy/universe on a fresh
+                # morning (the requested date has no directory yet).
+                run_dir = self.get_run_dir(
+                    strategy_key, universe_key, date_str, prefer_existing=False
+                )
+        elif strategy_key and universe_key:
+            runs = self.list_runs(
+                strategy_key=strategy_key, universe_key=universe_key, require_both=True
+            )
+            if runs:
+                run_dir = runs[0].get("path")
+
+        result: Dict[str, Any] = {
+            ENTRY_PRICES_FIELD: None,
+            ENTRY_PRICES_SOURCE_DATE_FIELD: None,
+            ENTRY_COST_BASIS_SOURCE_FIELD: None,
+            ENTRY_PRICE_APPROX_FIELD: False,
+            ENTRY_PRICE_REFERENCE_FIELD: {},
+        }
+        if not run_dir:
+            return result
+
+        session_dir = self._session_date_dir_for_run_dir(run_dir) or run_dir
+        earlier_dirs = self._earlier_session_date_dirs(run_dir, None)
+
+        # Held-now AND held-before: the only symbols an inherited cost may survive on.
+        allowed: Optional[Set[str]] = None
+        held_now = self._session_book_symbols(
+            session_dir, strategy_key, universe_key
+        )
+        held_prev = (
+            self._session_book_symbols(earlier_dirs[0], strategy_key, universe_key)
+            if earlier_dirs
+            else None
+        )
+        if held_now is not None and held_prev is not None:
+            allowed = held_now & held_prev
+        elif held_now is not None:
+            allowed = held_now
+        else:
+            allowed = held_prev
+
+        def _restrict(mapping: Dict[str, float]) -> Dict[str, float]:
+            if allowed is None:
+                return dict(mapping)
+            return {s: p for s, p in mapping.items() if s in allowed}
+
+        # 1. This session's own manual sidecar.
+        own_prices, own_source_date = self._entry_prices_in_session(run_dir)
+
+        # 2. State inheritance from the nearest earlier round that recorded a basis.
+        inherited: Dict[str, float] = {}
+        inherited_source_date: Optional[str] = None
+        for earlier_dir in earlier_dirs:
+            prices, entered_on = self._cost_basis_from_state_lineage(earlier_dir)
+            if prices:
+                inherited = _restrict(prices)
+                inherited_source_date = entered_on or os.path.basename(earlier_dir)
+                break
+
+        combined: Dict[str, float] = dict(inherited)
+        if own_prices:
+            combined.update(own_prices)
+            source = ENTRY_COST_BASIS_SOURCE_OPERATOR_FILL
+            source_date = own_source_date
+        elif combined:
+            source = ENTRY_COST_BASIS_SOURCE_PRIOR_STATE
+            source_date = inherited_source_date
+        else:
+            source = None
+            source_date = None
+
+        # 3. Bounded sidecar backfill -- only for an unusable/absent state chain.
+        if not combined:
+            backfill, backfill_date = self.operator_entry_prices_with_source_for_run_dir(
+                run_dir
+            )
+            if backfill:
+                combined = _restrict(backfill)
+                if combined:
+                    source = ENTRY_COST_BASIS_SOURCE_SIDECAR_BACKFILL
+                    source_date = backfill_date
+
+        # Reference-price fallback for positions with no cost at all (freshly reopened).
+        # Scope: symbols held IN THIS SESSION's book (a re-entered lot is held now but was not
+        # held before, so it is absent from the inherited map AND from the filter above).
+        reference: Dict[str, float] = {}
+        basis_scope = held_now if held_now is not None else (allowed or set())
+        if basis_scope:
+            missing = sorted(symbol for symbol in basis_scope if symbol not in combined)
+            if missing:
+                ref_prices = self._reference_prices_for_session(session_dir)
+                if not ref_prices and earlier_dirs:
+                    ref_prices = self._reference_prices_for_session(earlier_dirs[0])
+                reference = {
+                    symbol: ref_prices[symbol]
+                    for symbol in missing
+                    if symbol in ref_prices
+                }
+
+        result[ENTRY_PRICES_FIELD] = combined or None
+        result[ENTRY_PRICES_SOURCE_DATE_FIELD] = source_date
+        result[ENTRY_COST_BASIS_SOURCE_FIELD] = source
+        result[ENTRY_PRICE_APPROX_FIELD] = bool(reference)
+        result[ENTRY_PRICE_REFERENCE_FIELD] = reference
+        return result
 
     def _display_book_for_run_dir(
         self, run_dir: Optional[str]
@@ -3507,6 +4065,7 @@ class StorageManager:
         universe_key: Optional[str] = None,
         run_dir: Optional[str] = None,
         confirm_plan_book: bool = False,
+        entry_prices: Optional[Dict[str, float]] = None,
     ) -> None:
         """Persist the operator's holdings input into the day's archive snapshot.
 
@@ -3536,6 +4095,16 @@ class StorageManager:
         `os.makedirs`, so a refused save leaves no trace, and it never runs for a
         deploy-path save (`run_dir` pinned): that arm is already guarded by `edited` in
         `execution_service`.
+
+        (Phase A, 2026-11-30) `entry_prices` is the operator's hand-maintained WEIGHTED cost
+        basis (元/股, symbol -> price).  It is written ONLY to the MANUAL-save sidecar as
+        `entry_prices` + `entry_prices_source: operator_fill` +
+        `entry_prices_semantics: operator_weighted_cost` + `entry_prices_input_at`, because
+        `holdings.json` must keep its byte-identical `{symbol: shares}` shape (multiple
+        readers depend on it).  `None`/`{}` means "not provided": the sidecar is then
+        written WITHOUT those keys, byte-comparable to a pre-Phase-A file.  A deploy-path
+        save (`run_dir` pinned) never writes the sidecar at all, so it can never carry
+        prices either.  Nothing here feeds an exit/stop-loss/P&L decision.
         """
         date_str = validate_date_str(date_str)
         if date_str and run_dir is None and not confirm_plan_book:
@@ -3549,14 +4118,23 @@ class StorageManager:
                 # byte-identical (other readers depend on it); this file only ADDS the
                 # "a human reviewed this" fact.  Rewritten on every manual save, so a
                 # later correction (a fuller fill) supersedes the earlier one.
-                self._save_json(
-                    os.path.join(daily_dir, OPERATOR_HOLDINGS_FILENAME),
-                    {
-                        "saved_at": datetime.now().astimezone().isoformat(),
-                        "source": OPERATOR_MANUAL_CORRECTION_SOURCE,
-                        "holdings": holdings,
-                    },
-                )
+                now_iso = datetime.now().astimezone().isoformat()
+                sidecar: Dict[str, Any] = {
+                    "saved_at": now_iso,
+                    "source": OPERATOR_MANUAL_CORRECTION_SOURCE,
+                    "holdings": holdings,
+                }
+                cleaned_entry_prices = self._entry_prices_from_envelope(
+                    {ENTRY_PRICES_FIELD: entry_prices}
+                ) if entry_prices else None
+                if cleaned_entry_prices:
+                    sidecar[ENTRY_PRICES_FIELD] = cleaned_entry_prices
+                    sidecar[ENTRY_PRICES_SOURCE_FIELD] = ENTRY_PRICES_SOURCE_OPERATOR_FILL
+                    sidecar[ENTRY_PRICES_SEMANTICS_FIELD] = (
+                        ENTRY_PRICES_SEMANTICS_OPERATOR_WEIGHTED_COST
+                    )
+                    sidecar[ENTRY_PRICES_INPUT_AT_FIELD] = now_iso
+                self._save_json(os.path.join(daily_dir, OPERATOR_HOLDINGS_FILENAME), sidecar)
 
     # --------------------------------------------------------------------------
     # Market clock: single owner of the daily-archive date key (L2.4 / L2.5)

@@ -13,6 +13,25 @@
         selectedMatrixId: "tri_core_blend",
         currentDate: new Date().toISOString().split("T")[0],
         holdings: {},
+        // (Phase A carry-over, 2026-11-30) The operator's 加权成交价 map (`symbol -> 元/股`)
+        // for the book CURRENTLY on screen, as returned by `GET /api/holdings`.
+        //
+        // WHY A CACHE: `renderHoldingsTable` deletes every row and rebuilds it from the
+        // arguments it is handed, so any repaint that forgets the third argument blanks the
+        // cost column visually (the data was never lost -- only the paint was).  Deploy
+        // refreshes repaint the table from a PLAN (`refreshHoldingsAfterDeploy`), which the
+        // server does not annotate with costs, so the last fetched map has to be available
+        // to pass in.
+        //
+        // ONLY the sidecar-derived map is ever stored here: never
+        // `account_state.entry_prices` (the engine's rolling REFERENCE price), because
+        // pre-filling that would disguise a guess as a fill (see `renderHoldingsTable`).
+        entryPrices: {},
+        // (2026-12-01, state-inheritance contract) HOW the cached cost basis was produced:
+        // `prior_state` (inherited from the previous round's `account_state` -- the operator
+        // did not change it, so it must not change), `sidecar_backfill` (bounded last resort),
+        // or `null` (this session's own operator save).  Display/logging only.
+        entryCostBasisSource: null,
         // (ITEM 1, 2026-10-30) Did a HUMAN actually touch the holdings table since it was last
         // painted from a bundle?  `renderHoldingsTable` clears it (the table then mirrors the
         // ARCHIVE/plan verbatim); the delegated `input`/`change` handler on `tbody-holdings`
@@ -130,6 +149,7 @@
         cashLastRecord: document.getElementById("cash-last-record"),
         inputIntradayPublishAfter: document.getElementById("input-intraday-publish-after"),
         inputNavOverride: document.getElementById("input-nav-override"),
+        inputUseOperatorCostBasis: document.getElementById("input-use-operator-cost-basis"),
         inputPeakNav: document.getElementById("input-peak-nav"),
         selectProvider: document.getElementById("select-provider"),
         btnRunHealth: document.getElementById("btn-run-health"),
@@ -598,7 +618,9 @@
         applyRunResultTimebase(bundle);
 
         if (bundle.holdings && Object.keys(bundle.holdings).length > 0) {
-            renderHoldingsTable(bundle.holdings, priceMap);
+            // (Phase A carry-over) Pass the cached cost map: a bundle repaint without it
+            // blanks the 加权成交价 column (the data is only ever in the sidecar).
+            renderHoldingsTable(bundle.holdings, priceMap, state.entryPrices || {});
             recalcHoldings();
             fetchQuotesForCurrentHoldings();
         } else {
@@ -639,6 +661,11 @@
             const res = await fetch(`/api/runs/latest?strategy=${encodeURIComponent(keys.stratKey)}&universe=${encodeURIComponent(keys.univKey)}`, { cache: "no-store" });
             if (res.ok) {
                 const bundle = await res.json();
+                // (2026-12-01) Seed the operator costs BEFORE the bundle repaints the table:
+                // `renderRunBundle` paints with `state.entryPrices`, and a first-screen load
+                // may never have called `loadHoldings`, which is where that cache used to be
+                // filled.  Without this the 加权成交价 column came up empty on a fresh page.
+                await syncEntryPricesForPanel(bundle.date || el.inputDate?.value || state.currentDate);
                 renderRunBundle(bundle);
                 if (bundle.date) {
                     el.inputDate.value = bundle.date;
@@ -754,6 +781,8 @@
                 const hasTicket = bundle.has_csv || (bundle.trading_ticket && bundle.trading_ticket.length > 0);
                 if (hasHealth || hasTicket) {
                     state.isHistoricalView = true;
+                    // (2026-12-01) Costs BEFORE the paint: see `syncEntryPricesForPanel`.
+                    await syncEntryPricesForPanel(targetDate);
                     renderRunBundle(bundle);
                     if (el.selectHistoryDate) {
                         el.selectHistoryDate.value = targetDate;
@@ -804,13 +833,21 @@
 
                     // Load holdings
                     state.holdings = prevData.holdings || {};
+                    // (2026-12-01) The first screen of a fresh day lands HERE (today's dated
+                    // dir does not exist yet).  The previous round's book is re-painted, so the
+                    // operator's cost basis must be re-seeded first -- otherwise the table is
+                    // painted with `{}` and the 加权成交价 column comes up empty although the
+                    // backend can serve the inherited basis for `targetDate`.
+                    await syncEntryPricesForPanel(targetDate);
                     const priceMap = prevData.prices ? { ...prevData.prices } : {};
                     if (prevData.bundle?.trading_ticket) {
                         prevData.bundle.trading_ticket.forEach(t => {
                             if (t.symbol && t.price) priceMap[t.symbol.toUpperCase()] = parseFloat(t.price);
                         });
                     }
-                    renderHoldingsTable(state.holdings, priceMap);
+                    // (Phase A carry-over) Same rule: the previous round's book is re-painted
+                    // with the costs already fetched for the panel.
+                    renderHoldingsTable(state.holdings, priceMap, state.entryPrices || {});
                     recalcHoldings();
                     fetchQuotesForCurrentHoldings();
 
@@ -1443,6 +1480,81 @@
     }
 
     /**
+     * Fetch the operator 加权成交价 map from `GET /api/holdings` for the panel.
+     *
+     * (Phase A carry-over, 2026-11-30) Returns `{ entryPrices, sourceDate }` on a 2xx
+     * response -- `entryPrices` may legitimately be `{}` (this session has no operator cost
+     * basis), and `sourceDate` is the day the winning sidecar was written on (`null` when the
+     * server did not attach one).  Returns `null` when the request itself failed, so callers
+     * can keep whatever they already had instead of blanking the column.
+     *
+     * `entry_prices_source_date` is split out exactly like `entry_prices`: neither key is a
+     * holding symbol, and both would otherwise be painted as one.
+     */
+    async function fetchEntryPricesForPanel(dateStr) {
+        const targetDate = dateStr || el.inputDate?.value || state.currentDate;
+        const keys = getActiveKeys();
+        const params = new URLSearchParams();
+        if (targetDate) params.append("date", targetDate);
+        if (keys.stratKey) params.append("strategy", keys.stratKey);
+        if (keys.univKey) params.append("universe", keys.univKey);
+        let url = "/api/holdings";
+        if (params.toString()) url += `?${params.toString()}`;
+        try {
+            const res = await fetch(url, { cache: "no-store" });
+            if (!res.ok) return null;
+            const payload = await res.json();
+            const entryPrices = {};
+            let sourceDate = null;
+            let source = null;
+            Object.entries(payload || {}).forEach(([key, value]) => {
+                if (key === "entry_prices" && value && typeof value === "object") {
+                    Object.assign(entryPrices, value);
+                } else if (key === "entry_prices_source_date" && typeof value === "string") {
+                    sourceDate = value;
+                } else if (key === "entry_cost_basis_source" && typeof value === "string") {
+                    // (2026-12-01) WHICH mechanism produced the basis: `prior_state` (inherited
+                    // from the previous round -- an unchanged basis), `sidecar_backfill` (the
+                    // bounded last resort) or absent (this session's own operator save).
+                    source = value;
+                }
+            });
+            return { entryPrices, sourceDate, source };
+        } catch (err) {
+            console.warn("读取 /api/holdings 加权成交价失败（保留内存缓存，不清空该列）:", err);
+            return null;
+        }
+    }
+
+    /**
+     * Seed `state.entryPrices` from the server BEFORE a repaint, and remember the provenance.
+     *
+     * (2026-12-01) WHY: the first screen of the day usually has NO archive for the selected
+     * date, so `handleDateSelected` takes the `/api/runs/previous` carry-over path and paints
+     * the book directly.  That path never called `loadHoldings`, so `state.entryPrices` was
+     * `{}` and the 加权成交价 column came up empty even though the backend could serve the
+     * inherited cost.  Seeding here (rather than only inside `loadHoldings`) makes every
+     * repaint site paint the same numbers.
+     *
+     * A failed request keeps whatever is cached: a blank column reads as "never filled in".
+     */
+    async function syncEntryPricesForPanel(dateStr) {
+        const payload = await fetchEntryPricesForPanel(dateStr);
+        if (!payload) return null;
+        state.entryPrices = payload.entryPrices;
+        state.entryPricesSourceDate = payload.sourceDate;
+        state.entryCostBasisSource = payload.source;
+        if (payload.sourceDate) {
+            const requestedDate = dateStr || el.inputDate?.value || state.currentDate;
+            const carried = payload.sourceDate !== requestedDate;
+            logConsole(`[HOLDINGS] 加权成交价来源日 ${payload.sourceDate}`
+                + (payload.source ? `（来源: ${payload.source}）` : "")
+                + (carried ? `（沿用自 ${payload.sourceDate} 的录入，非 ${requestedDate} 当天填写）` : "（当天录入）"));
+        }
+        return payload;
+    }
+
+    /**
      * Re-render the holdings table from a deploy response.
      *
      * Source priority:
@@ -1512,7 +1624,31 @@
         // is exactly what printed 67,946.52 instead of 69,033.52 on the 2026-11-18 round.
         applyRunResultTimebase(data);
         state.holdings = plan;
-        renderHoldingsTable(state.holdings);
+        // (Phase A carry-over, 2026-11-30) Re-read the operator 加权成交价 from the SERVER and
+        // repaint with it, BEFORE the plan notice is re-shown (`renderHoldingsTable` clears
+        // that notice).  A repaint that forgets the third argument blanks the cost column even
+        // though no data was lost -- and this is the exact path that did it (the deploy response
+        // carries a plan, not the sidecar's costs).
+        //
+        // On a network failure `fetchEntryPricesForPanel` returns null and we keep
+        // `state.entryPrices`: clearing the column would read as "no cost basis was ever
+        // entered", which is precisely the false state this fix removes.
+        const entryPricePayload = await fetchEntryPricesForPanel(
+            (data && data.date) || state.currentDate
+        );
+        if (entryPricePayload) {
+            state.entryPrices = entryPricePayload.entryPrices;
+            state.entryPricesSourceDate = entryPricePayload.sourceDate;
+            if (entryPricePayload.sourceDate) {
+                // Disclose a CARRIED basis: the number was entered on an earlier day (a deploy
+                // never writes `operator_holdings.json`), so it must not look like today's input.
+                const requestedDate = (data && data.date) || state.currentDate;
+                const carried = entryPricePayload.sourceDate !== requestedDate;
+                logConsole(`[HOLDINGS] 加权成交价来源日 ${entryPricePayload.sourceDate}`
+                    + (carried ? `（沿用自 ${entryPricePayload.sourceDate} 的录入，非 ${requestedDate} 当天填写）` : "（当天录入）"));
+            }
+        }
+        renderHoldingsTable(state.holdings, {}, state.entryPrices || {});
         recalcHoldings();
         fetchQuotesForCurrentHoldings();
         showHoldingsPlanNotice({
@@ -1523,7 +1659,7 @@
             + `（${Object.keys(plan).length} 项）—— 该表为计划持仓，非成交回执。`);
     }
 
-    function renderHoldingsTable(holdingsMap, priceMap = {}) {
+    function renderHoldingsTable(holdingsMap, priceMap = {}, entryPrices = {}) {
         // Any generic render means the table no longer necessarily holds the ticket's
         // planned book (archive view / API reload / manual save), so the provenance banner
         // is dropped here; `refreshHoldingsAfterDeploy` re-shows it right after rendering.
@@ -1544,20 +1680,24 @@
         keys.forEach(sym => {
             const val = holdingsMap[sym];
             const price = priceMap[sym.toUpperCase()] !== undefined ? priceMap[sym.toUpperCase()] : (priceMap[sym] !== undefined ? priceMap[sym] : null);
+            // (Phase A) 加权成交价 ONLY from the operator sidecar.  A symbol with no entry
+            // stays blank on purpose: `account_state.entry_prices` is the engine's rolling
+            // REFERENCE, and pre-filling it here would disguise a guess as a fill.
+            const entryPrice = entryPrices[sym] ?? entryPrices[sym.toUpperCase()] ?? null;
             if (typeof val === "number") {
                 if (val <= 1.0 && !Number.isInteger(val)) {
-                    addHoldingRow(sym, null, val, price);
+                    addHoldingRow(sym, null, val, price, entryPrice);
                 } else {
-                    addHoldingRow(sym, parseInt(val), null, price);
+                    addHoldingRow(sym, parseInt(val), null, price, entryPrice);
                 }
             } else if (val && typeof val === "object") {
                 const p = price !== null ? price : (val.price || null);
-                addHoldingRow(sym, val.shares || 0, val.weight || null, p);
+                addHoldingRow(sym, val.shares || 0, val.weight || null, p, entryPrice);
             }
         });
     }
 
-    function addHoldingRow(symbol = "", shares = 0, weight = null, price = null) {
+    function addHoldingRow(symbol = "", shares = 0, weight = null, price = null, entryPrice = null) {
         const tr = document.createElement("tr");
 
         const tdSym = document.createElement("td");
@@ -1605,6 +1745,23 @@
         }
         tdPrice.setAttribute("data-label", "参考价格");
 
+        // (Phase A) 加权成交价 -- the operator's hand-maintained weighted cost.  Blank means
+        // "not provided" (the engine falls back to its own reference price); 0 is never
+        // written here, so an empty cell stays distinguishable from a real cost of zero.
+        const tdEntry = document.createElement("td");
+        const inEntry = document.createElement("input");
+        inEntry.type = "number";
+        inEntry.step = "0.01";
+        inEntry.min = "0";
+        inEntry.className = "form-input form-input-sm holding-entry-price";
+        inEntry.placeholder = "加权成交价";
+        inEntry.title = "加权成交价（元/股）：由操作员手工维护，加仓后请手工更新；"
+            + "留空表示未提供，系统将沿用参考价（可能偏差较大）。";
+        inEntry.value = (entryPrice !== null && entryPrice !== undefined
+            && !isNaN(Number(entryPrice)) && Number(entryPrice) > 0) ? entryPrice : "";
+        tdEntry.setAttribute("data-label", "加权成交价");
+        tdEntry.appendChild(inEntry);
+
         const tdVal = document.createElement("td");
         tdVal.className = "holding-val font-mono";
         tdVal.textContent = "¥0.00";
@@ -1637,11 +1794,40 @@
         tr.appendChild(tdShares);
         tr.appendChild(tdWeight);
         tr.appendChild(tdPrice);
+        tr.appendChild(tdEntry);
         tr.appendChild(tdVal);
         tr.appendChild(tdAction);
 
         el.tbodyHoldings.appendChild(tr);
         recalcHoldings();
+        checkHoldingsTableColumnAlignment();
+    }
+
+    // (CACHE, 2026-12-01) "new app.js + old index.html" pair guard.  A mixed static pair is
+    // what put the weighted-cost input under the 市值 header: the row grew a cell the stale
+    // <thead> does not describe.  index.html now version-stamps its js/css (`?v=20261201a`)
+    // and is served `Cache-Control: no-store`, but a browser can still hold a stale copy, so
+    // say it out loud.  READ-ONLY on purpose: this never repairs the DOM, it only points the
+    // operator at Ctrl+Shift+R.
+    let holdingsColumnMismatchWarned = false;
+    function checkHoldingsTableColumnAlignment() {
+        if (holdingsColumnMismatchWarned) return;
+        const table = document.getElementById("table-holdings");
+        if (!table || !el.tbodyHoldings) return;
+        const thCount = table.querySelectorAll("thead th").length;
+        if (thCount === 0) return;
+        const rows = el.tbodyHoldings.querySelectorAll("tr");
+        for (const r of rows) {
+            const tdCount = r.querySelectorAll("td").length;
+            if (tdCount === 0 || tdCount === thCount) continue;
+            holdingsColumnMismatchWarned = true;
+            console.warn(
+                `[HOLDINGS] 持仓表格列数不一致：表头 ${thCount} 列，数据行 ${tdCount} 列 —— `
+                + "静态资源版本不一致（app.js 与 index.html 不是同一版本），"
+                + "请强制刷新（Ctrl+Shift+R）后重试。"
+            );
+            return;
+        }
     }
 
     // -- (fix 1, 2026-10-30) an EMPTY book is never "confirmed all-cash" by accident -----
@@ -1691,6 +1877,26 @@
         return holdings;
     }
 
+    // (Phase A) 加权成交价 submitted with the book.  Only symbols with a POSITIVE value are
+    // sent, and an all-blank column sends NO key at all -- so an ordinary save keeps its
+    // pre-Phase-A payload and the sidecar stays byte-comparable to an old one.  Never
+    // defaulted to 0: blank means "the operator did not provide a cost", not "cost is zero".
+    function getEntryPricesFromTable() {
+        const rows = el.tbodyHoldings.querySelectorAll("tr");
+        const entryPrices = {};
+        rows.forEach(r => {
+            const sym = r.querySelector(".holding-sym")?.value.trim().toUpperCase();
+            if (!sym) return;
+            const raw = String(r.querySelector(".holding-entry-price")?.value ?? "").trim();
+            if (raw === "") return;
+            const val = parseFloat(raw);
+            if (!isNaN(val) && isFinite(val) && val > 0) {
+                entryPrices[sym] = val;
+            }
+        });
+        return entryPrices;
+    }
+
     // Cash balance for the dividend-aware NAV engine. Blank means "let the engine value the
     // parked-cash holding (BIL / 511880)" -- NOT zero, and NOT "infer from NAV - equity".
     // Sending 0 would silently understate NAV, so an empty field must stay `null`.
@@ -1705,6 +1911,16 @@
 
     function getNavOverrideInput() {
         return !!(el.inputNavOverride && el.inputNavOverride.checked);
+    }
+
+    // (Phase B, 2026-11-30) Stage-2 lifecycle cost anchor: `true` -> the backend appends
+    // `--use-operator-cost-basis` (stops/peak-drawdown/breakdown anchored on the operator's
+    // weighted fill price). The checkbox ships UNTICKED (reverted 2026-11-30, AGENTS Rule 9),
+    // so a missing element reads as `false` too -- nothing silently turns the behaviour on,
+    // and `false` leaves the child argv byte-identical to the reference-price path.
+    function getOperatorCostBasisInput() {
+        if (!el.inputUseOperatorCostBasis) return false;
+        return !!el.inputUseOperatorCostBasis.checked;
     }
 
     // (P1-1, 2026-11-12) Optional override of the children's 20:00 5m-publication default.
@@ -2051,9 +2267,42 @@
 
             const res = await fetch(url);
             if (res.ok) {
-                const data = await res.json();
-                state.holdings = data || {};
-                renderHoldingsTable(state.holdings);
+                const payload = await res.json();
+                // (Phase A) `entry_prices` is an ADDITIVE provenance key on the same JSON
+                // object (absent when this session has no operator cost basis).  Split it out
+                // so it can never be rendered as a holding symbol.  `entry_prices_source_date`
+                // is its provenance sibling (the day the value was entered on, which may be an
+                // EARLIER session -- the backend carries it forward, bounded) and is split out
+                // for the same reason: it is not a holding either.
+                const entryPrices = {};
+                const book = {};
+                let entryPricesSourceDate = null;
+                let entryCostBasisSource = null;
+                Object.entries(payload || {}).forEach(([key, value]) => {
+                    if (key === "entry_prices" && value && typeof value === "object") {
+                        Object.assign(entryPrices, value);
+                    } else if (key === "entry_prices_source_date" && typeof value === "string") {
+                        entryPricesSourceDate = value;
+                    } else if (key === "entry_cost_basis_source" && typeof value === "string") {
+                        // (2026-12-01) `prior_state` / `sidecar_backfill`; absent = own save.
+                        entryCostBasisSource = value;
+                    } else if (key === "entry_price_approx" || key === "entry_price_reference") {
+                        // DISCLOSED APPROXIMATION for freshly (re)opened positions: kept OUT of
+                        // the cost column (never painted as an operator fill), read by the UI's
+                        // diagnostic log only.
+                        return;
+                    } else {
+                        book[key] = value;
+                    }
+                });
+                state.holdings = book;
+                // (Phase A carry-over, 2026-11-30) Cache the operator's cost map so every later
+                // repaint (a deploy's plan refresh, a previous-run carry-over) can pass it as
+                // `renderHoldingsTable`'s third argument instead of blanking the column.
+                state.entryPrices = entryPrices;
+                state.entryPricesSourceDate = entryPricesSourceDate;
+                state.entryCostBasisSource = entryCostBasisSource;
+                renderHoldingsTable(state.holdings, {}, state.entryPrices);
                 recalcHoldings();
                 fetchQuotesForCurrentHoldings();
             }
@@ -2132,6 +2381,7 @@
 
     async function saveHoldings() {
         const holdings = getHoldingsFromTable();
+        const entryPrices = getEntryPricesFromTable();
         const dateVal = el.inputDate.value || state.currentDate;
         const nav = parseFloat(el.inputValue.value) || 100000.0;
         const keys = getActiveKeys();
@@ -2149,6 +2399,9 @@
                 cash: getCashInput(),
                 strategy_key: keys.stratKey,
                 universe_key: keys.univKey,
+                // (Phase A) Only when the operator actually supplied a weighted cost; an
+                // all-blank column omits the key entirely.
+                ...(Object.keys(entryPrices).length ? { entry_prices: entryPrices } : {}),
                 // Present ONLY on the re-submit the operator explicitly accepted above.
                 ...(confirmPlanBook ? { confirm_plan_book: true } : {}),
             }),
@@ -2474,6 +2727,12 @@
             // so the server-side refusal (`UnconfirmedPlanAsInputError`) stays out of the
             // way.
             current_holdings: (state.holdingsEdited || emptyBookConfirmed === true) ? holdings : null,
+            // (Phase B, 2026-11-30) Deploy-only key (Stage 2 has no cost anchor): the
+            // checkbox is unticked by default (Rule 9, reverted 2026-11-30), so this is
+            // normally `false` and the backend omits `--use-operator-cost-basis`. Read here
+            // rather than from `baseParams`, because `getExecutionParams()` is shared with
+            // the Stage-1 gate, which does not model the field.
+            use_operator_cost_basis: getOperatorCostBasisInput(),
         };
         if (state.holdingsEdited) deployParams.edited = true;
         if (emptyBookConfirmed === true) deployParams.confirm_empty_book = true;
@@ -2558,6 +2817,11 @@
             // `confirm_empty_book` can authorise the all-cash deploy; only an actually
             // edited table is marked `edited`.
             current_holdings: (state.holdingsEdited || emptyBookConfirmed === true) ? holdings : null,
+            // (Phase B, 2026-11-30) Same deploy-only key as `runLiveDeploy`: this literal
+            // spreads `baseParams` (the Stage-1 object), so the cost-anchor toggle has to be
+            // named here for the full-workflow Stage 2 to honour the checkbox (unticked by
+            // default since the 2026-11-30 Rule 9 revert).
+            use_operator_cost_basis: getOperatorCostBasisInput(),
         };
         if (state.holdingsEdited) deployParams.edited = true;
         if (emptyBookConfirmed === true) deployParams.confirm_empty_book = true;
@@ -3090,6 +3354,8 @@
             if (!res.ok) throw new Error("无法加载该日期的历史归档");
             const bundle = await res.json();
 
+            // (2026-12-01) Seed the operator costs for THIS archived date before painting.
+            await syncEntryPricesForPanel(dateStr);
             renderRunBundle(bundle);
 
             el.inputDate.value = dateStr;

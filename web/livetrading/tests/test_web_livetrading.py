@@ -1560,8 +1560,10 @@ def test_app_js_date_change_and_previous_fallback():
     # 2. handleDateSelected fetches /api/runs/previous
     assert "/api/runs/previous?date=" in content
 
-    # 3. handleDateSelected updates state.holdings and calls renderHoldingsTable
-    assert "renderHoldingsTable(state.holdings)" in content
+    # 3. handleDateSelected updates state.holdings and calls renderHoldingsTable.  The third
+    # argument is the operator's cached 加权成交价 map (Phase A carry-over, 2026-11-30): a
+    # repaint without it blanks that column.
+    assert "renderHoldingsTable(state.holdings, priceMap, state.entryPrices || {})" in content
     assert "recalcHoldings()" in content
 
     # 4. handleDateSelected resets displays when no run exists

@@ -1,7 +1,8 @@
 """Pydantic data models for the Live Trading Deployment Web Application."""
 
+import math
 from typing import Any, Dict, List, Optional
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 #: (`NV16`, 2026-11-17) `allow_intraday` is SPLIT BY PATH, not uniform across the three models:
 #:
@@ -71,6 +72,47 @@ class HoldingsUpdateModel(BaseModel):
     cash: Optional[float] = Field(None, description="Explicit cash balance; blank = use the BIL/511880 market value")
     strategy_key: Optional[str] = Field(None, description="Strategy identifier key")
     universe_key: Optional[str] = Field(None, description="Universe identifier key")
+    #: (Phase A, 2026-11-30) Operator-maintained WEIGHTED cost basis (元/股), symbol -> price.
+    #:
+    #: SEMANTICS: this is the加权成交价 (weighted average fill cost) the OPERATOR keeps by
+    #: hand -- after every add/reduce they must update it themselves; the script does NOT
+    #: roll it forward automatically.  It is advisory provenance only in Phase A: it is
+    #: recorded in the `operator_holdings.json` sidecar (and later as
+    #: `account_state.entry_cost_basis`) but NEVER feeds exit / stop-loss / P&L decisions.
+    #: `holdings.json` itself stays a byte-identical `{symbol: shares}` map, so this field
+    #: must never be merged into it.
+    entry_prices: Optional[Dict[str, float]] = Field(
+        None,
+        description=(
+            "加权成交价（元/股）。由操作员维护：每次加仓/减仓后需手工更新为该标的的"
+            "加权成本，脚本不做自动滚动加权。"
+        ),
+    )
+
+    @field_validator("entry_prices", mode="before")
+    @classmethod
+    def _validate_entry_prices(cls, value: Any) -> Optional[Dict[str, float]]:
+        """Only positive, finite floats are accepted; anything else is a 422.
+
+        `mode="before"` is deliberate: the default (after) validator would let pydantic
+        coerce a JSON string like `"12.5"` into a float, which the contract explicitly
+        forbids -- a string is a malformed operator input, not a price.
+        """
+        if value is None:
+            return None
+        if not isinstance(value, dict):
+            raise ValueError("entry_prices 必须是以 symbol -> 加权成交价为键值的对象")
+        cleaned: Dict[str, float] = {}
+        for symbol, price in value.items():
+            if isinstance(price, bool) or not isinstance(price, (int, float)):
+                raise ValueError(f"entry_prices[{symbol!r}] 必须是数值（元/股）")
+            numeric = float(price)
+            if not math.isfinite(numeric) or numeric <= 0:
+                raise ValueError(
+                    f"entry_prices[{symbol!r}] 必须是正的有限数值（元/股）"
+                )
+            cleaned[str(symbol)] = numeric
+        return cleaned
 
 
 class AccountStateModel(BaseModel):
@@ -219,6 +261,24 @@ class RunDeployRequest(BaseModel):
         description=(
             "5m 当日数据的发布时刻 HH:MM（00:00–23:59，默认留空=沿用子进程的 20:00）；"
             "与 Stage-1 门禁保持同一口径"
+        ),
+    )
+    #: (Phase B, 2026-11-30) THE WEB DEFAULT IS OFF (reverted 2026-11-30, AGENTS Rule 9).
+    #:
+    #: `run_live_strategy.py` grew `--use-operator-cost-basis` as an opt-in Phase-B PARITY
+    #: repair (the backtest anchors stops on the fill price; live used the decision-day
+    #: reference). It shipped default-OFF there. The web layer briefly made it default-ON
+    #: at the operator's request, but that flip had no walkforward ablation behind it, so
+    #: Rule 9 sends it back to opt-in: `False` is the MODEL default again, and a client
+    #: that omits the field gets the pre-toggle behaviour.
+    #:
+    #: `False` -> the flag is NOT appended at all, so the child argv is byte-identical to
+    #: the pre-toggle one (the fallback path). The child's global kill-switch
+    #: `LIVETRADING_DISABLE_OPERATOR_COST_BASIS=1` still wins over `true`.
+    use_operator_cost_basis: bool = Field(
+        False,
+        description=(
+            "成本锚使用操作员维护的加权成交价（默认关闭；开启后止损/回撤判定以真实成本为锚）"
         ),
     )
 

@@ -4,7 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
     <title>实盘量化交易与风控部署平台 | Live Trading Station</title>
-    <link rel="stylesheet" href="/static/css/style.css">
+    <link rel="stylesheet" href="/static/css/style.css?v=20261201a">
     <link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>📈</text></svg>">
 </head>
 <body>
@@ -178,6 +178,22 @@
                         <input type="number" id="input-cash" class="form-input form-input-sm"
                                step="0.01" min="0" placeholder="留空则用 BIL/511880 市值">
                     </div>
+                    <!-- (Phase B, 2026-11-30) Lifecycle cost anchor for Stage 2: forward
+                         `--use-operator-cost-basis` so stops / peak drawdown / breakdown use
+                         the operator's weighted fill price (`entry_cost_basis`) instead of
+                         the decision-day reference price. UNTICKED by default (reverted
+                         2026-11-30, AGENTS Rule 9: no walkforward ablation backs the flip);
+                         tick to opt in. The child's
+                         `LIVETRADING_DISABLE_OPERATOR_COST_BASIS=1` kill-switch still wins
+                         over a ticked box. -->
+                    <div class="form-group nav-cash-row">
+                        <label class="chk-inline"
+                               for="input-use-operator-cost-basis"
+                               title="开启后以你维护的加权成交价作为成本基准（止损/回撤判定更准）。未录入成本的标的自动回落参考价并标记 approx。（默认关闭：该行为尚无 walkforward 消融背书，按 Rule 9 暂不默认启用）">
+                            <input type="checkbox" id="input-use-operator-cost-basis">
+                            <span>成本锚使用加权成交价（推荐）</span>
+                        </label>
+                    </div>
                     <!-- (P1-3, 2026-11-12) WHERE/WHEN the last recorded cash leg was
                          adopted (`cash_as_of_source` / `cash_as_of_input_at` from the
                          archived summary). Hidden until a round actually recorded them, so
@@ -209,6 +225,7 @@
                                     <th style="width: 70px;">持仓(股)</th>
                                     <th style="width: 60px;">权重(%)</th>
                                     <th style="min-width: 65px;">参考价</th>
+                                    <th style="min-width: 85px;" title="加权成交价（元/股）：由操作员手工维护；加仓后请手工更新。留空表示未提供，系统将沿用参考价（可能偏差较大）。">加权成交价</th>
                                     <th style="min-width: 70px;">市值</th>
                                     <th style="width: 44px; text-align: center;">操作</th>
                                 </tr>
@@ -592,7 +609,7 @@
     <!-- (LVCASH) MUST precede app.js: `recalcHoldings()` resolves the cash card through
          `window.LiveTradingCash.resolveDisplayedCash`, and the cash precedence lives there
          (authoritative round cash -> operator entry -> derived residual). -->
-    <script src="/static/js/cash_resolve.js"></script>
-    <script src="/static/js/app.js"></script>
+    <script src="/static/js/cash_resolve.js?v=20261201a"></script>
+    <script src="/static/js/app.js?v=20261201a"></script>
 </body>
 </html>
