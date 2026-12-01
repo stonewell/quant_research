@@ -108,6 +108,26 @@ DEFERRAL_REPORT_COLUMNS = [
 # session's execution price (open / VWAP / intraday TWAP).
 EXECUTION_PRICE_MODES = ("close", "next_open", "next_vwap", "intraday_twap")
 
+# Task (Phase C, 2026-11-30) `--cost-anchor`: which price a NEW position's
+# lifecycle `entry_price` is anchored on.
+#
+#   `fill`      (DEFAULT, the truth) -- the price the entry order is actually
+#               filled at: `close` mode anchors on the signal bar's close (which
+#               IS the fill price in that mode), a `next_*` mode anchors on the
+#               next session's execution price, i.e. the price the queued order
+#               fills at. This is what `run_live_strategy.py --use-operator-cost-basis`
+#               re-anchors live onto the operator's real weighted cost.
+#   `reference` (ABLATION ONLY) -- the DECISION-DAY close, i.e. the same number
+#               the live default uses (`account_state.entry_prices`). It
+#               deliberately reproduces the live defect so the two anchors can be
+#               compared on one dataset (AGENTS Rule 10); it must never become
+#               the default.
+#
+# Both arms are labelled in the artifacts: `run_allocation_backtest` returns
+# `cost_anchor` / `entry_anchor_source`, and every BUY lifecycle record carries
+# `entry_anchor_price` + `entry_anchor_source`.
+COST_ANCHOR_MODES = ("fill", "reference")
+
 # --------------------------------------------------------------------------- #
 # (B3.3 / B3.4) DAILY CARRY -- idle-cash repo interest and securities borrow
 # --------------------------------------------------------------------------- #
@@ -346,6 +366,212 @@ def _daily_borrow_fee(
     return float(base * float(annual_rate) * dt / float(basis))
 
 
+def _build_execution_price_plan(
+    *,
+    universe: Dict[str, pd.DataFrame],
+    common_idx: pd.Index,
+    symbols: List[str],
+    execution_price: str,
+    intraday_data: Optional[Dict[str, pd.DataFrame]],
+) -> Tuple[bool, Optional[np.ndarray], Optional[np.ndarray]]:
+    """(B3.1) Derive the EXECUTION-PRICE PLAN for one run.
+
+    Extracted VERBATIM from `run_allocation_backtest` (Phase C, 2026-11-30) for
+    one reason: `--cost-anchor fill` needs the price a queued BUY actually fills
+    at, and it must come from the SAME matrix the ledger fills from -- a second,
+    hand-rolled derivation in the anchor code would be free to drift from the
+    fills it claims to describe.
+
+    Returns `(next_day_execution, opens_arr, exec_price_arr)`:
+      * `next_day_execution` is False only for `execution_price == "close"`;
+      * `opens_arr` is the raw (never forward-filled) Open matrix, built only for
+        the `next_*` modes (the board-limit reference point);
+      * `exec_price_arr` is the per-bar, per-symbol fill price for the chosen
+        mode (`None` in `close` mode, where the close series IS the fill price).
+
+    Every validation / `ValueError` message below is the pre-extraction one: a
+    caller that asked for a mode the data cannot price still fails loud, never
+    silently degrading to another price.
+    """
+    # ------------------------------------------------------------------ #
+    # (B3.1) EXECUTION-PRICE PLANNING -- signal date vs. fill date
+    # ------------------------------------------------------------------ #
+    # Default `close` keeps the historical engine untouched: every line below
+    # is skipped, so the numbers are bit-identical to pre-B3.1 (pinned by
+    # `test_execution_price_close_mode_is_bit_identical`).
+    if execution_price not in EXECUTION_PRICE_MODES:
+        raise ValueError(
+            f"execution_price must be one of {list(EXECUTION_PRICE_MODES)}, got {execution_price!r}."
+        )
+    next_day_execution = execution_price != "close"
+
+    # Raw (NOT forward-filled) Open matrix: a day with no open print must not be
+    # filled, so NaN has to survive into the execution step. It is also the
+    # board-limit test's reference point for every `next_*` mode (the board
+    # state is a property of the bar, not of the chosen fill price). Built only
+    # for the `next_*` modes so the default path allocates nothing extra.
+    opens_arr = None
+    if next_day_execution:
+        opens = pd.DataFrame({
+            sym: (df["Open"] if "Open" in df.columns else df["Close"]) for sym, df in universe.items()
+        })
+        opens_arr = opens.reindex(index=common_idx, columns=symbols).to_numpy(dtype=float)
+
+    exec_price_arr = None
+    if execution_price == "next_open":
+        exec_price_arr = opens_arr
+    elif execution_price == "next_vwap":
+        # DEPENDENCY (M3.6 review P2): this branch needs a per-bar VWAP, i.e. either the `VWAP`
+        # column or `Amount` + `Volume`. `DuckDBCache.query_bars` deliberately returns the
+        # required OHLCV columns only by default (`columns=None`), so `Amount` is present here
+        # ONLY because the loader asked for it: `load_universe` defaults to `columns="all"`
+        # (`common/data.py`), which is what every backtest goes through
+        # (`common/cli_utils.load_universe_with_banner` -> `load_universe`). A caller that builds
+        # `universe` some other way must carry `VWAP` or `Amount` itself, or this mode fails loud
+        # below -- it never degrades to the open/close. Do not "fix" a missing `Amount` here by
+        # widening the cache's default columns: the narrower default is what keeps a hit-path read
+        # from changing frame shape.
+        vwap_cols, vwap_missing = {}, []
+        for sym, df in universe.items():
+            vol = pd.to_numeric(df["Volume"], errors="coerce") if "Volume" in df.columns else None
+            vwap_col = pd.to_numeric(df["VWAP"], errors="coerce") if "VWAP" in df.columns else None
+            amt_col = pd.to_numeric(df["Amount"], errors="coerce") if "Amount" in df.columns else None
+            if vwap_col is not None and bool(vwap_col.notna().any()):
+                vwap_cols[sym] = vwap_col
+            elif (
+                amt_col is not None
+                and bool(amt_col.notna().any())
+                and vol is not None
+                and bool((vol > 0).any())
+            ):
+                # VWAP = turnover / shares. A zero-volume bar has no VWAP at all
+                # (0/0), so it becomes NaN -> no fill -> deferral, never a
+                # division-by-zero price.
+                vwap_cols[sym] = amt_col / vol.where(vol > 0)
+            else:
+                vwap_missing.append(sym)
+        if vwap_missing:
+            raise ValueError(
+                "execution_price='next_vwap' needs a per-bar VWAP for every symbol: either a "
+                "`VWAP` column, or `Amount` + `Volume` (VWAP = Amount / Volume). Missing for "
+                f"{sorted(vwap_missing)}. Refusing to fall back to another price -- a VWAP-mode "
+                "backtest measured at the open/close would misreport execution quality. "
+                "Modes usable without extra data: 'close', 'next_open'."
+            )
+        exec_price_arr = (
+            pd.DataFrame(vwap_cols).reindex(index=common_idx, columns=symbols).to_numpy(dtype=float)
+        )
+    elif execution_price == "intraday_twap":
+        if not intraday_data:
+            raise ValueError(
+                "execution_price='intraday_twap' needs 5-minute (or finer) bars, passed as "
+                "`intraday_data={symbol: DataFrame}` -- this engine only receives DAILY OHLCV, so "
+                "there is no intraday print to average. Refusing to fall back to the daily "
+                "open/close (that would silently be a different mode). Load 5m data (see "
+                "common/intraday_features.load_intraday_5m_universe) or use 'close'/'next_open'/"
+                "'next_vwap'."
+            )
+        twap_cols = {}
+        for sym in symbols:
+            idf = intraday_data.get(sym)
+            if idf is None or len(idf) == 0:
+                continue
+            if {"High", "Low", "Close"} <= set(idf.columns):
+                typical = (idf["High"].astype(float) + idf["Low"].astype(float) + idf["Close"].astype(float)) / 3.0
+            elif "Close" in idf.columns:
+                typical = idf["Close"].astype(float)
+            else:
+                continue
+            # One TWAP per calendar session: equal-weighted over the day's bars
+            # (DISCLOSED APPROXIMATION of a true time-weighted average -- the
+            # 5m grid is equally spaced, so equal-weighting the bars is the TWAP
+            # of typical prices, not of traded volume).
+            twap_cols[sym] = typical.groupby(typical.index.normalize()).mean()
+        if not twap_cols:
+            raise ValueError(
+                "execution_price='intraday_twap' got `intraday_data` but none of the requested "
+                f"symbols {sorted(symbols)} supplied usable intraday bars (need a DatetimeIndex "
+                "plus High/Low/Close, or Close)."
+            )
+        exec_price_arr = (
+            pd.DataFrame(twap_cols).reindex(index=common_idx, columns=symbols).to_numpy(dtype=float)
+        )
+
+    return next_day_execution, opens_arr, exec_price_arr
+
+
+def _entry_anchor_matrix(
+    closes_arr: np.ndarray,
+    exec_price_arr: Optional[np.ndarray],
+    next_day_execution: bool,
+) -> np.ndarray:
+    """(Phase C) The price a BUY *signalled* on each bar is actually FILLED at.
+
+    `close` mode: the signal bar's close, because that bar's close IS the fill.
+    `next_*` modes: the NEXT bar's execution price -- the signal printed at T's
+    close is queued and filled on T+1, which is the element `_execute_pending`
+    prices that fill from. The last bar has no successor, so its row stays NaN
+    ("no fill bar"); a NaN cell leaves the kernel's own anchor in place.
+
+    This is the ONE place the signal-date -> fill-date shift is expressed, so the
+    anchor and the ledger cannot disagree about which bar a queued order belongs
+    to. It never prices anything itself -- `_build_execution_price_plan` does.
+    """
+    if not next_day_execution:
+        return np.array(closes_arr, dtype=float, copy=True)
+    if exec_price_arr is None:
+        raise ValueError(
+            "internal: a next_* execution mode must supply `exec_price_arr` before the "
+            "entry-anchor matrix can be built."
+        )
+    anchor = np.full(np.asarray(exec_price_arr).shape, np.nan, dtype=float)
+    if anchor.shape[0] > 1:
+        anchor[:-1] = exec_price_arr[1:]
+    return anchor
+
+
+def build_entry_anchor_prices(
+    universe: Dict[str, pd.DataFrame],
+    index: pd.Index,
+    symbols: Optional[Iterable[str]] = None,
+    *,
+    execution_price: str = "close",
+    intraday_data: Optional[Dict[str, pd.DataFrame]] = None,
+) -> pd.DataFrame:
+    """Public (Phase C) builder for callers that run `simulate_position_lifecycle`
+    themselves -- i.e. `run_backtest.py`'s walkforward warm-up, which simulates
+    over a fold's pre-eval buffer and hands the resulting records to
+    `run_allocation_backtest` (F4). Those callers need the SAME anchor the
+    in-engine path would have used, or a warmed fold and a standard run would
+    measure their stops against different bases.
+
+    Returns a per-(date, symbol) frame of the price a BUY signalled on that bar
+    fills at (`_entry_anchor_matrix`). For `execution_price="close"` that is the
+    close series itself, so passing the frame through is a no-op in value terms
+    -- the `fill` arm still runs the same code path in every execution mode.
+    """
+    cols = list(symbols) if symbols is not None else list(universe.keys())
+    closes = (
+        pd.DataFrame({sym: df["Close"] for sym, df in universe.items()})
+        .reindex(index=index)
+        .reindex(columns=cols)
+    )
+    if execution_price == "close":
+        return closes
+    _, _, exec_price_arr = _build_execution_price_plan(
+        universe=universe,
+        common_idx=index,
+        symbols=cols,
+        execution_price=execution_price,
+        intraday_data=intraday_data,
+    )
+    return pd.DataFrame(
+        _entry_anchor_matrix(closes.to_numpy(dtype=float), exec_price_arr, True),
+        index=index,
+        columns=cols,
+    )
+
+
 def run_allocation_backtest(
     universe: Dict[str, pd.DataFrame],
     target_weights: pd.DataFrame,
@@ -376,6 +602,7 @@ def run_allocation_backtest(
     lifecycle_config: Optional[Any] = None,
     lifecycle_records: Optional[List[Dict[str, Any]]] = None,
     enable_market_breadth: bool = True,
+    cost_anchor: str = "fill",
 ) -> dict:
     """
     Simulates portfolio equity curve given daily target weights.
@@ -765,6 +992,24 @@ def run_allocation_backtest(
     decode to `None` in the policy kernel, which is a strict no-op. If no frame
     carries a `Volume` column the volume legs (`is_vol` / `is_super_volume_surge`)
     stay False and one WARNING says so.
+
+    `cost_anchor` (Phase C, 2026-11-30, one of `COST_ANCHOR_MODES`): which price a
+    NEW position's lifecycle `entry_price` is anchored on -- see that constant's
+    block comment. `fill` (DEFAULT) hands `simulate_position_lifecycle` the price
+    the entry order is actually filled at, so the hard-stop / ATR-trailing ladder
+    is measured against what was paid (`close` mode: the signal bar's close, which
+    IS the fill; `next_*` modes: the next session's execution price, i.e. the bar
+    the queue fills on). `reference` is an ABLATION arm only: it leaves the
+    kernel's decision-day close as the anchor, which is exactly the live default's
+    behaviour, so `--cost-anchor reference` on a `next_*` run re-produces today's
+    (pre-Phase-C) numbers bit for bit and the two arms become comparable.
+
+    DISCLOSED APPROXIMATION: the anchor is the price the order WILL fill at, taken
+    from the same matrix the ledger fills from -- it is computed before the ledger
+    runs, so an order that is later DEFERRED (suspension, board limit, lot
+    rounding, cash cap) keeps the anchor of its intended fill bar. The realized
+    fill price of every entry is still on `rebalance_report["price"]`, so the two
+    can be reconciled; nothing here changes the fill itself.
     """
     if sum([bool(china_trading), bool(us_trading), bool(hk_trading)]) > 1:
         raise ValueError("Only one of china_trading, us_trading, hk_trading may be enabled.")
@@ -855,6 +1100,43 @@ def run_allocation_backtest(
     lows = lows.loc[common_idx]
     sparse_weights = target_weights.reindex(columns=symbols).loc[common_idx]
 
+    # ------------------------------------------------------------------ #
+    # (B3.1) EXECUTION-PRICE PLANNING -- signal date vs. fill date
+    # ------------------------------------------------------------------ #
+    # Moved ABOVE the position-lifecycle block (Phase C, 2026-11-30) so that
+    # `--cost-anchor fill` can anchor a new position's `entry_price` on the price
+    # its order is actually filled at. The derivation itself lives in
+    # `_build_execution_price_plan` (one implementation shared by the ledger and
+    # the anchor). Default `close` still keeps the historical engine untouched:
+    # every line in the helper is skipped, so the numbers stay bit-identical to
+    # pre-B3.1 (pinned by `test_execution_price_close_mode_is_bit_identical`).
+    next_day_execution, opens_arr, exec_price_arr = _build_execution_price_plan(
+        universe=universe,
+        common_idx=common_idx,
+        symbols=symbols,
+        execution_price=execution_price,
+        intraday_data=intraday_data,
+    )
+
+    # ------------------------------------------------------------------ #
+    # (Phase C) COST ANCHOR -- which price a NEW position is anchored on
+    # ------------------------------------------------------------------ #
+    # See `COST_ANCHOR_MODES`. `reference` is the NO-OP arm (the kernel's own
+    # decision-day close), which is why `entry_anchor_prices=None` is passed
+    # through untouched: an ablation arm that also changed the code path would
+    # not be comparable to the pre-Phase-C numbers it is supposed to reproduce.
+    if cost_anchor not in COST_ANCHOR_MODES:
+        raise ValueError(
+            f"cost_anchor must be one of {list(COST_ANCHOR_MODES)}, got {cost_anchor!r}."
+        )
+    entry_anchor_prices: Optional[pd.DataFrame] = None
+    if cost_anchor == "fill":
+        entry_anchor_prices = pd.DataFrame(
+            _entry_anchor_matrix(closes.to_numpy(dtype=float), exec_price_arr, next_day_execution),
+            index=common_idx,
+            columns=symbols,
+        )
+
     lifecycle_records_out: List[Dict[str, Any]] = []
     lifecycle_simulated = False
     if enable_position_lifecycle:
@@ -919,6 +1201,11 @@ def run_allocation_backtest(
                     if enable_market_breadth
                     else None
                 ),
+                # (Phase C) `None` == the `reference` ablation arm: the kernel
+                # keeps its own decision-day close as the entry anchor, which is
+                # exactly the pre-Phase-C behaviour.
+                entry_anchor_prices=entry_anchor_prices,
+                entry_anchor_source=cost_anchor,
             )
             lifecycle_simulated = True
 
@@ -942,110 +1229,6 @@ def run_allocation_backtest(
         )
     else:
         volume_arr = None
-
-    # ------------------------------------------------------------------ #
-    # (B3.1) EXECUTION-PRICE PLANNING -- signal date vs. fill date
-    # ------------------------------------------------------------------ #
-    # Default `close` keeps the historical engine untouched: every line below
-    # is skipped, so the numbers are bit-identical to pre-B3.1 (pinned by
-    # `test_execution_price_close_mode_is_bit_identical`).
-    if execution_price not in EXECUTION_PRICE_MODES:
-        raise ValueError(
-            f"execution_price must be one of {list(EXECUTION_PRICE_MODES)}, got {execution_price!r}."
-        )
-    next_day_execution = execution_price != "close"
-
-    # Raw (NOT forward-filled) Open matrix: a day with no open print must not be
-    # filled, so NaN has to survive into the execution step. It is also the
-    # board-limit test's reference point for every `next_*` mode (the board
-    # state is a property of the bar, not of the chosen fill price). Built only
-    # for the `next_*` modes so the default path allocates nothing extra.
-    opens_arr = None
-    if next_day_execution:
-        opens = pd.DataFrame({
-            sym: (df["Open"] if "Open" in df.columns else df["Close"]) for sym, df in universe.items()
-        })
-        opens_arr = opens.reindex(index=common_idx, columns=symbols).to_numpy(dtype=float)
-
-    exec_price_arr = None
-    if execution_price == "next_open":
-        exec_price_arr = opens_arr
-    elif execution_price == "next_vwap":
-        # DEPENDENCY (M3.6 review P2): this branch needs a per-bar VWAP, i.e. either the `VWAP`
-        # column or `Amount` + `Volume`. `DuckDBCache.query_bars` deliberately returns the
-        # required OHLCV columns only by default (`columns=None`), so `Amount` is present here
-        # ONLY because the loader asked for it: `load_universe` defaults to `columns="all"`
-        # (`common/data.py`), which is what every backtest goes through
-        # (`common/cli_utils.load_universe_with_banner` -> `load_universe`). A caller that builds
-        # `universe` some other way must carry `VWAP` or `Amount` itself, or this mode fails loud
-        # below -- it never degrades to the open/close. Do not "fix" a missing `Amount` here by
-        # widening the cache's default columns: the narrower default is what keeps a hit-path read
-        # from changing frame shape.
-        vwap_cols, vwap_missing = {}, []
-        for sym, df in universe.items():
-            vol = pd.to_numeric(df["Volume"], errors="coerce") if "Volume" in df.columns else None
-            vwap_col = pd.to_numeric(df["VWAP"], errors="coerce") if "VWAP" in df.columns else None
-            amt_col = pd.to_numeric(df["Amount"], errors="coerce") if "Amount" in df.columns else None
-            if vwap_col is not None and bool(vwap_col.notna().any()):
-                vwap_cols[sym] = vwap_col
-            elif (
-                amt_col is not None
-                and bool(amt_col.notna().any())
-                and vol is not None
-                and bool((vol > 0).any())
-            ):
-                # VWAP = turnover / shares. A zero-volume bar has no VWAP at all
-                # (0/0), so it becomes NaN -> no fill -> deferral, never a
-                # division-by-zero price.
-                vwap_cols[sym] = amt_col / vol.where(vol > 0)
-            else:
-                vwap_missing.append(sym)
-        if vwap_missing:
-            raise ValueError(
-                "execution_price='next_vwap' needs a per-bar VWAP for every symbol: either a "
-                "`VWAP` column, or `Amount` + `Volume` (VWAP = Amount / Volume). Missing for "
-                f"{sorted(vwap_missing)}. Refusing to fall back to another price -- a VWAP-mode "
-                "backtest measured at the open/close would misreport execution quality. "
-                "Modes usable without extra data: 'close', 'next_open'."
-            )
-        exec_price_arr = (
-            pd.DataFrame(vwap_cols).reindex(index=common_idx, columns=symbols).to_numpy(dtype=float)
-        )
-    elif execution_price == "intraday_twap":
-        if not intraday_data:
-            raise ValueError(
-                "execution_price='intraday_twap' needs 5-minute (or finer) bars, passed as "
-                "`intraday_data={symbol: DataFrame}` -- this engine only receives DAILY OHLCV, so "
-                "there is no intraday print to average. Refusing to fall back to the daily "
-                "open/close (that would silently be a different mode). Load 5m data (see "
-                "common/intraday_features.load_intraday_5m_universe) or use 'close'/'next_open'/"
-                "'next_vwap'."
-            )
-        twap_cols = {}
-        for sym in symbols:
-            idf = intraday_data.get(sym)
-            if idf is None or len(idf) == 0:
-                continue
-            if {"High", "Low", "Close"} <= set(idf.columns):
-                typical = (idf["High"].astype(float) + idf["Low"].astype(float) + idf["Close"].astype(float)) / 3.0
-            elif "Close" in idf.columns:
-                typical = idf["Close"].astype(float)
-            else:
-                continue
-            # One TWAP per calendar session: equal-weighted over the day's bars
-            # (DISCLOSED APPROXIMATION of a true time-weighted average -- the
-            # 5m grid is equally spaced, so equal-weighting the bars is the TWAP
-            # of typical prices, not of traded volume).
-            twap_cols[sym] = typical.groupby(typical.index.normalize()).mean()
-        if not twap_cols:
-            raise ValueError(
-                "execution_price='intraday_twap' got `intraday_data` but none of the requested "
-                f"symbols {sorted(symbols)} supplied usable intraday bars (need a DatetimeIndex "
-                "plus High/Low/Close, or Close)."
-            )
-        exec_price_arr = (
-            pd.DataFrame(twap_cols).reindex(index=common_idx, columns=symbols).to_numpy(dtype=float)
-        )
 
     # A row with ANY non-NaN value is an explicit rebalance instruction for
     # that date -- computed BEFORE forward-filling, since forward-filling (or
@@ -2595,6 +2778,11 @@ def run_allocation_backtest(
         "deferral_report": deferral_report_df,
         "cash_carry_report": cash_carry_report_df,
         "execution_price": execution_price,
+        # (Phase C) The cost-anchor arm this run used. Reported even when the
+        # lifecycle layer is OFF (the mode is validated either way), so a folded
+        # / aggregated summary can state which anchor produced its numbers.
+        "cost_anchor": cost_anchor,
+        "entry_anchor_source": cost_anchor,
         # (B3.2) Total square-root impact charged to cash over the run. A plain
         # accumulator (like `total_turnover`), so it is reported in
         # `minimal_metrics` mode too, and it is 0.0 whenever the model is off.

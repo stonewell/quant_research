@@ -2965,6 +2965,27 @@ def _gate5_reasons(result):
     ]
 
 
+def _strip_cost_anchor_audit(records):
+    """Drop the (Phase C) `entry_anchor_*` audit keys from lifecycle records.
+
+    `--cost-anchor` stamps `entry_anchor_price` / `entry_anchor_source` on EVERY
+    BUY record, in both arms, so a decision log produced without the knob is no
+    longer byte-identical to one produced with it -- the difference is exactly
+    those two additive keys (the anchor VALUE is identical under
+    `--execution-price close`, only the arm LABEL differs). Comparisons that pin
+    WEIGHTS/DECISIONS therefore strip them; `_cost_anchor_values` below checks
+    that they still agree on the number.
+    """
+    return [
+        {k: v for k, v in rec.items() if not str(k).startswith("entry_anchor_")}
+        for rec in records
+    ]
+
+
+def _cost_anchor_values(records):
+    return [rec.get("entry_anchor_price") for rec in records if rec.get("action") == "BUY"]
+
+
 def run_allocation_backtest_for_test(universe, weights, records):
     """Run the engine directly with the pre-alignment data supply pinned off."""
     from common.allocation_backtester import run_allocation_backtest
@@ -3082,7 +3103,11 @@ def test_no_flag_restores_previous_behaviour(monkeypatch):
         market="other",
         cash_proxy=None,
     )
-    assert explicit_off["lifecycle_records"] == baseline_records
+    assert _strip_cost_anchor_audit(explicit_off["lifecycle_records"]) == _strip_cost_anchor_audit(baseline_records)
+    # (Phase C) ...and the audit keys that were stripped are present on both
+    # sides and agree on the number: under `--execution-price close` the fill
+    # anchor IS the decision close, so only the arm label differs.
+    assert _cost_anchor_values(explicit_off["lifecycle_records"]) == _cost_anchor_values(baseline_records)
     _baseline_result = run_allocation_backtest_for_test(universe, baseline_weights, baseline_records)
     pd.testing.assert_frame_equal(
         explicit_off["equity_curve"], _baseline_result["equity_curve"], check_exact=True
@@ -3097,7 +3122,7 @@ def test_no_flag_restores_previous_behaviour(monkeypatch):
     pd.testing.assert_frame_equal(
         explicit_off["equity_curve"], param_off["equity_curve"], check_exact=True
     )
-    assert explicit_off["lifecycle_records"] == param_off["lifecycle_records"]
+    assert _strip_cost_anchor_audit(explicit_off["lifecycle_records"]) == _strip_cost_anchor_audit(param_off["lifecycle_records"])
 
     # (4) ... and the flag is NOT inert: the default run really differs.
     assert _gate5_reasons(default_on) != []
