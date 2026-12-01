@@ -1,0 +1,384 @@
+"""D9c: a portfolio-deleverage trim on a TENURE-LOCKED position is bounded (opt-in).
+
+WHY THIS FILE EXISTS
+--------------------
+The 2026-11-30/145159 live ticket trimmed `300394.SZ` 200 -> 100 shares in one round
+while the position was `HELD_GESTATION`, `held_bars=1` and `holding_lock.locked=true`
+(min_holding_bars=2), i.e. still inside the tenure lock. D9b only ANNOTATED that
+override (`holding_lock.overridden=true`); it did not bound HOW MUCH a single round may
+cut. `--deleverage-locked-max-cut FLOAT` (DEFAULT `None` = OFF) caps a locked position's
+single-round deleverage cut at `FLOAT * current_weight`; the excess is NOT sold (shares
+are kept) and is disclosed in `detail_reason.deleverage_locked_cap`. The deferred equity
+lowers the cash/BIL target automatically (the cash proxy is reconciled from the delivered
+equity trades), so the delivered book still sums to 1.
+
+WHAT IS PINNED HERE
+-------------------
+1. DEFAULT OFF is inert: no `deleverage_locked_cap` key, and the `--deleverage-locked-max-cut`
+   + `LIVETRADING_DISABLE_DELEVERAGE_LOCKED_CAP=1` ticket is byte-identical to the plain
+   default run.
+2. The cap arithmetic matches the 300394 equivalent: a -5.70pp request on a 16.28% position
+   with `max_cut=0.25` applies only 25% x 16.28% = 4.07pp and defers 1.63pp.
+3. NON-locked positions are unaffected (full trim allowed).
+4. A full exit (target <= 0) is NEVER capped, and the vol-ceiling FORCE-EXIT row-pass still
+   flattens a locked position to zero.
+5. The env kill-switch overrides the CLI flag.
+6. The deferred equity is reflected in the cash leg and the delivered weights still sum to 1.
+7. DISCRIMINATING PROBE: the default 300394.SZ row sells 100 shares (-100); with
+   `--deleverage-locked-max-cut 0.25` it sells fewer (< 100) and `deferred_weight > 0`,
+   while the default row carries NO `deleverage_locked_cap` key at all.
+
+100% offline: synthetic provider, hand-written `account_state`, writes only under
+`tmp_path` (same harness as `test_live_path_hardening.py::test_live_linear_equity_scale_...`).
+"""
+
+import json
+import os
+import sys
+
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+import pytest
+
+from scripts.run_live_strategy import (
+    apply_deleverage_locked_cap,
+    apply_vol_ceiling_force_exits,
+    resolve_deleverage_locked_max_cut,
+)
+
+_AS_OF = "2024-05-10"
+_SYM = "300394.SZ"
+_CASH = "BIL"
+_KILL = "LIVETRADING_DISABLE_DELEVERAGE_LOCKED_CAP"
+
+
+# --------------------------------------------------------------------------- #
+# Harness
+# --------------------------------------------------------------------------- #
+def _write_universe(tmp_path, symbols):
+    path = str(tmp_path / "universe.txt")
+    with open(path, "w") as f:
+        f.write("\n".join(symbols) + "\n")
+    return path
+
+
+def _write_json(tmp_path, name, payload):
+    path = str(tmp_path / name)
+    with open(path, "w") as f:
+        json.dump(payload, f)
+    return path
+
+
+def _live_args(tmp_path, universe_file, state_file, extra=None, portfolio_value="100000", out_dir=None):
+    out = str(out_dir if out_dir is not None else tmp_path)
+    os.makedirs(out, exist_ok=True)
+    cmd = [
+        "--strategy", "equal_weight",
+        "--universe-file", universe_file,
+        "--account-state-file", state_file,
+        "--output-dir", out,
+        "--as-of-date", _AS_OF,
+        "--start-date", "2024-01-01",
+        "--data-provider", "synthetic",
+        "--portfolio-value", portfolio_value,
+        "--no-cache",
+    ]
+    if extra:
+        cmd.extend(extra)
+    return cmd
+
+
+@pytest.fixture
+def patched_weights():
+    """Deterministic EqualWeight target (same idea as `test_live_path_hardening`)."""
+    from unittest.mock import patch
+
+    from common.allocation_templates import EqualWeightAllocation
+
+    orig_gen = EqualWeightAllocation.generate_weights
+    state = {"weights": {}, "active": False}
+
+    def mock_gen(self, universe, params=None):
+        df = orig_gen(self, universe, params)
+        if not state["active"]:
+            return df
+        for sym, w in state["weights"].items():
+            if sym in df.columns:
+                df[sym] = w
+        return df
+
+    def setter(weights):
+        state["weights"] = dict(weights)
+        state["active"] = True
+
+    with patch.object(EqualWeightAllocation, "generate_weights", mock_gen):
+        yield setter
+
+
+def _account_state(held_bars_by_symbol):
+    """A linear-damped deleverage state: `linear_equity_scale < 1` sets the deleverage flag."""
+    return {
+        "linear_equity_scale": 0.65,
+        # held_bars=0 + the gate-2 daily bump == 1 bar held, i.e. genuinely inside the lock
+        # (min_holding_bars=2). held_bars=40 is already past it (non-locked control).
+        "holding_bars": dict(held_bars_by_symbol),
+        "lifecycle_states": {
+            sym: {
+                "symbol": sym,
+                "state": "HELD_GESTATION" if bars < 2 else "HELD_ACTIVE",
+                "held_bars": bars,
+                "current_weight": 0.1628,
+                "broker_weight": 0.1628,
+                "entry_price": 10.0,
+                "peak_price": 10.0,
+            }
+            for sym, bars in held_bars_by_symbol.items()
+        },
+    }
+
+
+def _run(tmp_path, patched_weights, *, extra=(), held_bars=None, portfolio_value="100000",
+         holdings=None, tag="run"):
+    """One REAL `main()`; returns the on-disk ticket JSON (dict)."""
+    from scripts.run_live_strategy import main as live_main
+
+    out_dir = str(tmp_path / tag)
+    os.makedirs(out_dir, exist_ok=True)
+    symbols = [_SYM, _CASH]
+    universe_file = _write_universe(tmp_path, symbols)
+    holdings = dict(holdings if holdings is not None else {_SYM: 0.1628, _CASH: 0.8372})
+    holdings_file = _write_json(tmp_path, "holdings.json", holdings)
+    held_bars = held_bars if held_bars is not None else {_SYM: 0}
+    state_file = _write_json(tmp_path, "account_state.json", _account_state(held_bars))
+    patched_weights({_SYM: 0.1628, _CASH: 0.8372})
+
+    live_main(
+        _live_args(
+            tmp_path,
+            universe_file,
+            state_file,
+            extra=list(extra) + ["--current-holdings-file", holdings_file, "--min-holding-bars", "2"],
+            portfolio_value=portfolio_value,
+            out_dir=out_dir,
+        )
+    )
+    with open(os.path.join(out_dir, "live_trading_ticket.json"), "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def _rows(ticket):
+    rows = ticket["orders"] if isinstance(ticket, dict) else ticket
+    return {r["symbol"]: r for r in rows}
+
+
+def _canon(ticket):
+    return json.dumps(ticket, ensure_ascii=False, sort_keys=True)
+
+
+# --------------------------------------------------------------------------- #
+# 1. DEFAULT OFF: inert, no key, kill-switch == default
+# --------------------------------------------------------------------------- #
+def test_default_off_adds_no_key_and_kill_switch_is_byte_identical(tmp_path, patched_weights, monkeypatch):
+    monkeypatch.delenv(_KILL, raising=False)
+    default = _run(tmp_path, patched_weights, tag="default")
+    assert "deleverage_locked_cap" not in _canon(default)
+
+    # The CLI flag under the env kill-switch must reproduce the default ticket byte for byte.
+    monkeypatch.setenv(_KILL, "1")
+    killed = _run(
+        tmp_path, patched_weights, extra=["--deleverage-locked-max-cut", "0.25"], tag="killed"
+    )
+    monkeypatch.delenv(_KILL, raising=False)
+    assert _canon(killed) == _canon(default)
+    assert "deleverage_locked_cap" not in _canon(killed)
+    # And the resolver itself: OFF / <= 0 / non-finite / kill-switched all mean None.
+    assert resolve_deleverage_locked_max_cut(None) is None
+    assert resolve_deleverage_locked_max_cut(0.0) is None
+    assert resolve_deleverage_locked_max_cut(-1.0) is None
+    monkeypatch.setenv(_KILL, "1")
+    assert resolve_deleverage_locked_max_cut(0.25) is None
+    monkeypatch.delenv(_KILL, raising=False)
+
+
+# --------------------------------------------------------------------------- #
+# 2. Cap arithmetic (the 300394 equivalent) + integration wiring
+# --------------------------------------------------------------------------- #
+def test_cap_arithmetic_matches_300394_equivalent():
+    """-5.70pp requested on a 16.28% position, max_cut 0.25 -> 4.07pp applied, 1.63pp deferred."""
+    applied_tgt, block = apply_deleverage_locked_cap(
+        0.1628, 0.1058,
+        max_cut=0.25,
+        is_tenure_locked=True,
+        action="SELL",
+        is_portfolio_deleverage=True,
+    )
+    assert applied_tgt == pytest.approx(0.1221)
+    assert block is not None
+    assert block["max_cut"] == pytest.approx(0.25)
+    assert block["requested_delta_weight"] == pytest.approx(-0.057)
+    assert block["applied_delta_weight"] == pytest.approx(-0.0407)
+    assert block["deferred_weight"] == pytest.approx(0.0163)
+    # The identity the reader relies on: |applied| + deferred == |requested|.
+    assert abs(block["applied_delta_weight"]) + block["deferred_weight"] == pytest.approx(
+        abs(block["requested_delta_weight"])
+    )
+
+
+def test_flag_caps_locked_trim_and_records_deferral(tmp_path, patched_weights, monkeypatch):
+    monkeypatch.delenv(_KILL, raising=False)
+    default = _rows(_run(tmp_path, patched_weights, tag="default"))
+    capped = _rows(
+        _run(tmp_path, patched_weights, extra=["--deleverage-locked-max-cut", "0.25"], tag="cap")
+    )
+    assert default[_SYM]["detail_reason"].get("deleverage_locked_cap") is None
+    block = capped[_SYM]["detail_reason"]["deleverage_locked_cap"]
+    assert block is not None
+    assert block["max_cut"] == pytest.approx(0.25)
+    assert block["deferred_weight"] > 0
+    assert capped[_SYM]["detail_reason"]["holding_lock"]["locked"] is True
+    # The existing D9b annotation is preserved untouched.
+    assert capped[_SYM]["detail_reason"]["holding_lock"]["overridden"] is True
+    assert capped[_SYM]["detail_reason"]["holding_lock"]["override_reason"] == "portfolio_deleverage"
+    # The trimmed weight is the cap-space target, and it sits ABOVE the full-cut target.
+    assert capped[_SYM]["target_weight"] == pytest.approx(default[_SYM]["current_weight"] - abs(block["applied_delta_weight"]), abs=1e-6)
+    assert capped[_SYM]["target_weight"] > default[_SYM]["target_weight"]
+
+
+# --------------------------------------------------------------------------- #
+# 3. NON-locked positions are not capped
+# --------------------------------------------------------------------------- #
+def test_non_locked_position_is_not_capped():
+    applied_tgt, block = apply_deleverage_locked_cap(
+        0.1628, 0.1058,
+        max_cut=0.25,
+        is_tenure_locked=False,
+        action="SELL",
+        is_portfolio_deleverage=True,
+    )
+    assert block is None
+    assert applied_tgt == pytest.approx(0.1058)
+
+
+def test_non_locked_integration_full_trim(tmp_path, patched_weights, monkeypatch):
+    """Same max_cut: the locked 300394 is bounded, the non-locked 600900.SH is fully trimmed."""
+    monkeypatch.delenv(_KILL, raising=False)
+    both = {_SYM: 0.1628, "600900.SH": 0.1628, _CASH: 0.6744}
+    common = dict(
+        holdings=both,
+        held_bars={_SYM: 0, "600900.SH": 40},
+        portfolio_value="200000",
+    )
+    default = _rows(_run(tmp_path, patched_weights, tag="def", **common))
+    capped = _rows(
+        _run(tmp_path, patched_weights, extra=["--deleverage-locked-max-cut", "0.25"], tag="cap", **common)
+    )
+    # Locked name: bounded (fewer shares sold under the cap).
+    assert abs(capped[_SYM]["delta_shares"]) < abs(default[_SYM]["delta_shares"])
+    assert capped[_SYM]["detail_reason"]["deleverage_locked_cap"]["deferred_weight"] > 0
+    # Non-locked name: identical shares sold, and it NEVER carries the block.
+    assert capped["600900.SH"]["delta_shares"] == default["600900.SH"]["delta_shares"]
+    assert "deleverage_locked_cap" not in capped["600900.SH"]["detail_reason"]
+
+
+# --------------------------------------------------------------------------- #
+# 4. Full exits / force_exits are never capped
+# --------------------------------------------------------------------------- #
+def test_full_exit_is_not_capped():
+    applied_tgt, block = apply_deleverage_locked_cap(
+        0.1628, 0.0,
+        max_cut=0.25,
+        is_tenure_locked=True,
+        action="SELL",
+        is_portfolio_deleverage=True,
+    )
+    assert block is None
+    assert applied_tgt == pytest.approx(0.0)
+
+
+def test_vol_ceiling_force_exit_still_flattens_locked_position():
+    row = {
+        "symbol": _SYM,
+        "action": "SELL",
+        "price": 88.72,
+        "current_weight": 0.1628,
+        "target_weight": 0.1221,
+        "current_shares": 183,
+        "target_shares": 183,
+        "delta_shares": 0,
+        "holding_bars": 1,  # locked
+        "price_stale": False,
+        "detail_reason": {
+            "lifecycle_state": {"state": "PENDING_EXIT"},
+            "holding_lock": {"locked": True, "overridden": True, "override_reason": "portfolio_deleverage"},
+            "deleverage_locked_cap": {"max_cut": 0.25, "deferred_weight": 0.0163},
+        },
+    }
+    report = apply_vol_ceiling_force_exits(
+        [row],
+        capped_equity_sum=0.10,
+        binding=True,
+        portfolio_value=100000.0,
+        cash_proxy=_CASH,
+        default_market="china",
+    )
+    assert report["applied"] is True
+    assert row["delta_shares"] == -183
+    assert row["target_shares"] == 0
+    # The force-exit row-pass is a DIFFERENT path; the cap never constrains it.
+    assert row["detail_reason"]["vol_ceiling_force_exit"]["shares"] == 183
+
+
+# --------------------------------------------------------------------------- #
+# 5. env kill-switch overrides the CLI (explicit)
+# --------------------------------------------------------------------------- #
+def test_env_kill_switch_overrides_cli(tmp_path, patched_weights, monkeypatch):
+    monkeypatch.setenv(_KILL, "1")
+    default = _rows(_run(tmp_path, patched_weights, tag="default"))
+    killed = _rows(
+        _run(tmp_path, patched_weights, extra=["--deleverage-locked-max-cut", "0.25"], tag="killed")
+    )
+    monkeypatch.delenv(_KILL, raising=False)
+    assert killed[_SYM]["delta_shares"] == default[_SYM]["delta_shares"]
+    assert "deleverage_locked_cap" not in killed[_SYM]["detail_reason"]
+
+
+# --------------------------------------------------------------------------- #
+# 6. Deferred equity is reflected in the cash leg; delivered weights sum to 1
+# --------------------------------------------------------------------------- #
+def test_deferred_equity_reflected_in_cash_leg(tmp_path, patched_weights, monkeypatch):
+    monkeypatch.delenv(_KILL, raising=False)
+    default = _rows(_run(tmp_path, patched_weights, tag="default"))
+    capped = _rows(
+        _run(tmp_path, patched_weights, extra=["--deleverage-locked-max-cut", "0.25"], tag="cap")
+    )
+    # Less equity was sold under the cap -> less cash to sweep -> lower BIL target.
+    assert capped[_CASH]["target_weight"] < default[_CASH]["target_weight"]
+    # Deferred equity (the shares kept) equals the cash the full run would have raised.
+    deferred_weight = capped[_SYM]["detail_reason"]["deleverage_locked_cap"]["deferred_weight"]
+    assert deferred_weight > 0
+    # Delivered weights stay self-consistent: equity (effective) + cash (effective) == 1.
+    total_effective = sum(
+        float(r["target_weight_effective"]) for r in capped.values()
+    )
+    assert total_effective == pytest.approx(1.0, abs=1e-6)
+
+
+# --------------------------------------------------------------------------- #
+# 7. DISCRIMINATING PROBE
+# --------------------------------------------------------------------------- #
+def test_probe_default_minus_100_flag_sells_less(tmp_path, patched_weights, monkeypatch):
+    monkeypatch.delenv(_KILL, raising=False)
+    default = _rows(_run(tmp_path, patched_weights, tag="default"))
+    capped = _rows(
+        _run(tmp_path, patched_weights, extra=["--deleverage-locked-max-cut", "0.25"], tag="cap")
+    )
+    # Default arm: the full -5.70pp trim ceil-rounds to one whole lot -> exactly -100 shares.
+    assert default[_SYM]["delta_shares"] == -100
+    assert "deleverage_locked_cap" not in default[_SYM]["detail_reason"]
+    # Cap arm: the 4.07pp cap is sub-lot for this position, so it floors to 0 (shares KEPT).
+    assert abs(capped[_SYM]["delta_shares"]) < 100
+    assert capped[_SYM]["delta_shares"] == 0
+    assert capped[_SYM]["target_shares"] == capped[_SYM]["current_shares"]
+    assert capped[_SYM]["detail_reason"]["deleverage_locked_cap"]["deferred_weight"] > 0

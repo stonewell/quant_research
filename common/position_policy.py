@@ -1640,6 +1640,14 @@ class AssetPolicy:
         }
         if deleverage:
             detail_dict["is_portfolio_deleverage"] = True
+            # (D9b, 2026-11-30) The gate-8 tenure lock's EXEMPTION, recorded instead of
+            # silent. `deleverage` is only true on a TRIM of an existing holding, and its
+            # whole purpose is to let that trim through the anti-whipsaw lock; a reader
+            # otherwise sees `held_bars < min_holding_bars` on a row that traded anyway.
+            # AUDIT ONLY -- `can_sell` / `deleverage` still decide exactly as before.
+            if not can_sell:
+                detail_dict["tenure_lock_overridden"] = True
+                detail_dict["override_reason"] = "portfolio_deleverage"
         return _decision(
             action,
             raw_target_weight,

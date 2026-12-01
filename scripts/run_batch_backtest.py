@@ -198,6 +198,7 @@ from common.cli_utils import (  # noqa: E402
 # backtester/run_backtest.py, so blend strategy.json files construct identically here.
 bootstrap_project_paths(_REPO_ROOT, __file__)
 import backtester.run_backtest as run_backtest  # noqa: E402
+from common.duckdb_cache import is_synthetic_provider  # noqa: E402
 from common.reporting import write_json_report  # noqa: E402
 from common.strategy_spec import get_template, load_strategy_file  # noqa: E402
 from common.universe import add_universe_cli_args, resolve_universe_from_args  # noqa: E402
@@ -385,6 +386,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
                         "shell loop, default), 'name' = the strategy's own name from its JSON.")
     p.add_argument("--cache-dir", type=str, default=None,
                    help=f"Shared OHLCV DuckDB cache directory (default: {shared_data_dir()})")
+    p.add_argument(
+        "--allow-cache-write",
+        action="store_true",
+        default=False,
+        help="Allow the batch's ONE shared universe load to write newly fetched bars into the "
+             "DuckDB cache. Default is False (read-only cache mode), matching "
+             "backtester/run_backtest.py's own --allow-cache-write default: without it a batch run "
+             "must never create or mutate cache.duckdb. Forwarded to every strategy's "
+             "run_backtest.py argv so the parent load and the per-strategy telemetry agree.",
+    )
     p.add_argument("--no-plots", action="store_true", help="Forwarded to run_backtest (walkforward mode "
                                                            "draws no chart anyway).")
     p.add_argument("--capture-logs", action=argparse.BooleanOptionalAction, default=True,
@@ -633,10 +644,31 @@ class _UniverseInjection:
     def _injected(self, symbols, start, end, interval: str = "1d", **kwargs):
         if interval == self.interval and frozenset(str(s) for s in symbols) == self.symbol_set:
             self.calls += 1
-            return _trim_universe(
+            trimmed = _trim_universe(
                 self.universe, start, end,
                 require_nonempty=kwargs.get("require_nonempty", True),
             )
+            # Telemetry parity (2026-11-30): the injected path REPLACES the provider
+            # call, so the caller's `telemetry_out` (run_backtest's `main_telemetry`,
+            # written into `walkforward_summary.json["data_load_telemetry"]`) went
+            # unfilled and reported 0 fetches / 0 rows against a direct CLI run's
+            # len(symbols) / sum(len(df)). Mirror `load_universe`'s NON-cached branch
+            # (common/data.py:1791-1798) verbatim so the summary is byte-identical.
+            # Guarded on the same condition that selects that branch: a CACHED batch
+            # run genuinely has different cache hit/write counts than a per-strategy
+            # load and cannot be reconstructed here, so it is left as-is (recorded
+            # non-parity, Rule 11) rather than filled with a false "no cache" claim.
+            tele = kwargs.get("telemetry_out")
+            if tele is not None and not (kwargs.get("use_cache") and kwargs.get("cache_dir")):
+                tele.update({
+                    "cache_read_only": bool(kwargs.get("cache_read_only", False)),
+                    "cache_hits": 0,
+                    "upstream_fetches": len(symbols),
+                    "fetched_rows": sum(len(df) for df in trimmed.values() if df is not None and not df.empty),
+                    "cache_writes": 0,
+                    "cache_written_rows": 0,
+                })
+            return trimmed
         return self._original(symbols, start, end, interval, **kwargs)
 
 
@@ -737,6 +769,13 @@ def _build_backtest_argv(args, task: dict) -> list:
         argv.append("--no-cache")
     if args.cache_dir:
         argv += ["--cache-dir", str(args.cache_dir)]
+    # Cache policy + column contract are forwarded so the strategy's own
+    # `run_backtest.py` telemetry (walkforward_summary["data_load_telemetry"])
+    # reports the SAME cache_read_only the parent's shared load used (Rule 11).
+    if getattr(args, "allow_cache_write", False):
+        argv.append("--allow-cache-write")
+    if not bool(getattr(args, "include_turn", True)):
+        argv.append("--no-include-turn")
     if args.data_dir:
         argv += ["--data-dir", str(args.data_dir)]
     return argv
@@ -1649,6 +1688,34 @@ def run_batch(args) -> dict:
         print("WARNING: every strategy failed the pre-flight probe; nothing to run.", flush=True)
 
     cache_dir = args.cache_dir or shared_data_dir()
+    # Cache policy of the batch's ONE shared load (Rule 11 parity, 2026-11-30):
+    # this call used to omit `cache_read_only` / `include_turn`, so it silently fell
+    # back to the loader's own defaults (`cache_read_only=False`) while a direct
+    # `run_backtest.py` run -- which never passes --allow-cache-write -- opens the
+    # SAME cache read-only (CL1: "backtester defaults to a read-only cache"). A cached
+    # batch run therefore CREATED/MUTATED cache.duckdb on any cache miss (measured:
+    # 390 -> 780 rows for a 1-of-2-symbol cache) even though no operator asked for a
+    # write, and the per-strategy summary still reported cache_read_only=True. The
+    # two knobs are now resolved here, once, exactly like run_backtest.main() does.
+    allow_cache_write = bool(getattr(args, "allow_cache_write", False))
+    cache_read_only = not allow_cache_write
+    use_cache = not args.no_cache
+    db_path = resolve_cache_db_path(cache_dir)
+    # Mirrors run_backtest.main()'s CL1 absent-cache guard verbatim: a read-only
+    # loader raises FileNotFoundError on a missing cache, whereas the backtester
+    # warns and loads in memory. Without this, fixing the parity above would have
+    # turned "cache not created yet" from a working run into a hard failure.
+    if (use_cache and not is_synthetic_provider(args.data_provider) and not allow_cache_write
+            and db_path and not os.path.exists(db_path)):
+        warnings.warn(
+            f"[WARN][CL1] Cache file '{db_path}' does not exist and --allow-cache-write is False; "
+            "fetching in-memory without creating cache file.",
+            UserWarning,
+            stacklevel=2,
+        )
+        print(f"[WARN][CL1] Cache file '{db_path}' does not exist and --allow-cache-write is False; "
+              "fetching in-memory.")
+        use_cache = False
     if runnable:
         if any(task["fetch_start"] != load_start for task in runnable):
             print(
@@ -1657,9 +1724,11 @@ def run_batch(args) -> dict:
             )
         universe = load_universe_with_banner(
             universe_symbols, load_start, args.end, args.interval,
-            use_cache=not args.no_cache, cache_dir=cache_dir,
+            use_cache=use_cache, cache_dir=cache_dir,
             data_kwargs=build_data_kwargs(args), require_nonempty=True,
             expected_last_session=run_backtest.backtest_expected_last_session(),
+            cache_read_only=cache_read_only,
+            include_turn=bool(getattr(args, "include_turn", True)),
         )
         print(f"Universe loaded ONCE and shared with every strategy (no per-strategy cache query).")
     else:
@@ -1721,7 +1790,9 @@ def run_batch(args) -> dict:
         # bypass it, and a null `db_sha256` means something different in each case --
         # so it is recorded rather than guessed at read time.
         "db_path": resolve_cache_db_path(cache_dir),
-        "db_used": bool(not args.no_cache and str(args.data_provider).strip().lower() != "synthetic"),
+        # `use_cache` is the EFFECTIVE value (the CL1 absent-cache guard above may have
+        # downgraded it to False), matching run_backtest's own `db_used` definition.
+        "db_used": bool(use_cache and not is_synthetic_provider(args.data_provider)),
         "run_started_at": run_started_at,
     }
     paths = _write_aggregates(output_dir, tasks, results, ranking, folds, args, meta)

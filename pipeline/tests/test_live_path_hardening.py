@@ -2240,3 +2240,100 @@ def test_stage2_5m_load_never_touches_the_network_on_a_warm_cache(
     assert "source=duckdb_cache" in out
     assert "provider=BaoStockDataProvider" in out
     assert not order_df.empty
+
+
+# ---------------------------------------------------------------------------
+# (D4 / D9b / D8, 2026-11-30) audit-field batch on ONE offline deleverage round
+# ---------------------------------------------------------------------------
+#
+# Same fixture as `test_live_linear_equity_scale_portfolio_deleverage` (linear damping
+# sets `is_portfolio_deleverage`, so the tenure lock AND the inertia band are both
+# bypassed on the 600000.SH trim, and the BIL cash proxy is reconciled): the three
+# additive audit fields are read straight off the returned rows / `summary.json`.
+#
+# AUDIT ONLY: none of them touches an order, share count, price or `trade_value`.
+
+def test_live_deleverage_round_carries_d4_d9b_d8_audit_fields(tmp_path, patched_weights, capsys):
+    from scripts.run_live_strategy import main as live_main
+
+    del_dir = tmp_path / "live_audit_fields"
+    del_dir.mkdir()
+    universe_file = _write_universe(del_dir, ["600000.SH", "BIL"])
+    holdings_file = _write_json(del_dir, "holdings.json", {"600000.SH": 0.50, "BIL": 0.50})
+
+    state_payload = {
+        "linear_equity_scale": 0.95,
+        # 0 + the gate-2 daily bump == 1 bar held, i.e. genuinely INSIDE the tenure lock
+        # (min_holding_bars=2). The other deleverage test uses 1, which the bump takes to 2
+        # -- already past the lock, so it can never exercise the override.
+        "holding_bars": {"600000.SH": 0},
+        # (D8) the operator FORM NAV Stage 1 archived; it must survive verbatim.
+        "nav_form": 199935.46,
+        "nav_source": "mtm",
+        "lifecycle_states": {
+            "600000.SH": {
+                "symbol": "600000.SH",
+                "state": "HELD_GESTATION",
+                "held_bars": 0,
+                "current_weight": 0.50,
+                "broker_weight": 0.50,
+                "entry_price": 10.0,
+                "peak_price": 10.0,
+            }
+        },
+    }
+    state_file = _write_json(del_dir, "account_state.json", state_payload)
+
+    # 0.50 -> 0.475 (x0.95): |Δw| = 0.025 < inertia 0.05, held_bars 1 < min_holding_bars 2.
+    patched_weights({"600000.SH": 0.50, "BIL": 0.50})
+
+    order_df = live_main(
+        _live_args(
+            del_dir,
+            universe_file,
+            state_file,
+            _AS_OF_SECOND,
+            extra=[
+                "--current-holdings-file", holdings_file,
+                "--min-holding-bars", "2",
+            ],
+        )
+    )
+    capsys.readouterr()
+
+    # ---- D9b: the tenure lock is still `locked`, and the bypass is declared --------
+    trim = order_df[order_df["symbol"] == "600000.SH"].iloc[0]
+    assert trim["action"] == "SELL"
+    trim_detail = trim["detail_reason"]
+    assert trim_detail["holding_lock"]["locked"] is True
+    assert trim_detail["holding_lock"]["overridden"] is True
+    assert trim_detail["holding_lock"]["override_reason"] == "portfolio_deleverage"
+    # gate 7's band was bypassed on the same row (|Δw| 0.025 < 0.05), and says so.
+    assert trim_detail["inertia_check"]["triggered"] is False
+    assert trim_detail["inertia_overridden"] is True
+    # the LOCK never blocked anything that should have been allowed, and the risk trim
+    # is NOT mislabelled as a vol-ceiling force exit (two different paths).
+    assert "vol_ceiling_force_exit" not in trim_detail
+
+    # ---- D4: the cash row's nested inertia block follows the RECONCILED delta ------
+    cash_row = order_df[order_df["symbol"] == "BIL"].iloc[0]
+    cash_inertia = cash_row["detail_reason"]["inertia_check"]
+    assert cash_inertia["basis"] == "cash_residual"
+    # written back at 4dp and equal to the frame's own reconciled delta
+    assert cash_inertia["delta_weight"] == round(float(cash_row["delta_weight"]), 4)
+    # THE PROBE: the block used to carry the MODEL delta (0.525 - 0.50 = 0.025); it now
+    # carries the residual that was actually booked (~0.0944 on this fixture).
+    _model_delta = round(
+        float(cash_row["target_weight_model"]) - float(cash_row["current_weight"]), 4
+    )
+    assert _model_delta == pytest.approx(0.025)
+    assert cash_inertia["delta_weight"] != pytest.approx(_model_delta)
+    # `triggered` keeps the MODEL verdict (0.025 < 0.05 -> False) even though the residual
+    # clears the band: the residual is arithmetic, not a signal, so the gate is not re-run.
+    assert cash_inertia["triggered"] is False
+
+    # ---- D8: NAV provenance beside the Stage-2 summary ----------------------------
+    with open(os.path.join(str(del_dir), "summary.json"), "r", encoding="utf-8") as f:
+        summary = json.load(f)
+    assert summary["nav_form_original"] == 199935.46
+    assert summary["nav_adopted_source"] == "mtm"

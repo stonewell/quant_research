@@ -700,6 +700,45 @@ def format_stage1_gate_degraded_detail(info: Dict[str, Any]) -> str:
     )
 
 
+def resolve_nav_form_original(
+    health_report: Optional[Dict[str, Any]] = None,
+    account_state: Optional[Dict[str, Any]] = None,
+    *,
+    fallback: Optional[float] = None,
+) -> Optional[float]:
+    """(D8, 2026-11-30) The operator FORM NAV this booking came from, preserved verbatim.
+
+    `LV12` made BOTH stages run on the marked-to-market NAV (`nav_breakdown.json::
+    nav_effective`, threaded to Stage 2 as `--portfolio-value`), so the number this run
+    sizes against is the MTM one. The operator's `"人工覆盖净值"` form input is still
+    archived by Stage 1 (`nav_form` on the gate block / the carried state) and must stay
+    readable, because the whole point of the LV1 cross-check (`nav_deviation_pct`) is the
+    DIFFERENCE between the two. Before this, the Stage-2 `summary.json` named neither.
+
+    Provenance only: no weight, share, price or `trade_value` is computed from it.
+    Reads THIS round's gate block first, then the report's flat mirror, then the carried
+    state, then `fallback` (the CLI value, which on a Stage-1-launched run is the MTM one
+    -- a truthful "no separate form value was recorded" answer).
+    """
+    candidates: List[Any] = []
+    if isinstance(health_report, dict):
+        gate = health_report.get("portfolio_health")
+        if isinstance(gate, dict):
+            candidates.append(gate.get("nav_form"))
+        candidates.append(health_report.get("nav_form"))
+    if isinstance(account_state, dict):
+        candidates.append(account_state.get("nav_form"))
+    candidates.append(fallback)
+    for value in candidates:
+        try:
+            numeric = float(value)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            continue
+        if np.isfinite(numeric) and numeric > 0.0:
+            return numeric
+    return None
+
+
 def assert_stage1_gate_usable(
     account_state: Optional[Dict[str, Any]],
     health_report: Optional[Dict[str, Any]],
@@ -2128,6 +2167,52 @@ def parse_args(args: Optional[List[str]] = None):
         ),
     )
     parser.add_argument(
+        "--lot-round-nearest",
+        action="store_true",
+        help=(
+            "(D2-b, 2026-11-30) Round BUY leg quantities to the NEAREST whole lot instead of "
+            "flooring (169.68 raw shares -> 200, not 100). The SELL leg keeps its existing "
+            "whole-lot CEIL so reduction semantics cannot move. DEFAULT OFF = every BUY still "
+            "floors, byte-identical to the pre-D2-b ticket; an over-buy is still clawed back by "
+            "reconcile_delivered_weight_budget. Kill-switch: "
+            "LIVETRADING_DISABLE_LOT_ROUND_NEAREST=1 overrides even when set."
+        ),
+    )
+    parser.add_argument(
+        "--use-operator-cost-basis",
+        action="store_true",
+        help=(
+            "(Phase B, 2026-11-30) Re-anchor each held position's lifecycle `entry_price` on the "
+            "operator's persistent weighted cost basis (`account_state.entry_cost_basis`) instead "
+            "of the decision-day reference price. This is a Rule 11 PARITY repair -- the backtest "
+            "anchors stops on the real fill price -- not a new strategy. `entry_streak` / "
+            "`peak_price` / `held_bars` / `breakdown_streak` are NOT reset, and the peak is never "
+            "lifted to the cost (`peak_below_cost=true` records that case). The cost map survives "
+            "deploys (inherited from the previous round) and is dropped for a fully liquidated "
+            "symbol. DEFAULT OFF = byte-identical to the reference-price behaviour; flipping the "
+            "default requires its own Rule 9 ablation. Kill-switch: "
+            "LIVETRADING_DISABLE_OPERATOR_COST_BASIS=1 overrides even when set."
+        ),
+    )
+    parser.add_argument(
+        "--deleverage-locked-max-cut",
+        type=float,
+        default=None,
+        help=(
+            "(D9c, 2026-11-30) Cap the SINGLE-ROUND weight cut a portfolio-level deleverage may "
+            "take from a tenure-locked position (`holding_lock.locked=true`, i.e. held_bars < "
+            "min_holding_bars) at this fraction of its CURRENT weight. The 2026-11-30/145159 "
+            "ticket trimmed 300394.SZ 200 -> 100 shares outright while it was locked. With a "
+            "value m a locked name's trim is limited to `m * current_weight`; the excess is NOT "
+            "sold (shares are kept, and the deferred equity lowers the cash/BIL target), and is "
+            "disclosed in `detail_reason.deleverage_locked_cap` (max_cut / requested_delta_weight "
+            "/ applied_delta_weight / deferred_weight). Non-locked positions and the "
+            "vol-ceiling FORCE-EXIT path are NEVER capped. DEFAULT None = OFF (byte-identical "
+            "ticket). Flipping the default requires its own Rule 9 ablation. Kill-switch: "
+            "LIVETRADING_DISABLE_DELEVERAGE_LOCKED_CAP=1 overrides even when set."
+        ),
+    )
+    parser.add_argument(
         "--volume-breakout-mult",
         type=float,
         default=1.5,
@@ -3067,6 +3152,29 @@ _DISABLE_STALE_LOT_ENV = "LIVETRADING_DISABLE_STALE_LOT_LIQUIDATION"
 _DISABLE_MV_CAP_ENV = "LIVETRADING_DISABLE_MV_CAP"
 #: (`AT7` P3) Kill-switch for the R1 intraday de-risk enforcement.
 _DISABLE_R1_DERISK_ENV = "LIVETRADING_DISABLE_R1_DERISK"
+#: (D2-b, 2026-11-30) Kill-switch for whole-lot NEAREST rounding on the BUY leg.
+#: `LIVETRADING_DISABLE_LOT_ROUND_NEAREST=1` forces the legacy floor even when
+#: `--lot-round-nearest` was passed, so a persisted invocation can be neutralised
+#: without editing it.
+_DISABLE_LOT_ROUND_NEAREST_ENV = "LIVETRADING_DISABLE_LOT_ROUND_NEAREST"
+#: (D9c, 2026-11-30) Kill-switch for the locked-position portfolio-deleverage trim
+#: cap. `LIVETRADING_DISABLE_DELEVERAGE_LOCKED_CAP=1` forces the cap OFF even when
+#: `--deleverage-locked-max-cut` was passed.
+_DISABLE_DELEVERAGE_LOCKED_CAP_ENV = "LIVETRADING_DISABLE_DELEVERAGE_LOCKED_CAP"
+#: (Phase B, 2026-11-30) Kill-switch for the operator cost-basis ANCHOR. When set,
+#: `--use-operator-cost-basis` is neutralised and every ticket/state is byte-identical
+#: to the pre-Phase-B behaviour (the decision-day reference price stays the anchor).
+_DISABLE_OPERATOR_COST_BASIS_ENV = "LIVETRADING_DISABLE_OPERATOR_COST_BASIS"
+#: `account_state` keys carrying the operator's persistent weighted cost basis. Written
+#: by the web layer (Phase A) and RE-PERSISTED here (Phase B) so it survives successive
+#: deploys and cannot silently revert to the reference price when a day has no sidecar.
+ENTRY_COST_BASIS_FIELD = "entry_cost_basis"
+ENTRY_COST_BASIS_SOURCE_FIELD = "entry_cost_basis_source"
+ENTRY_COST_BASIS_SOURCE_DATE_FIELD = "entry_cost_basis_source_date"
+#: Provenance labels (the web layer's Phase-A vocabulary; kept verbatim).
+ENTRY_COST_BASIS_SOURCE_PRIOR_STATE = "prior_state"
+ENTRY_COST_BASIS_SOURCE_OPERATOR_FILL = "operator_fill"
+ENTRY_COST_BASIS_SOURCE_SIDECAR_BACKFILL = "sidecar_backfill"
 #: Reason prefix for an emitted residual-lot sell (kept verbatim: operators grep it).
 STALE_LOT_REASON = "残仓强制清出（已离场标的仍有持股）"
 #: Default single-name delivery cap (mirrors the 20% model-side cap).
@@ -3099,6 +3207,307 @@ def mv_cap_enforcement_enabled(requested: Optional[bool] = None) -> bool:
     if _env_truthy(_DISABLE_MV_CAP_ENV):
         return False
     return bool(requested)
+
+
+def lot_round_nearest_enabled(requested: Optional[bool] = None) -> bool:
+    """Whether a BUY leg may round to the NEAREST whole lot instead of flooring (default OFF).
+
+    (D2-b, 2026-11-30) Same two-gate shape as `stale_lot_liquidation_enabled` /
+    `mv_cap_enforcement_enabled`: env kill-switch > CLI flag > OFF.
+
+      * `LIVETRADING_DISABLE_LOT_ROUND_NEAREST=1` wins over everything, including an
+        explicit `--lot-round-nearest`;
+      * otherwise the CLI request decides, and `None` / `False` mean OFF.
+
+    The flag changes the BUY leg ONLY: the SELL leg keeps its existing whole-lot CEIL
+    (`int(np.ceil(raw_shares / lot) * lot)`, i.e. "never leave a residual lot on a
+    reduction") so the trim semantics cannot move.  With the flag OFF the BUY leg stays
+    `int(np.floor(raw_shares / lot) * lot)` -- byte-identical to the pre-D2-b ticket.
+    """
+    if _env_truthy(_DISABLE_LOT_ROUND_NEAREST_ENV):
+        return False
+    return bool(requested)
+
+
+def operator_cost_basis_enabled(requested: Optional[bool] = None) -> bool:
+    """Whether the operator weighted cost may RE-ANCHOR `entry_price` (default OFF).
+
+    (Phase B, 2026-11-30) Same two-gate shape as the other opt-in switches in this
+    file: **env kill-switch > CLI flag > OFF**.
+
+      * `LIVETRADING_DISABLE_OPERATOR_COST_BASIS=1` wins over everything, including an
+        explicit `--use-operator-cost-basis`, so a persisted invocation can be
+        neutralised without editing it;
+      * otherwise the CLI request decides; `None` / `False` both mean OFF and the
+        ticket stays byte-identical to the decision-day-reference behaviour.
+
+    This is a PARITY repair, not a new strategy (AGENTS Rule 11): the backtest
+    anchors stops on the real fill price, while live used the reference price of the
+    decision day. Flipping the default needs its own Rule 9 ablation.
+    """
+    if _env_truthy(_DISABLE_OPERATOR_COST_BASIS_ENV):
+        return False
+    return bool(requested)
+
+
+def resolve_deleverage_locked_max_cut(requested: Optional[float] = None) -> Optional[float]:
+    """Effective per-round cap on a LOCKED position's portfolio-deleverage trim.
+
+    (D9c, 2026-11-30) Real ticket .../2026-11-30/145159/: 300394.SZ was
+    `HELD_GESTATION`, `held_bars=1`, `holding_lock.locked=true`, yet a portfolio-level
+    deleverage trimmed 200 -> 100 shares outright. D9b only ANNOTATED the override
+    (`overridden=true`); this switch bounds HOW MUCH a single round may cut from a
+    tenure-locked position.
+
+    Two-gate shape (env kill-switch > CLI value > OFF), identical to the other opt-in
+    switches in this file:
+
+      * `LIVETRADING_DISABLE_DELEVERAGE_LOCKED_CAP=1` wins over everything, including an
+        explicit `--deleverage-locked-max-cut`, so a persisted invocation can be
+        neutralised without editing it;
+      * otherwise the CLI request decides; `None` / `<= 0` / non-finite all mean OFF.
+
+    When a positive cap `m` is returned, a locked position's single-round weight cut is
+    limited to `m * current_weight`; the remainder is deferred (kept invested) and
+    disclosed in `detail_reason.deleverage_locked_cap`. DEFAULT OFF keeps the ticket
+    byte-identical to the pre-D9c behaviour. Flipping the default requires its own
+    Rules 9/10 ablation.
+    """
+    if _env_truthy(_DISABLE_DELEVERAGE_LOCKED_CAP_ENV):
+        return None
+    if requested is None:
+        return None
+    try:
+        val = float(requested)
+    except (TypeError, ValueError):
+        return None
+    if not np.isfinite(val) or val <= 0.0:
+        return None
+    return val
+
+
+def apply_deleverage_locked_cap(
+    cur_w: float,
+    requested_tgt_w: float,
+    *,
+    max_cut: Optional[float],
+    is_tenure_locked: bool,
+    action: str,
+    is_portfolio_deleverage: bool,
+) -> Tuple[float, Optional[Dict[str, Any]]]:
+    """Bound a single-round portfolio-deleverage trim on a LOCKED position (D9c).
+
+    Pure, no I/O. Returns `(applied_target_weight, block)` where `block` is `None`
+    whenever the cap does not bind (so the caller can leave the row untouched and the
+    default ticket stays byte-identical).
+
+    Binding conditions -- ALL must hold:
+      * `max_cut` is a positive, finite float (the CLI value; env kill-switch already
+        resolved by `resolve_deleverage_locked_max_cut`);
+      * a portfolio-level deleverage is active (`is_portfolio_deleverage`);
+      * the position is tenure-locked (`is_tenure_locked`, i.e. `held_bars < min`);
+      * the row is a PARTIAL trim: `action == "SELL"` and `requested_tgt_w > 0`. A full
+        exit (`requested_tgt_w <= 0`, i.e. a stop-loss / emergency liquidation) is NEVER
+        capped -- the tenure lock never blocks a risk exit, and neither may this cap.
+
+    Arithmetic (`r = cur_w - requested_tgt_w > 0` is the requested cut):
+      * `allowed = max_cut * cur_w`  (the single-round weight budget);
+      * if `r <= allowed` the request already fits -> no block, target unchanged;
+      * else `applied_tgt = cur_w - allowed`, `deferred = r - allowed`.
+        `block = {"max_cut", "requested_delta_weight" (SIGNED, = -r),
+        "applied_delta_weight" (SIGNED, = -allowed), "deferred_weight" (POSITIVE, = r -
+        allowed)}`. `applied_delta_weight` equals the row's `delta_weight`; the sum
+        `abs(applied_delta_weight) + deferred_weight == abs(requested_delta_weight)`.
+
+    The cash leg is NOT touched here: `main()` reconciles the cash proxy from the
+    delivered equity trades AFTER this pass, so the deferred equity automatically lowers
+    the cash target and the book still sums to 1. Shares are derived by the caller; the
+    capped quantity is rounded DOWN to whole lots so an order can never exceed the cap.
+    """
+    if max_cut is None:
+        return requested_tgt_w, None
+    try:
+        cap = float(max_cut)
+    except (TypeError, ValueError):
+        return requested_tgt_w, None
+    if not np.isfinite(cap) or cap <= 0.0:
+        return requested_tgt_w, None
+    if not is_portfolio_deleverage or not is_tenure_locked:
+        return requested_tgt_w, None
+    if str(action).strip().upper() != "SELL":
+        return requested_tgt_w, None
+    if requested_tgt_w <= 1e-9:
+        # Full exit / already-flat: never a deleverage trim.
+        return requested_tgt_w, None
+    cur_w_f = float(cur_w)
+    if cur_w_f <= 1e-9:
+        return requested_tgt_w, None
+    requested_reduction = cur_w_f - float(requested_tgt_w)
+    if requested_reduction <= 0.0:
+        return requested_tgt_w, None
+    allowed = cap * cur_w_f
+    if requested_reduction <= allowed + 1e-12:
+        return requested_tgt_w, None
+    applied_tgt = cur_w_f - allowed
+    deferred = requested_reduction - allowed
+    block = {
+        "max_cut": float(cap),
+        "requested_delta_weight": round(-requested_reduction, 6),
+        "applied_delta_weight": round(-allowed, 6),
+        "deferred_weight": round(deferred, 6),
+    }
+    return applied_tgt, block
+
+
+def _clean_entry_cost_basis(raw: Any) -> Dict[str, float]:
+    """`{symbol: cost}` from a raw map, POSITIVE FINITE values only (else dropped)."""
+    if not isinstance(raw, dict):
+        return {}
+    cleaned: Dict[str, float] = {}
+    for symbol, value in raw.items():
+        try:
+            numeric = float(value)
+        except (TypeError, ValueError):
+            continue
+        if numeric > 0 and np.isfinite(numeric):
+            cleaned[str(symbol)] = numeric
+    return cleaned
+
+
+def resolve_operator_cost_basis(
+    account_state: Optional[Dict[str, Any]],
+) -> Tuple[Dict[str, float], Optional[str], Optional[str]]:
+    """`(prices, source, source_date)` of the operator's cost basis IN FORCE, or empty.
+
+    PRECEDENCE -- an unchanged operator number must never change (the contract this
+    whole block exists for):
+
+      1. `account_state.entry_cost_basis` (the persistent map the previous round
+         wrote, or this session's sidecar the web layer installed before the run).
+         Its `entry_cost_basis_source` label is preserved, EXCEPT that a map which is
+         IDENTICAL to `prior_state.entry_cost_basis` is re-labelled ``prior_state``:
+         the seeded state file copies yesterday's ``operator_fill`` label verbatim,
+         and a value nobody edited must not be presented as a fresh fill.
+      2. `account_state.prior_state.entry_cost_basis` when the top-level key is
+         missing (a same-day rerun whose seed dropped the key).
+      3. Nothing -> `({}, None, None)`. It is deliberately impossible to fall back to
+         `entry_prices`: the reference price is exactly what must not become a cost.
+
+    UNBOUNDED in time: no day boundary, holiday or deploy expires a recorded basis.
+    Removing it is the ONLY way to change it (or a re-open, which the caller handles
+    by pruning the map of a liquidated symbol).
+    """
+    if not isinstance(account_state, dict):
+        return {}, None, None
+    prior = account_state.get("prior_state")
+    prior_basis = (
+        _clean_entry_cost_basis(prior.get(ENTRY_COST_BASIS_FIELD))
+        if isinstance(prior, dict)
+        else {}
+    )
+    prior_date = (
+        prior.get(ENTRY_COST_BASIS_SOURCE_DATE_FIELD) if isinstance(prior, dict) else None
+    )
+    today_basis = _clean_entry_cost_basis(account_state.get(ENTRY_COST_BASIS_FIELD))
+    today_source = str(account_state.get(ENTRY_COST_BASIS_SOURCE_FIELD) or "").strip().lower()
+    today_date = account_state.get(ENTRY_COST_BASIS_SOURCE_DATE_FIELD)
+
+    def _known_source(label: str) -> Optional[str]:
+        if label in (
+            ENTRY_COST_BASIS_SOURCE_PRIOR_STATE,
+            ENTRY_COST_BASIS_SOURCE_OPERATOR_FILL,
+            ENTRY_COST_BASIS_SOURCE_SIDECAR_BACKFILL,
+        ):
+            return label
+        return None
+
+    if today_basis:
+        if today_source == ENTRY_COST_BASIS_SOURCE_PRIOR_STATE:
+            return today_basis, ENTRY_COST_BASIS_SOURCE_PRIOR_STATE, (
+                str(today_date) if today_date else (str(prior_date) if prior_date else None)
+            )
+        if today_source == ENTRY_COST_BASIS_SOURCE_SIDECAR_BACKFILL:
+            return today_basis, ENTRY_COST_BASIS_SOURCE_SIDECAR_BACKFILL, (
+                str(today_date) if today_date else None
+            )
+        if prior_basis and today_basis == prior_basis:
+            # Copied forward by the round seed, NOT typed today: inherited.
+            return today_basis, ENTRY_COST_BASIS_SOURCE_PRIOR_STATE, (
+                str(today_date) if today_date else (str(prior_date) if prior_date else None)
+            )
+        return today_basis, (
+            _known_source(today_source) or ENTRY_COST_BASIS_SOURCE_OPERATOR_FILL
+        ), (str(today_date) if today_date else None)
+    if prior_basis:
+        return prior_basis, ENTRY_COST_BASIS_SOURCE_PRIOR_STATE, (
+            str(prior_date) if prior_date else None
+        )
+    return {}, None, None
+
+
+def apply_operator_cost_basis_to_entry_prices(
+    entry_prices: Optional[Dict[str, float]],
+    cost_basis: Optional[Dict[str, float]],
+) -> Dict[str, float]:
+    """`entry_prices` with every POSITIVE finite cost substituted (copy, never in place).
+
+    Only the anchor moves: callers keep using the SAME map for hydration, so a symbol
+    without a cost keeps its reference price untouched (and its `entry_price_approx`
+    flag unchanged).
+    """
+    merged: Dict[str, float] = dict(entry_prices or {})
+    for symbol, cost in _clean_entry_cost_basis(cost_basis).items():
+        merged[str(symbol)] = float(cost)
+    return merged
+
+
+def annotate_lifecycle_state_with_cost_basis(
+    state: Any,
+    cost: float,
+    source: Optional[str],
+    source_date: Optional[str] = None,
+) -> bool:
+    """Re-anchor `state.entry_price` on the operator cost; return `peak_below_cost`.
+
+    ONLY the anchor (plus its provenance annotations) moves:
+      * `entry_streak` / `exit_streak` / `held_bars` / `breakdown_streak` /
+        `expansion_streak` are NEVER reset -- the position's history is not replayed;
+      * `peak_price` is NEVER raised to the cost. If the stored peak sits below the
+        cost, it is kept and `peak_below_cost=True` says why (lifting it would invent
+        a level the asset never printed and silently activate an ATR trailing stop).
+    """
+    numeric = float(cost)
+    state.entry_price = numeric
+    # A real operator cost supersedes a cold-start approximation.
+    state.entry_price_approx = False
+    state.entry_cost_basis_applied = True
+    state.entry_cost_basis_source = (
+        str(source) if source else ENTRY_COST_BASIS_SOURCE_OPERATOR_FILL
+    )
+    if source_date:
+        state.entry_cost_basis_source_date = str(source_date)
+    peak = float(getattr(state, "peak_price", 0.0) or 0.0)
+    below = bool(peak > 0.0 and peak < numeric)
+    state.peak_below_cost = below
+    return below
+
+
+def prune_operator_cost_basis(
+    cost_basis: Optional[Dict[str, float]],
+    held_symbols: Optional[Iterable[str]],
+) -> Dict[str, float]:
+    """The cost map restricted to `held_symbols` -- a FULL exit drops the number.
+
+    `held_symbols` is the delivered book (`post_holdings`). A re-opened symbol is
+    absent from the previous round's book, so its old lot's cost is never reused: it
+    must wait for the operator to type a new basis. `None` (unknown book) keeps the
+    map untouched rather than clearing every number on a bookkeeping failure.
+    """
+    cleaned = _clean_entry_cost_basis(cost_basis)
+    if held_symbols is None:
+        return cleaned
+    held = {str(symbol) for symbol in held_symbols}
+    return {symbol: price for symbol, price in cleaned.items() if symbol in held}
 
 
 def r1_derisk_enforcement_enabled(requested: Optional[bool] = None) -> bool:
@@ -3251,6 +3660,114 @@ def market_value_weight(quantity: float, price: float, portfolio_value: float) -
     if pv <= 0 or p <= 0:
         return 0.0
     return (q * p) / pv
+
+
+#: (D2-a, 2026-11-30) Threshold above which one whole lot is such a coarse quantum that
+#: the `delivery_note` prose is appended.  5% of NAV is the point where "1 lot or 2 lots"
+#: is the only choice an operator has, so the gap between the model target and the
+#: delivered weight is material rather than cosmetic.
+LOT_WEIGHT_DISCLOSURE_NOTE_THRESHOLD = 0.05
+LOT_WEIGHT_DISCLOSURE_WEIGHT_DECIMALS = 6
+LOT_WEIGHT_DISCLOSURE_PCT_DECIMALS = 2
+
+
+def lot_rounding_disclosure(
+    *,
+    lot_size: int,
+    price: float,
+    portfolio_value: float,
+    target_weight: float,
+) -> Dict[str, Any]:
+    """Per-row whole-lot granularity disclosure (D2-a): audit keys ONLY.
+
+    Quantifies the 2026-11-30 delivery shortfall: with a 200k RMB account and a
+    `163.27` A-share, one lot (100 shares) is 16,327 RMB = 8.14% of NAV, so a 13.81%
+    model target (169.68 shares) can only be delivered as 8.14% (1 lot) or 16.28%
+    (2 lots).  The ticket's `delivered_equity_sum` vs `post_lifecycle_equity_sum`
+    gap of ~7.4pp was almost entirely this quantum, with nothing on the row saying so.
+
+    Returns the additive keys merged into `detail_reason.lot_rounding`:
+      * `min_expressible_weight` -- `lot_size * price / NAV` (6 dp);
+      * `lot_weight_pct_nav`      -- the same number as a percentage (2 dp);
+      * `delivery_note`           -- Chinese prose, ONLY when that weight exceeds
+        `LOT_WEIGHT_DISCLOSURE_NOTE_THRESHOLD` AND a positive `target_weight` was
+        requested (a flat/HOLD row has nothing to deliver, so no note).
+
+    `price` / `portfolio_value` must be the SAME values the share count was computed
+    from (the caller passes the row loop's `price` and `args.portfolio_value`).
+    Pure arithmetic; no order field is read back from the result.
+    """
+    try:
+        lot = max(1, int(lot_size or 1))
+        p = float(price or 0.0)
+        pv = float(portfolio_value or 0.0)
+        tw = float(target_weight or 0.0)
+    except (TypeError, ValueError):
+        return {}
+    if not (np.isfinite(p) and np.isfinite(pv) and np.isfinite(tw)) or p <= 0.0 or pv <= 0.0:
+        return {}
+
+    min_expressible = (lot * p) / pv
+    out: Dict[str, Any] = {
+        "min_expressible_weight": round(min_expressible, LOT_WEIGHT_DISCLOSURE_WEIGHT_DECIMALS),
+        "lot_weight_pct_nav": round(
+            min_expressible * 100.0, LOT_WEIGHT_DISCLOSURE_PCT_DECIMALS
+        ),
+    }
+    if min_expressible > LOT_WEIGHT_DISCLOSURE_NOTE_THRESHOLD and tw > 0.0:
+        # The two whole-lot quantities that bracket the model's requested weight. `+1e-9`
+        # so an exact multiple (2.0 lots) reports 2 vs 3 rather than 1 vs 2.
+        lower_lots = max(0, int(np.floor(tw / min_expressible + 1e-9)))
+        lower_w = lower_lots * min_expressible
+        upper_w = (lower_lots + 1) * min_expressible
+        out["delivery_note"] = (
+            f"该名单手可表达权重 {min_expressible * 100.0:.2f}%"
+            f"（模型目标 {tw * 100.0:.2f}%），"
+            f"实际只能取 {lower_w * 100.0:.2f}%({lower_lots}手) "
+            f"或 {upper_w * 100.0:.2f}%({lower_lots + 1}手)"
+        )
+    return out
+
+
+def round_buy_shares_to_lot(
+    raw_shares: float, lot_size: int, nearest: bool = False
+) -> int:
+    """Whole-lot quantity for a BUY leg (D2-b: this is the ONLY place the mode is applied).
+
+    `nearest=False` (default) reproduces the pre-D2-b expression byte-for-byte:
+    `int(np.floor(raw / lot) * lot)`. `nearest=True` rounds HALF-UP to the closest lot
+    (`+0.5` then floor -- Python's `round` is banker's rounding, which would turn 150
+    shares of a 100-share lot into 100).
+
+    Sells never come through here: `round_sell_shares_to_lot` keeps the existing CEIL.
+    """
+    lot = max(1, int(lot_size or 1))
+    try:
+        raw = float(raw_shares or 0.0)
+    except (TypeError, ValueError):
+        return 0
+    if not np.isfinite(raw) or raw <= 0.0:
+        return 0
+    if nearest:
+        return int(np.floor(raw / lot + 0.5)) * lot
+    return int(np.floor(raw / lot) * lot)
+
+
+def round_sell_shares_to_lot(raw_sell_shares: float, lot_size: int) -> int:
+    """Whole-lot quantity for a SELL leg: CEIL, deliberately NOT changed by D2-b.
+
+    A reduction rounds UP so the order never leaves a residual sub-lot behind, which is
+    the documented, intentional divergence from the backtest's floor
+    (`common/allocation_backtester.py::_lot_round`, see `docs/version.md`).
+    """
+    lot = max(1, int(lot_size or 1))
+    try:
+        raw = abs(float(raw_sell_shares or 0.0))
+    except (TypeError, ValueError):
+        return 0
+    if not np.isfinite(raw):
+        return 0
+    return int(np.ceil(raw / lot) * lot)
 
 
 def apply_market_value_cap(
@@ -3753,6 +4270,43 @@ def _detail_block(row: Dict[str, Any], name: str) -> Optional[Dict[str, Any]]:
     if not isinstance(block, dict):
         block = {}
         detail[name] = block
+    return block
+
+
+def stamp_cash_residual_inertia(
+    detail_reason: Any, residual_delta_weight: float
+) -> Optional[Dict[str, Any]]:
+    """(D4, 2026-11-30) Re-stamp the CASH-PROXY row's `inertia_check` after reconciliation.
+
+    `detail_reason["inertia_check"]` is built in the row loop from the MODEL's delta
+    (`target_weight_model - current_weight`). The cash proxy is the ONE row whose target is
+    rewritten afterwards: `main()` sets it to the ACTUAL residual
+    (`initial cash - Σ equity trade_value`), and `delta_weight` / `trade_value` are updated
+    on the frame. The nested audit block was left on the model number, so the archived BIL
+    row claimed `delta_weight = 0.0049` while the ticket bought 11.85pp of cash
+    (`0.1185` after the fix) -- an auditor reading only `detail_reason` saw a different
+    order from the one printed.
+
+    AUDIT ONLY: nothing reads this block back. It writes the new signed delta (4dp) plus
+    `basis="cash_residual"` so the number is self-declaring, and deliberately leaves
+    `triggered` on its MODEL verdict -- re-deriving it here would silently claim the
+    inertia gate re-ran on a residual that is arithmetic, not a signal.
+
+    Returns the mutated block (or `None` when the row carries no usable `inertia_check`).
+    """
+    if not isinstance(detail_reason, dict):
+        return None
+    block = detail_reason.get("inertia_check")
+    if not isinstance(block, dict):
+        return None
+    try:
+        delta = float(residual_delta_weight)
+    except (TypeError, ValueError):
+        return None
+    if not np.isfinite(delta):
+        return None
+    block["delta_weight"] = round(delta, 4)
+    block["basis"] = "cash_residual"
     return block
 
 
@@ -4998,7 +5552,15 @@ def apply_vol_ceiling_force_exits(
             lot = r["detail_reason"].get("lot_rounding")
             if isinstance(lot, dict):
                 lot["shares"] = int(shares)
-                lot["target_shares_raw"] = float(shares)
+                # (D1, 2026-11-30) SIGNED, exactly like `delta_weight = -cur_w` one line
+                # above. This row is a SELL-to-zero: its delivered shares are `-shares`, so
+                # the raw target the ticket must be compared against is `-shares` too.
+                # The unsigned `float(shares)` made `lot_rounding_drag_for_row` compute
+                # `(-shares - shares) * price` -- a phantom drag equal to TWICE the sold
+                # value. On the archived 600900.SH row (400 sh @ 31.03) that printed
+                # `drag_rmb = -24,824.0` for a perfectly lot-aligned full exit, and pushed
+                # the book total from ~-14,885.88 to -39,709.88 (-19.797% -> -7.42% NAV).
+                lot["target_shares_raw"] = -float(shares)
         forced.append(
             {
                 "symbol": sym,
@@ -5023,6 +5585,48 @@ def apply_vol_ceiling_force_exits(
         max(0.0, remaining - capped), TARGET_WEIGHT_EFFECTIVE_DECIMALS
     )
     return result
+
+
+def compute_ceiling_exceeded(
+    equity_sum: Optional[float], capped_equity_sum: Optional[float]
+) -> Optional[float]:
+    """`max(0, equity_sum - capped_equity_sum)` in ticket weight decimals (D3).
+
+    ONE pure formula, called twice with TWO different `equity_sum` bases, because the
+    ticket publishes two different facts and they must never be mixed up:
+
+      * `ceiling_exceeded_by`              -- `equity_sum` = DELIVERED
+        (`Σ target_weight_effective`), i.e. "how far whole lots pushed the order book
+        past the ceiling". Measured AFTER the (PLAN C) forced pass.
+      * `ceiling_exceeded_by_before_force` -- `equity_sum` = the POST-LIFECYCLE target
+        book (`post_lifecycle_equity_sum_before_force`), i.e. the same TARGET-coordinate
+        base its sibling `post_lifecycle_equity_sum_before_force` reports, so the two
+        numbers on the ticket describe the same book.
+
+    (D3, 2026-11-30) The pre-force number used to be rebuilt as
+    `delivered + forced_exit_equity_sum - capped`, i.e. a DELIVERED-coordinate sum, and
+    therefore printed `0.0` whenever the forced pass had already brought delivery inside
+    the ceiling (archived 600900.SH round: post-lifecycle 0.61193814, capped 0.58944439,
+    so the honest pre-force overage is 0.02249375 -- the old expression said 0.0).
+
+    Returns `None` when no usable ceiling was measured (`capped` absent / non-finite):
+    an absent ceiling is NOT "0.0, and therefore no overage" NOR "sell everything".
+    """
+    if capped_equity_sum is None:
+        return None
+    try:
+        capped = float(capped_equity_sum)
+    except (TypeError, ValueError):
+        return None
+    if not np.isfinite(capped):
+        return None
+    try:
+        eq = float(equity_sum or 0.0)
+    except (TypeError, ValueError):
+        eq = 0.0
+    if not np.isfinite(eq):
+        eq = 0.0
+    return round(max(0.0, eq - capped), TARGET_WEIGHT_EFFECTIVE_DECIMALS)
 
 
 def format_vol_ceiling_force_exit_line(
@@ -5209,6 +5813,404 @@ def format_vol_overlay_delivery_warning(
         f"{delivered_pct:.2f}%（缺口 {gap_pp:.2f}pp）—— 整手取整吃掉了大部分降风险幅度，"
         "已如实记录，未放大权重也未跳过整手取整。"
     )
+
+
+# --------------------------------------------------------------------------- #
+# (D7, 2026-11-30) `fill_deviation` -- CLOSE-DECISION vs NEXT-OPEN-FILL AUDIT
+# --------------------------------------------------------------------------- #
+# THE INCIDENT UNDER TEST. The 2026-11-30 ticket (chan_four_state_blend,
+# `custom_astock_202609_20_new`) priced `300394.SZ` at 160.52 (the 2026-11-27 close) and the
+# order filled at 148.25 at the 2026-11-28 open -- a -7.64% overnight gap -- while
+# `vol_overlay_delivery_ok` / `vol_overlay_lifecycle_ok` both said `true` and NOTHING anywhere
+# on the ticket mentioned a gap. Every equity number on that ticket
+# (`model_equity_sum` / `capped_equity_sum` / `portfolio_vol_21d` / `equity_before`) is computed
+# from REFERENCE-PRICE weights, so the entire risk chain silently assumed "close == fill".
+#
+# This block is the honest probe for that blind spot, and it is AUDIT ONLY:
+#   * it is built AFTER every order field (action / shares / price / weights / trade_value) and
+#     after the vol-overlay delivery verdicts are frozen;
+#   * NO gate, sizing function, share calculation or lifecycle decision reads it back (grep
+#     `fill_deviation` in this file: one builder call, one attach, one ERROR downgrade, two
+#     prints -- nothing else);
+#   * its ONLY write to an existing field is the D7 degradation rule below: an ERROR makes the
+#     two `vol_overlay_*_ok` verdicts `None` (= NOT JUDGEABLE) instead of leaving a `true` that
+#     the gap just falsified.
+#
+# DISCLOSED APPROXIMATION (unchanged by this block): the overnight gap itself is STILL NOT
+# MODELLED. The proxy is the NEXT SESSION'S OPEN, not a real fill: no slippage, no partial
+# fills, no intraday path, and the position still holds at the reference-price weight until the
+# broker actually fills it. This block only makes the divergence OBSERVABLE after the fact.
+#
+#: Default (main-board 60/00) price limit. Also the block-level `threshold_pct` reference --
+#: the AUTHORITATIVE band is the per-row `limit_pct` (see `classify_price_limit_pct`).
+DEFAULT_PRICE_LIMIT_PCT = 0.10
+#: ChiNext (300/301) and STAR market (688) daily limit.
+GROWTH_BOARD_PRICE_LIMIT_PCT = 0.20
+#: ST / *ST daily limit.
+ST_PRICE_LIMIT_PCT = 0.05
+
+FILL_DEVIATION_PROXY = "next_open"
+FILL_DEVIATION_REASON_UNAVAILABLE = "next_open_unavailable"
+FILL_DEVIATION_REASON_NO_ORDERS = "no_order_rows"
+
+#: Severity brackets as a FRACTION OF THE BOARD LIMIT (NOT flat percentages): a 7.64% gap is a
+#: HIGH on a 10% main board and only a WARN on a 20% ChiNext/STAR board.
+FILL_DEVIATION_INFO_RATIO = 0.30
+FILL_DEVIATION_WARN_RATIO = 0.70
+FILL_DEVIATION_HIGH_RATIO = 1.00
+
+#: `ERROR` = physically impossible under a single price basis (|gap| > the whole board limit):
+#: the reference close and the next open cannot have come from the same adjusted series, so the
+#: comparison -- and every reference-price number that fed the order -- is NOT JUDGEABLE.
+FILL_DEVIATION_ERROR = "ERROR"
+FILL_DEVIATION_HIGH = "HIGH"
+FILL_DEVIATION_WARN = "WARN"
+FILL_DEVIATION_INFO = "INFO"
+
+#: Audit keys the ERROR degradation clears (they stay untouched for WARN/HIGH/INFO).
+FILL_DEVIATION_DEGRADED_TICKET_KEYS = ("vol_overlay_delivery_ok", "vol_overlay_lifecycle_ok")
+
+
+def classify_price_limit_pct(symbol: str, *, is_st: Optional[bool] = None) -> float:
+    """The board's daily price-limit `limit_pct` for `symbol` (the severity yardstick).
+
+    A-share bands (by code prefix, the only signal this runner actually has):
+      * ChiNext `300`/`301` and STAR `688` -> 20%;
+      * everything else (main board `60`/`00`) -> 10%.
+
+    DISCLOSED SIMPLIFICATION #1 (ST/*ST): the 5% band can only be recognised from a NAME feed
+    (`*ST`/`ST` prefix), and this runner has no reliable one (the universe file's names are
+    display strings, not a trading-status source). Rather than GUESS from a stock name, an ST
+    name is therefore judged at the DEFAULT 10% band -- i.e. its gap is under-reported, never
+    over-reported. `is_st=True` exists so a caller WITH a status feed can opt into the 5% band;
+    no caller in this script passes it today.
+
+    DISCLOSED SIMPLIFICATION #2 (Beijing Stock Exchange): BSE codes (`43`/`83`/`87`/`920`) have a
+    30% band, which the D7 severity table does not define. They fall through to the 10% default
+    and can therefore report a WARN/HIGH the board itself would allow -- a conservative
+    (over-cautious) direction for an audit that only ever ANNOTATES.
+    """
+    if is_st:
+        return ST_PRICE_LIMIT_PCT
+    code = str(symbol or "").strip().upper().split(".")[0]
+    if code.startswith("688") or code.startswith("30"):
+        return GROWTH_BOARD_PRICE_LIMIT_PCT
+    return DEFAULT_PRICE_LIMIT_PCT
+
+
+def classify_fill_deviation_severity(deviation_pct: float, limit_pct: float) -> str:
+    """Map `|deviation_pct| / limit_pct` onto the D7 bracket (30% / 70% / 100% of the band).
+
+    Boundaries belong to the LOWER bracket ("≤3%" is INFO, "3%-7%" is WARN), so a gap of exactly
+    30% of the band is still silent and exactly 100% of the band is still `HIGH`, not `ERROR`.
+    """
+    try:
+        limit = float(limit_pct)
+        deviation = abs(float(deviation_pct))
+    except (TypeError, ValueError):
+        return FILL_DEVIATION_ERROR
+    if not np.isfinite(limit) or limit <= 0.0 or not np.isfinite(deviation):
+        # A non-positive/undefined band cannot bound anything: the comparison is meaningless,
+        # which is exactly what ERROR means here. NEVER silently report INFO.
+        return FILL_DEVIATION_ERROR
+    ratio = deviation / limit
+    #: Float guard: 0.07/0.10 evaluates to 0.7000000000000001, which must stay in the WARN
+    #: bracket ("3%-7%" including 7%). 1e-12 is far below any real price-resolution effect.
+    tolerance = 1e-12
+    if ratio <= FILL_DEVIATION_INFO_RATIO + tolerance:
+        return FILL_DEVIATION_INFO
+    if ratio <= FILL_DEVIATION_WARN_RATIO + tolerance:
+        return FILL_DEVIATION_WARN
+    if ratio <= FILL_DEVIATION_HIGH_RATIO + tolerance:
+        return FILL_DEVIATION_HIGH
+    return FILL_DEVIATION_ERROR
+
+
+def evaluate_fill_deviation(
+    order_rows: Sequence[Dict[str, Any]],
+    *,
+    as_of: Optional[str],
+    next_open_by_symbol: Optional[Dict[str, float]],
+    threshold_pct: float = DEFAULT_PRICE_LIMIT_PCT,
+    limit_pct_fn: Any = None,
+) -> Dict[str, Any]:
+    """Build the ticket's `fill_deviation` block (`deviation_pct = (next_open - price) / price`).
+
+    Every ACTUAL ORDER row (`action` BUY/SELL with `shares > 0`) is compared against the next
+    session's open, using the row's own `price` (the reference close the whole ticket is sized
+    from) as the denominator. Bars for `HOLD*` / `CANCEL_PENDING` / cash rows are records, not
+    fills, so they are never checked.
+
+    Three honest outcomes -- and NO fourth:
+      * `{"checked": True, ...}` -- at least one order row had a usable `next_open`. `rows` holds
+        only the WARN/HIGH/ERROR rows (an INFO row is deliberately NOT written); `exceeded` is
+        true iff at least one row was written. A partially-resolved round still reports
+        `checked: True` and simply omits the rows it could not measure.
+      * `{"checked": False, "reason": "next_open_unavailable"}` -- no order row had a usable
+        next open. The caller must then leave every verdict alone: missing data is NOT evidence.
+      * `{"checked": False, "reason": "no_order_rows"}` -- there was nothing to fill.
+
+    The `next_open` is NEVER guessed: no previous bar, no reference price, no fill estimate is
+    substituted when it is unavailable (using the last close would report a permanent 0.0% gap).
+    """
+    limit_fn = limit_pct_fn or classify_price_limit_pct
+    prices: Dict[str, float] = next_open_by_symbol or {}
+    ordered: List[Tuple[str, float]] = []
+    for row in order_rows or []:
+        if not isinstance(row, dict):
+            continue
+        action = str(row.get("action") or "").strip().upper()
+        if action not in ("BUY", "SELL"):
+            continue
+        try:
+            shares = int(row.get("shares") or 0)
+        except (TypeError, ValueError):
+            shares = 0
+        if shares <= 0:
+            continue
+        symbol = str(row.get("symbol") or "").strip()
+        if not symbol:
+            continue
+        try:
+            reference = float(row.get("price"))
+        except (TypeError, ValueError):
+            continue
+        if not np.isfinite(reference) or reference <= 0.0:
+            continue
+        ordered.append((symbol, reference))
+
+    if not ordered:
+        return {"checked": False, "reason": FILL_DEVIATION_REASON_NO_ORDERS}
+
+    measured = 0
+    rows_out: List[Dict[str, Any]] = []
+    for symbol, reference in ordered:
+        try:
+            next_open = float(prices.get(symbol))  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            continue
+        if not np.isfinite(next_open) or next_open <= 0.0:
+            continue
+        measured += 1
+        deviation = (next_open - reference) / reference
+        limit_pct = float(limit_fn(symbol))
+        severity = classify_fill_deviation_severity(deviation, limit_pct)
+        if severity == FILL_DEVIATION_INFO:
+            continue
+        rows_out.append(
+            {
+                "symbol": symbol,
+                "reference_price": round(float(reference), 4),
+                "next_open": round(float(next_open), 4),
+                "deviation_pct": round(float(deviation), 4),
+                "limit_pct": round(float(limit_pct), 4),
+                "severity": severity,
+            }
+        )
+
+    if measured == 0:
+        return {"checked": False, "reason": FILL_DEVIATION_REASON_UNAVAILABLE}
+
+    return {
+        "checked": True,
+        "as_of": (str(as_of) if as_of else None),
+        "proxy": FILL_DEVIATION_PROXY,
+        "threshold_pct": round(float(threshold_pct), 4),
+        "exceeded": bool(rows_out),
+        "rows": rows_out,
+    }
+
+
+def fill_deviation_has_error(block: Optional[Dict[str, Any]]) -> bool:
+    """True iff any written row is `ERROR` (=> the delivery verdicts must be degraded to None)."""
+    if not isinstance(block, dict):
+        return False
+    for row in block.get("rows") or []:
+        if isinstance(row, dict) and str(row.get("severity") or "").upper() == FILL_DEVIATION_ERROR:
+            return True
+    return False
+
+
+def degrade_vol_overlay_verdicts_on_fill_error(
+    ticket_payload: Dict[str, Any],
+    fill_deviation_block: Optional[Dict[str, Any]],
+) -> List[str]:
+    """(D7/B3) An `ERROR` deviation makes the two delivery verdicts NOT JUDGEABLE (`None`).
+
+    `vol_overlay_delivery_ok` / `vol_overlay_lifecycle_ok` are computed from REFERENCE-PRICE
+    weights. When a fill's reference close and next open do not even share one price basis
+    (`|deviation|` > the whole board limit), those numbers describe a coordinate that does not
+    exist, so leaving a `true` on the ticket would be a false all-clear -- the exact shape of the
+    2026-11-30 incident. They are therefore set to `None`, which every reader already treats as
+    "never evaluated / not judgeable" (the same convention `vol_cap_binding=None` uses).
+
+    WARN / HIGH / INFO blocks, `checked: false` blocks and payloads without the two keys are
+    left COMPLETELY untouched (`False`/`True` keep whatever the delivery evaluation said).
+
+    Returns the keys actually degraded (empty list = no-op). Pure, no I/O.
+    """
+    if not fill_deviation_has_error(fill_deviation_block):
+        return []
+    degraded: List[str] = []
+    for key in FILL_DEVIATION_DEGRADED_TICKET_KEYS:
+        if key in ticket_payload:
+            ticket_payload[key] = None
+            degraded.append(key)
+    return degraded
+
+
+def format_fill_deviation_lines(block: Optional[Dict[str, Any]]) -> List[str]:
+    """The greppable console lines for a `fill_deviation` block (nothing for INFO/empty).
+
+    `[WARN/FILL DEVIATION]` for WARN/HIGH (recorded only -- no verdict is touched) and
+    `[ERROR/FILL DEVIATION]` for ERROR (which also degrades the two `vol_overlay_*_ok` keys to
+    `None`; the line says so, so an operator never reads `null` as a transient bug).
+    """
+    if not isinstance(block, dict) or not block.get("checked"):
+        return []
+    rows = [r for r in (block.get("rows") or []) if isinstance(r, dict)]
+    if not rows:
+        return []
+    warn_rows = [r for r in rows if str(r.get("severity")) != FILL_DEVIATION_ERROR]
+    error_rows = [r for r in rows if str(r.get("severity")) == FILL_DEVIATION_ERROR]
+    lines: List[str] = []
+    if warn_rows:
+        parts = [
+            f"{r.get('symbol')} {float(r.get('deviation_pct') or 0.0):+.2%}"
+            f"/limit {float(r.get('limit_pct') or 0.0):.0%}[{r.get('severity')}]"
+            for r in warn_rows
+        ]
+        lines.append(
+            "[WARN/FILL DEVIATION] 参考收盘价与次日开盘偏离超阈值: "
+            + ", ".join(parts)
+            + " -- 仅记录(隔夜跳空未建模; 下单量/权重/离场判定均未改变)。"
+        )
+    if error_rows:
+        parts = [
+            f"{r.get('symbol')} {float(r.get('deviation_pct') or 0.0):+.2%}"
+            f"/limit {float(r.get('limit_pct') or 0.0):.0%}"
+            for r in error_rows
+        ]
+        lines.append(
+            "[ERROR/FILL DEVIATION] 偏离超出该板块涨跌停，参考价与次日开盘不属于同一价格基准"
+            "(复权/拆股错位): " + ", ".join(parts)
+            + " -- vol_overlay_delivery_ok / vol_overlay_lifecycle_ok 若存在则置为 null(不可判定)。"
+        )
+    return lines
+
+
+def resolve_next_open_prices(
+    symbols: Sequence[str],
+    *,
+    as_of_date: Optional[str],
+    frames: Optional[Dict[str, Any]] = None,
+    cache_dir: Optional[str] = None,
+    provider: Optional[str] = None,
+    use_cache: bool = True,
+) -> Dict[str, float]:
+    """Next-session OPEN per symbol, from data this process ALREADY has (never a download).
+
+    Two sources, in this order:
+      1. the in-memory frames this run loaded (a REPLAY of a past session can legitimately
+         carry bars after `as_of_date`; the pricing path truncates them, this audit may not);
+      2. the EXISTING local DuckDB cache, opened `read_only=True` and queried for the first bar
+         strictly after `as_of_date`. A missing cache file is not created, and no provider call
+         is made here -- "取不到就不猜" is the contract.
+
+    `provider="synthetic"` is skipped on purpose: synthetic series are generated per run and
+    never live in the shared cache, so reading that cache for a synthetic round could mix an
+    unrelated dataset into a test fixture. Callers pass `use_cache=False` (`--no-cache`) for the
+    same guarantee.
+
+    Unknown/NaN/non-positive values are simply ABSENT from the returned dict -- there is no
+    sentinel, no fallback to the reference price, and no last-close substitution.
+    """
+    wanted = [str(s).strip() for s in (symbols or []) if str(s or "").strip()]
+    if not wanted or not as_of_date:
+        return {}
+    try:
+        as_of_ts = pd.Timestamp(str(as_of_date)).normalize()
+    except (TypeError, ValueError):
+        return {}
+
+    found: Dict[str, float] = {}
+
+    def _take(df: Any) -> Optional[float]:
+        if df is None or getattr(df, "empty", True):
+            return None
+        try:
+            if "Open" not in df.columns:
+                return None
+            after = df.loc[df.index > as_of_ts]
+        except (TypeError, ValueError, KeyError):
+            return None
+        if after is None or after.empty:
+            return None
+        try:
+            value = float(after["Open"].iloc[0])
+        except (TypeError, ValueError, IndexError):
+            return None
+        if not np.isfinite(value) or value <= 0.0:
+            return None
+        return value
+
+    for symbol in wanted:
+        value = _take((frames or {}).get(symbol))
+        if value is not None:
+            found[symbol] = value
+
+    remaining = [s for s in wanted if s not in found]
+    if not remaining or not use_cache or not cache_dir or not provider:
+        return found
+    if str(provider).strip().lower() == "synthetic":
+        return found
+    cache_provider = _cache_provider_key(provider)
+    if not cache_provider:
+        return found
+    db_path = os.path.join(str(cache_dir), "cache.duckdb")
+    if not os.path.exists(db_path):
+        return found
+    try:
+        from common.duckdb_cache import DuckDBCache
+
+        cache = DuckDBCache(db_path, read_only=True)
+    except Exception as exc:  # corrupt / locked / unreadable cache -> checked:false, never a guess
+        print(f"[WARN/FILL DEVIATION] 本地缓存无法只读打开（{exc}）；next_open 视为不可得。")
+        return found
+    start = (as_of_ts + pd.Timedelta(days=1)).strftime("%Y-%m-%d")
+    end = (as_of_ts + pd.Timedelta(days=14)).strftime("%Y-%m-%d")
+    for symbol in remaining:
+        try:
+            bars = cache.query_bars(cache_provider, symbol, start=start, end=end, adjust="qfq")
+        except Exception:
+            continue
+        value = _take(bars)
+        if value is not None:
+            found[symbol] = value
+    return found
+
+
+def _cache_provider_key(provider: Any) -> Optional[str]:
+    """Map the CLI provider name (`marketdb`) to the key the DuckDB cache stores.
+
+    `CachedDataProvider` keys every bar by `type(inner_provider).__name__`
+    (`MarketDBDataProvider`, `YFinanceDataProvider`, ...), NOT by the CLI alias, so a raw
+    `query_bars("marketdb", ...)` would silently return nothing. Resolved through the provider
+    REGISTRY (class lookup only -- no instantiation, no network); an unrecognised name is passed
+    through unchanged in case a caller already supplied the class name.
+    """
+    name = str(provider or "").strip()
+    if not name:
+        return None
+    try:
+        from common.data import _PROVIDER_REGISTRY
+
+        provider_cls = _PROVIDER_REGISTRY.get(name.lower())
+        if provider_cls is not None:
+            return provider_cls.__name__
+    except Exception:
+        pass
+    return name
 
 
 def format_vol_scope_alert_line(
@@ -6461,6 +7463,53 @@ def main(cli_args: Optional[List[str]] = None):
         if isinstance(ps.get("lifecycle_states"), dict):
             lifecycle_states_raw = dict(ps["lifecycle_states"])
 
+    # ---- (Phase B, 2026-11-30) OPERATOR COST-BASIS ANCHOR (default OFF) ----------
+    # Rule 11 parity: the backtest anchors stop-losses on the REAL fill price, while
+    # live used the decision-day reference price (`entry_prices`, itself hydrated from
+    # the previous round). With the switch ON the anchor becomes the operator's
+    # persistent weighted cost (`account_state.entry_cost_basis`), which is INHERITED
+    # from the previous round without any time bound -- an unchanged operator number
+    # must never change. OFF leaves `entry_prices` exactly as read above.
+    #
+    # `source` / `source_date` are resolved here (not per symbol) because the map is
+    # authored as a whole; the per-state provenance is written by the annotation
+    # helper, and the map itself is re-persisted at the end of the round (pruned to
+    # the delivered book, so a fully liquidated symbol's cost cannot leak to a re-open).
+    operator_cost_basis_active = operator_cost_basis_enabled(
+        bool(getattr(args, "use_operator_cost_basis", False))
+    )
+    operator_cost_basis: Dict[str, float] = {}
+    operator_cost_basis_source: Optional[str] = None
+    operator_cost_basis_source_date: Optional[str] = None
+    if operator_cost_basis_active:
+        (
+            operator_cost_basis,
+            operator_cost_basis_source,
+            operator_cost_basis_source_date,
+        ) = resolve_operator_cost_basis(account_state)
+        if operator_cost_basis:
+            entry_prices = apply_operator_cost_basis_to_entry_prices(
+                entry_prices, operator_cost_basis
+            )
+            print(
+                f"[INFO/COST BASIS] 启用操作员加权成本锚 (source={operator_cost_basis_source}"
+                + (
+                    f", entered_on={operator_cost_basis_source_date}"
+                    if operator_cost_basis_source_date
+                    else ""
+                )
+                + f"): {len(operator_cost_basis)} 个标的的 entry_price 换锚；"
+                "不重置 entry_streak / peak_price / held_bars / breakdown_streak。"
+            )
+        else:
+            # The switch is ON but there is no recorded cost: NOTHING is substituted.
+            # Falling back to the reference price is exactly what must not happen.
+            operator_cost_basis_active = False
+            print(
+                "[INFO/COST BASIS] --use-operator-cost-basis 已启用，但 account_state 无 "
+                "entry_cost_basis；本轮继续使用参考价锚（不回落、不清空）。"
+            )
+
     health_report = {}
     if args.health_report_file and os.path.exists(args.health_report_file):
         try:
@@ -6477,6 +7526,22 @@ def main(cli_args: Optional[List[str]] = None):
             print(f"[INFO] 自动读取账户净值 (Loaded current NAV from state): ¥{args.portfolio_value:,.2f}")
         else:
             args.portfolio_value = 100000.0
+
+    # (D8, 2026-11-30) NAV PROVENANCE -- what this ticket was sized against, and what the
+    # operator form said. `LV12` made both stages run on the MTM NAV, so the weight
+    # denominator here IS `nav_breakdown.json::nav_effective` (threaded by Stage 1);
+    # `nav_form_original` preserves the form/old value verbatim so a reader can still
+    # reproduce the `nav_deviation_pct` cross-check the gate published. AUDIT ONLY: these
+    # two values are never read by any weight / share / price computation.
+    nav_form_original = resolve_nav_form_original(
+        health_report, account_state, fallback=args.portfolio_value
+    )
+    _nav_source_resolved = str(account_state.get("nav_source") or "").strip().lower()
+    #: `mtm` on a normal round (Stage 1 threaded the marked NAV, or recorded none and the
+    #: CLI value IS that number); any other recorded verdict (`override` /
+    #: `form_fallback_refused` / `timebase_mismatch_refused`) is copied through so the
+    #: field never claims a marking that the gate explicitly refused.
+    nav_adopted_source = "mtm" if _nav_source_resolved in ("", "mtm") else _nav_source_resolved
 
     # Universal inertia / turnover threshold and holding tenure constraints
     min_trade_thresh = resolve_trade_inertia_threshold(params, default=0.05)
@@ -6828,6 +7893,12 @@ def main(cli_args: Optional[List[str]] = None):
         data_kwargs=build_data_kwargs(args),
         require_nonempty=True,
     )
+    # (D7, 2026-11-30) KEEP the untruncated frames for the `fill_deviation` audit only: a
+    # replay of a past session can carry bars AFTER `as_of_date`, and the next session's open
+    # is exactly what that audit compares the reference close against. The pricing/decision
+    # path below keeps using the truncated dict -- this reference is never re-assigned into
+    # `universe`, and no gate reads it.
+    universe_untruncated_for_fill_audit = universe
     universe = as_of_universe(universe, as_of_date)
     # (L2.3) Hard freshness assertion (design §8 --strict-freshness): a symbol whose
     # latest bar is not the as-of session aborts the run before ANY price, weight or
@@ -6851,6 +7922,10 @@ def main(cli_args: Optional[List[str]] = None):
             "stage": "stage2",
             "run_mode": run_mode,
             **merge_timing_into_summary(timing),
+            # (D8, 2026-11-30) NAV provenance: the MTM number this ticket was sized against
+            # (`nav_adopted_source`) and the operator form/old value kept verbatim next to it.
+            "nav_form_original": nav_form_original,
+            "nav_adopted_source": nav_adopted_source,
             # (D2) Grep-able `[PRIOR STATE] ...` conclusion (same line the console printed),
             # so "which snapshot did this ticket resume from?" is answerable from the archive
             # alone. Absent when the resolver had nothing to say (no archive context).
@@ -7943,7 +9018,32 @@ def main(cli_args: Optional[List[str]] = None):
                     advisory_block["shadow_buy_scale"],
                 )
             )
+    # (D2-b, 2026-11-30) Resolve the whole-lot rounding MODE once per run:
+    # env kill-switch > `--lot-round-nearest` > OFF. Read per-row would be equivalent
+    # but this makes the precedence a single, testable decision.
+    lot_round_nearest = lot_round_nearest_enabled(getattr(args, "lot_round_nearest", False))
+    # (D9c, 2026-11-30) Resolve ONCE for the whole run: `None` = OFF (default). A positive
+    # value bounds a locked position's portfolio-deleverage trim; the env kill-switch wins.
+    deleverage_locked_max_cut = resolve_deleverage_locked_max_cut(
+        getattr(args, "deleverage_locked_max_cut", None)
+    )
     for sym in all_symbols:
+        # (fix A, 2026-11-30) `echo_audit` was ASSIGNED only inside the non-cash branch
+        # (VT3 inertia-echo resolution below) but is READ unconditionally further down in
+        # this same iteration (`detail_reason["inertia_echo_audit"]`). The cash-proxy row
+        # takes the `if sym == cash_proxy` branch, skips the assignment, and the read then
+        # raised `UnboundLocalError` -- a real production crash on every round that had a
+        # cash-sweep row (it surfaced on the US PRE_OPEN synthetic round, where the cash
+        # leg is always present). Initialised HERE, BEFORE the branch, to the same
+        # "no echo" value the non-cash path starts from (`None` = no inertia-echo verdict;
+        # the later write is `if echo_audit is not None`, so no key is emitted). This
+        # changes NO cash-row control flow and emits NO new ticket field.
+        echo_audit: Optional[Dict[str, Any]] = None
+        # (D9c, 2026-11-30) Per-row locked-deleverage-cap verdict; `None` = cap did not bind.
+        # Initialised BOTH here (cash row / every non-binding row keeps it None) so the
+        # `detail_reason` injection below can read it unconditionally.
+        _deleverage_locked_cap_block: Optional[Dict[str, Any]] = None
+        _deleverage_capped = False
         tgt_w = float(target_series[sym])
         # (2026-10-22 incident, Fix 6) FREEZE the raw strategy target here, before
         # step_position_lifecycle() overwrites `tgt_w` with
@@ -8088,6 +9188,21 @@ def main(cli_args: Optional[List[str]] = None):
                     state.entry_price_approx = False
                 if state.entry_price > 0:
                     state.peak_price = max(state.peak_price, state.entry_price, price if current_shares > 0 else 0.0)
+                # (Phase B) RE-ANCHOR on the operator's weighted cost, AFTER the peak
+                # recompute above -- so the peak can never be lifted by the new (usually
+                # higher) cost. `annotate_lifecycle_state_with_cost_basis` touches ONLY
+                # `entry_price` + provenance: `entry_streak` / `peak_price` / `held_bars`
+                # / `breakdown_streak` keep their history. When ON, the same cost also
+                # already replaced this symbol's `entry_prices` entry above, so the
+                # persisted reference becomes the operator's real basis (parity with the
+                # backtest's fill-price anchor).
+                if operator_cost_basis_active and sym in operator_cost_basis:
+                    annotate_lifecycle_state_with_cost_basis(
+                        state,
+                        operator_cost_basis[sym],
+                        operator_cost_basis_source,
+                        operator_cost_basis_source_date,
+                    )
             else:
                 cur_sh = current_shares
                 is_held = (cur_sh > 0) or (cur_w > 1e-6)
@@ -8114,6 +9229,16 @@ def main(cli_args: Optional[List[str]] = None):
                     price=price,
                     current_weight=cur_w,
                 )
+                # (Phase B) A cold start that already received the operator's cost needs
+                # the same provenance annotations as a hydrated one. A cold start WITHOUT
+                # a cost keeps the recorded approximation (`entry_price_approx=True`).
+                if operator_cost_basis_active and sym in operator_cost_basis:
+                    annotate_lifecycle_state_with_cost_basis(
+                        state,
+                        operator_cost_basis[sym],
+                        operator_cost_basis_source,
+                        operator_cost_basis_source_date,
+                    )
 
             # Pre-execution brokerage reconciliation:
             # If the brokerage account has zero shares/weight but UPLSM thinks it is holding,
@@ -8133,6 +9258,13 @@ def main(cli_args: Optional[List[str]] = None):
                 # any structural ladder the phantom holding had accrued.
                 state.breakdown_streak = 0
                 state.expansion_streak = 0
+                # (Phase B) A phantom-holding reconciliation is not a position: the
+                # cost-basis anchor provenance must not outlive it, or a re-open would
+                # read yesterday's annotation as today's anchor.
+                state.entry_cost_basis_applied = False
+                state.entry_cost_basis_source = None
+                state.entry_cost_basis_source_date = None
+                state.peak_below_cost = False
 
             # (D6, 2026-10-29 incident) The MIRROR of the reconciliation above, and the
             # one that was missing: the lifecycle machine says the asset is gone (FLAT)
@@ -8148,7 +9280,9 @@ def main(cli_args: Optional[List[str]] = None):
                 )
 
             # (VT3) Resolve inertia echo target weight before lifecycle evaluation
-            echo_audit: Optional[Dict[str, Any]] = None
+            # (`echo_audit` is initialised to `None` at the TOP of this loop iteration --
+            # see `fix A` -- because the cash-proxy branch never reaches this line yet the
+            # ticket audit block below reads it unconditionally.)
             if (
                 lifecycle_cfg.suppress_inertia_echo
                 and isinstance(live_inertia_meta, dict)
@@ -8463,6 +9597,38 @@ def main(cli_args: Optional[List[str]] = None):
 
         execution_warning = None
 
+        # ---------------------------------------------------------------------------
+        # (D9c, 2026-11-30) LOCKED-POSITION PORTFOLIO-DELEVERAGE TRIM CAP.
+        #
+        # This pass runs AFTER `step_position_lifecycle` / the tenure-lock block and BEFORE
+        # the share arithmetic, so a capped trim flows through the SAME `trade_val ->
+        # raw_shares -> lot` path the ticket already uses. It ONLY rewrites `tgt_w` /
+        # `delta_w` / `abs_delta` for a row that is simultaneously (a) a portfolio-level
+        # deleverage, (b) tenure-locked, and (c) a PARTIAL trim (`SELL`, target > 0). Full
+        # exits (stop-loss / emergency halt, target <= 0) and non-locked names return the
+        # caller's target untouched (`block is None`), so the default run and every row the
+        # switch is not meant to touch stay byte-identical.
+        #
+        # The deferred equity is NOT sold: the cash proxy is reconciled LATER from the
+        # delivered equity trades (`actual_post_trade_cash = initial_cash - equity_trades`),
+        # so holding the shares automatically lowers the cash/BIL target and the book still
+        # sums to 1 -- no extra cash bookkeeping is needed here.
+        # ---------------------------------------------------------------------------
+        if deleverage_locked_max_cut is not None and sym != cash_proxy:
+            _capped_tgt, _deleverage_locked_cap_block = apply_deleverage_locked_cap(
+                cur_w,
+                tgt_w,
+                max_cut=deleverage_locked_max_cut,
+                is_tenure_locked=bool(is_tenure_locked),
+                action=action,
+                is_portfolio_deleverage=bool(is_portfolio_deleverage),
+            )
+            if _deleverage_locked_cap_block is not None:
+                tgt_w = _capped_tgt
+                delta_w = tgt_w - cur_w
+                abs_delta = abs(delta_w)
+                _deleverage_capped = True
+
         trade_val = delta_w * args.portfolio_value
         raw_shares = 0.0
         if sym != cash_proxy and price > 0:
@@ -8508,7 +9674,11 @@ def main(cli_args: Optional[List[str]] = None):
                 else:
                     raw_buy_shares = trade_val / price
                     raw_shares = raw_buy_shares
-                    lot_buy_shares = int(np.floor(raw_buy_shares / sym_lot) * sym_lot)
+                    # (D2-b, 2026-11-30) BUY leg only: `nearest=False` (default) is the
+                    # pre-D2-b floor, byte-identical; `True` rounds to the closest lot.
+                    lot_buy_shares = round_buy_shares_to_lot(
+                        raw_buy_shares, sym_lot, nearest=lot_round_nearest
+                    )
                     delta_shares = max(0, lot_buy_shares)
 
                     # Check INTRADAY_OVEREXTENDED_TRIM
@@ -8576,8 +9746,16 @@ def main(cli_args: Optional[List[str]] = None):
                 else:
                     raw_sell_shares = abs(trade_val) / price
                     raw_shares = -raw_sell_shares
-                    lot_sell_shares = int(np.ceil(raw_sell_shares / sym_lot) * sym_lot)
-                    lot_sell_shares = min(lot_sell_shares, current_shares)
+                    # SELL leg: whole-lot CEIL, untouched by `--lot-round-nearest`.
+                    # (D9c) A CAP-BOUND locked trim must never exceed the cap, so it rounds
+                    # the capped quantity DOWN to whole lots (a 40.7-share cap allows 0 lots,
+                    # not 100). If that floors to 0 the shares are KEPT (the original position
+                    # stands) -- requirement "超出的部分不卖（保持原股数）".
+                    if _deleverage_capped:
+                        lot_sell_shares = int(np.floor(raw_sell_shares / sym_lot + 1e-9) * sym_lot)
+                    else:
+                        lot_sell_shares = round_sell_shares_to_lot(raw_sell_shares, sym_lot)
+                    lot_sell_shares = min(max(0, lot_sell_shares), current_shares)
                     delta_shares = -lot_sell_shares
                     target_shares = current_shares + delta_shares
                     actual_trade_val = delta_shares * price
@@ -8760,6 +9938,16 @@ def main(cli_args: Optional[List[str]] = None):
                 "bars_held": int(held_age),
                 "min_holding_bars": int(min_holding_bars),
                 "locked": bool(is_tenure_locked),
+                # (D9b, 2026-11-30) `locked=true` next to a SELL is NOT a contradiction:
+                # `is_portfolio_deleverage` deliberately exempts the tenure lock for trims
+                # (`should_block_tenure` above). Before this key the row said "locked" and
+                # then trimmed anyway, with nothing on the ticket saying which gate let it
+                # through. AUDIT ONLY -- the lock's effect on the order is untouched.
+                **(
+                    {"overridden": True, "override_reason": "portfolio_deleverage"}
+                    if is_portfolio_deleverage and is_tenure_locked
+                    else {}
+                ),
             },
             "cooldown_status": {
                 "bars_since_exit": int(bars_since_exit),
@@ -8800,8 +9988,40 @@ def main(cli_args: Optional[List[str]] = None):
                 "target_shares_raw": round(float(raw_shares), 2),
                 "shares": int(abs(delta_shares)),
                 "lot_size": int(sym_lot),
+                # (D2-a, 2026-11-30) ADDITIVE audit-only disclosure, computed from the SAME
+                # `price` / `args.portfolio_value` the share count above used. `target_weight`
+                # is the INTENDED TRADE weight (`|raw_shares| * price / NAV`), i.e. the same
+                # coordinates as `shares` -- for the archived 300394.SZ round that is 13.81%
+                # against an 8.14% lot quantum, the exact gap the note now states. Never read
+                # back by any sizing pass; `shares` / `trade_value` / `target_weight*` do not
+                # see this block.
+                **lot_rounding_disclosure(
+                    lot_size=sym_lot,
+                    price=price,
+                    portfolio_value=args.portfolio_value,
+                    target_weight=(
+                        abs(float(raw_shares)) * price / float(args.portfolio_value)
+                        if price > 0 and float(args.portfolio_value or 0.0) > 0
+                        else 0.0
+                    ),
+                ),
             },
         }
+        # (D9c, 2026-11-30) ADDITIVE audit block, present ONLY when the locked-position cap
+        # actually bound this row (default OFF -> key never emitted). Signs: the two
+        # `*_delta_weight` values are SIGNED like `delta_weight` (negative = a cut) and
+        # `deferred_weight` is the POSITIVE amount left un-sold beyond the cap.
+        if _deleverage_locked_cap_block is not None:
+            detail_reason["deleverage_locked_cap"] = dict(_deleverage_locked_cap_block)
+        # (D9b, 2026-11-30) The inertia gate's exemption, stated on the row: a trim whose
+        # `|Δw|` is under `min_trade_thresh` would normally be HOLD_FILTERED ("调仓未超惰性
+        # 阈值"), but a portfolio-level deleverage run deliberately lets it through (gate 7 is
+        # skipped when `is_portfolio_deleverage`; see `common/position_policy.py`). Without
+        # this key the ticket shows `inertia_check.triggered=false` next to a live SELL.
+        # AUDIT ONLY: the threshold comparison itself is NOT changed -- this labels an order
+        # the gate ladder already emitted.
+        if is_portfolio_deleverage and delta_w < 0.0 and abs_delta < min_trade_thresh:
+            detail_reason["inertia_overridden"] = True
         # (2026-11-18) THE `T+1` BOARD NOW TRAVELS WITH THE ROW. Both board vetoes above
         # answer a question about session `T` (`*_session_t`, anchored on the `T-1` close),
         # but this ticket FILLS AT THE `T+1` OPEN, so the price an operator needs in order
@@ -8831,6 +10051,30 @@ def main(cli_args: Optional[List[str]] = None):
         # Strictly JSON-native (no numpy/pandas scalars) because the ticket writer
         # uses `json.dump(..., ensure_ascii=False)` without `default=str` /
         # `allow_nan=False`.
+        # (Phase B, 2026-11-30) The ANCHOR VERDICT, present ONLY when the operator
+        # cost basis actually re-anchored this symbol. `loss_pct` is the ONE quantity
+        # the hard-stop gate consumes, so it is published verbatim next to the
+        # threshold: a reader can see the anchor flip (e.g. +5.10% -> -2.64%) without
+        # re-deriving it from `lifecycle_state.entry_price`, and `would_hard_stop`
+        # states whether the DEPLOYED threshold actually fired. AUDIT ONLY: no gate
+        # or sizing pass reads this block.
+        if operator_cost_basis_active and sym in operator_cost_basis and sym != cash_proxy:
+            _cb_entry = float(operator_cost_basis[sym])
+            _cb_loss = (
+                (float(price) / _cb_entry - 1.0)
+                if (_cb_entry > 0 and float(price) > 0)
+                else 0.0
+            )
+            _cb_hard = float(getattr(lifecycle_cfg, "hard_stop_loss_pct", 0.08))
+            detail_reason["cost_basis_anchor"] = {
+                "source": operator_cost_basis_source,
+                "entry_price": round(_cb_entry, 6),
+                "current_price": round(float(price), 6),
+                "loss_pct": round(float(_cb_loss), 6),
+                "hard_stop_loss_pct": _cb_hard,
+                "would_hard_stop": bool(_cb_loss <= -_cb_hard),
+                "peak_below_cost": bool(getattr(state, "peak_below_cost", False)),
+            }
         detail_reason["advisory"] = advisory_block
         if echo_audit is not None:
             detail_reason["inertia_echo_audit"] = echo_audit
@@ -9135,10 +10379,17 @@ def main(cli_args: Optional[List[str]] = None):
         equity_trades_val = order_df.loc[valid_equity_mask, "trade_value"].sum()
         actual_post_trade_cash = initial_cash_val - equity_trades_val
         actual_cash_weight = max(0.0, actual_post_trade_cash / args.portfolio_value)
+        residual_delta_weight = actual_cash_weight - current_series.get(cash_proxy, 0.0)
         order_df.loc[cash_mask, "target_weight"] = actual_cash_weight
-        order_df.loc[cash_mask, "delta_weight"] = actual_cash_weight - current_series.get(cash_proxy, 0.0)
+        order_df.loc[cash_mask, "delta_weight"] = residual_delta_weight
         order_df.loc[cash_mask, "trade_value"] = -equity_trades_val
         order_df.loc[cash_mask, "trade_value_rmb"] = -equity_trades_val
+        # (D4, 2026-11-30) Carry the reconciled number INTO the nested audit block. The block
+        # was stamped in the row loop from the MODEL delta, so on the archived round BIL said
+        # `inertia_check.delta_weight = 0.0049` while the ticket actually moved 11.85pp of
+        # cash (`0.1185` after this fix). Audit only: see `stamp_cash_residual_inertia`.
+        for _cash_detail in order_df.loc[cash_mask, "detail_reason"]:
+            stamp_cash_residual_inertia(_cash_detail, residual_delta_weight)
 
     # (2026-11-16 incident) DIRECTION OF THE EQUITY BOOK, stated BEFORE any order line.
     # That run printed `RISK ALERT / VOL OVERLAY ... 上限生效 模型权益 75.02% -> 39.57%`
@@ -9700,30 +10951,29 @@ def main(cli_args: Optional[List[str]] = None):
             if str(r.get("symbol") or "") != str(cash_proxy)
         )
         vol_overlay["delivered_equity_sum"] = round(_delivered_equity, TARGET_WEIGHT_EFFECTIVE_DECIMALS)
-        # (PLAN C) `forced_exit_equity_sum` is measured in DELIVERED terms
-        # (`shares * price / NAV`), and every forced row is a whole-position exit, so the
-        # pre-force delivered book is exactly `delivered + forced`. `ceiling_exceeded_by`
-        # keeps its documented meaning ("how far whole lots pushed delivery past the
-        # ceiling") and is now measured AFTER the forced pass; the pre-force number is kept
-        # next to it so the 2026-11-09 shape (11.72pp over) stays auditable.
-        _forced_exit_sum = float(vol_overlay.get("forced_exit_equity_sum") or 0.0)
-        if vol_overlay.get("capped_equity_sum") is not None:
-            vol_overlay["ceiling_exceeded_by"] = round(
-                max(0.0, _delivered_equity - float(vol_overlay["capped_equity_sum"])),
-                TARGET_WEIGHT_EFFECTIVE_DECIMALS,
+        # (PLAN C) `ceiling_exceeded_by` keeps its documented meaning ("how far whole lots
+        # pushed DELIVERED delivery past the ceiling") and is measured AFTER the forced pass;
+        # the pre-force number is kept next to it so the 2026-11-09 shape (11.72pp over) stays
+        # auditable.
+        # (D3, 2026-11-30) THE TWO NUMBERS SIT ON DIFFERENT COORDINATES -- deliberately:
+        #   * `ceiling_exceeded_by`              = DELIVERED base (`Σ target_weight_effective`),
+        #     i.e. "whole-lot rounding pushed the ORDERS past the ceiling". After the (PLAN C)
+        #     forced pass, so a successfully forced-out name no longer shows up here.
+        #   * `ceiling_exceeded_by_before_force` = TARGET base
+        #     (`post_lifecycle_equity_sum_before_force`), i.e. "the model's post-lifecycle book
+        #     was this far over the ceiling BEFORE the forced pass" -- the same coordinate as
+        #     its sibling `post_lifecycle_equity_sum_before_force` and as
+        #     `capped_equity_sum`. The old expression rebuilt it from DELIVERED + forced and so
+        #     reported `0.0` for the archived round (post-lifecycle 0.61193814 vs capped
+        #     0.58944439 => 0.02249375), which is the D3 defect. Never fold the two.
+        vol_overlay["ceiling_exceeded_by"] = compute_ceiling_exceeded(
+            _delivered_equity, vol_overlay.get("capped_equity_sum")
+        )
+        if "forced_exit_equity_sum" in vol_overlay:
+            vol_overlay["ceiling_exceeded_by_before_force"] = compute_ceiling_exceeded(
+                vol_overlay.get("post_lifecycle_equity_sum_before_force"),
+                vol_overlay.get("capped_equity_sum"),
             )
-            if "forced_exit_equity_sum" in vol_overlay:
-                vol_overlay["ceiling_exceeded_by_before_force"] = round(
-                    max(
-                        0.0,
-                        _delivered_equity
-                        + _forced_exit_sum
-                        - float(vol_overlay["capped_equity_sum"]),
-                    ),
-                    TARGET_WEIGHT_EFFECTIVE_DECIMALS,
-                )
-        else:
-            vol_overlay["ceiling_exceeded_by"] = None
         # (2026-11-12 defect B) ATTRIBUTION: the chain is
         #   pre_gate  -> (intraday distribution gate) -> model/pre_cap
         #             -> (Stage-1 vol ceiling)           -> capped
@@ -9845,6 +11095,45 @@ def main(cli_args: Optional[List[str]] = None):
                 )
             )
         ticket_payload["vol_overlay"] = vol_overlay
+    # ------------------------------------------------------------------ #
+    # (D7, 2026-11-30) `fill_deviation` -- ticket-level, positioned like the other
+    # book-level verdicts above and built AFTER every order field is frozen (the rows are
+    # read, never written). AUDIT ONLY: no order, share count, weight, `trade_value`,
+    # lifecycle decision or vol-overlay computation reads this block back; its single write
+    # to an existing field is the ERROR degradation below.
+    #
+    # 2026-11-30 incident: `300394.SZ` reference 160.52 -> next open 148.25 (-7.64%) with
+    # `vol_overlay_delivery_ok=true` and no gap mentioned anywhere on the ticket. The block
+    # makes that divergence observable; it does NOT model the gap (DISCLOSED APPROXIMATION:
+    # next open is a proxy for a real fill -- no slippage, no partial fills, and the book is
+    # still sized at reference-price weights until the broker fills it).
+    _fill_order_rows = [
+        r
+        for r in ticket_order_rows(ticket_payload)
+        if str(r.get("symbol") or "") != str(cash_proxy)
+        and str(r.get("action") or "").strip().upper() in ("BUY", "SELL")
+    ]
+    _fill_next_opens = resolve_next_open_prices(
+        [str(r.get("symbol") or "") for r in _fill_order_rows],
+        as_of_date=as_of_date,
+        frames=universe_untruncated_for_fill_audit,
+        cache_dir=cache_dir,
+        provider=getattr(args, "data_provider", None),
+        # `--no-cache` means "do not touch the shared cache at all" -- the audit honours it
+        # rather than opening a database the run was explicitly told to ignore.
+        use_cache=not getattr(args, "no_cache", False),
+    )
+    fill_deviation_block = evaluate_fill_deviation(
+        _fill_order_rows,
+        as_of=(timing or {}).get("as_of") or as_of_date,
+        next_open_by_symbol=_fill_next_opens,
+    )
+    ticket_payload["fill_deviation"] = fill_deviation_block
+    # (B3) ERROR -> both delivery verdicts become `None` (not judgeable). See
+    # `degrade_vol_overlay_verdicts_on_fill_error`: WARN/HIGH/INFO keep them untouched.
+    degrade_vol_overlay_verdicts_on_fill_error(ticket_payload, fill_deviation_block)
+    for _fill_line in format_fill_deviation_lines(fill_deviation_block):
+        print(_fill_line)
     # (D6, evidence `2026-11-09/204956`) MACHINE CHECK, archived with the ticket: one printed
     # order line per order. PHASE 2 used to render the same BUY twice (one `orders` entry),
     # i.e. an operator copying the stdout would have doubled the position.
@@ -9906,6 +11195,69 @@ def main(cli_args: Optional[List[str]] = None):
             f"reason={post_holdings_write['reason']} error={post_holdings_write['error']}",
             file=sys.stderr,
         )
+
+    # ---- (Phase B, 2026-11-30) PERSIST / PRUNE the operator cost basis -----------
+    # The basis is STATE, not a per-round input: re-writing it here is what lets the
+    # next round inherit it (unbounded -- no day boundary or deploy expires it) even
+    # though a deploy never writes an `operator_holdings.json` sidecar. TWO rules make
+    # an unchanged operator number stay unchanged:
+    #   * a symbol in the DELIVERED book keeps its value verbatim;
+    #   * a symbol the round FULLY liquidated loses it (it is absent from the delivered
+    #     book), so a same-day re-open can never reuse the departed lot's cost -- the
+    #     re-entered position waits for the operator to type a new basis and is
+    #     re-anchored `entry_price_approx=True` in the meantime.
+    # OFF: neither the map nor the source keys are touched (byte-identical state).
+    if operator_cost_basis_active:
+        _cost_held_symbols = set(post_holdings.keys())
+        _pruned_cost_basis = prune_operator_cost_basis(
+            operator_cost_basis, _cost_held_symbols
+        )
+        dropped_cost_symbols = sorted(set(operator_cost_basis) - set(_pruned_cost_basis))
+        account_state[ENTRY_COST_BASIS_FIELD] = dict(_pruned_cost_basis)
+        if _pruned_cost_basis:
+            if operator_cost_basis_source:
+                account_state[ENTRY_COST_BASIS_SOURCE_FIELD] = operator_cost_basis_source
+            if operator_cost_basis_source_date:
+                account_state[ENTRY_COST_BASIS_SOURCE_DATE_FIELD] = str(
+                    operator_cost_basis_source_date
+                )
+        else:
+            account_state.pop(ENTRY_COST_BASIS_SOURCE_FIELD, None)
+            account_state.pop(ENTRY_COST_BASIS_SOURCE_DATE_FIELD, None)
+        if dropped_cost_symbols:
+            print(
+                "[INFO/COST BASIS] 本轮清仓标的成本已从 state 移除: "
+                f"{', '.join(dropped_cost_symbols)}（重新建仓需操作员重新录入）"
+            )
+    else:
+        _cost_held_symbols = set(post_holdings.keys())
+
+    # Provenance annotations must not outlive the position they describe: a departed or
+    # flat symbol loses them even when the switch was ON earlier in the day (a no-op
+    # for every OFF run -- the keys are simply absent).
+    for _cb_sym, _cb_state in updated_lifecycle_states.items():
+        if not isinstance(_cb_state, dict):
+            continue
+        _cb_entry = _cb_state.get("entry_price", 0.0)
+        try:
+            _cb_numeric = float(_cb_entry or 0.0)
+        except (TypeError, ValueError):
+            _cb_numeric = 0.0
+        _cb_cost = operator_cost_basis.get(_cb_sym)
+        # Keep the annotation ONLY on a held symbol whose anchor still IS the resolved
+        # operator cost. A re-open in this same round writes the real fill price, and a
+        # full exit zeroes the anchor -- both must drop the stale provenance.
+        _cb_keep = (
+            _cb_cost is not None
+            and _cb_numeric > 0.0
+            and _cb_sym in _cost_held_symbols
+            and abs(_cb_numeric - float(_cb_cost)) <= 1e-9
+        )
+        if not _cb_keep:
+            _cb_state.pop("entry_cost_basis_applied", None)
+            _cb_state.pop("entry_cost_basis_source", None)
+            _cb_state.pop("entry_cost_basis_source_date", None)
+            _cb_state.pop("peak_below_cost", None)
 
     # Persist updated state into account_state.json if available
     if args.account_state_file:

@@ -287,6 +287,26 @@ class AssetLifecycleState:
     #: recorded cost basis existed. Carried so a stop-loss computed off an
     #: approximated basis is never mistaken for one computed off a real fill.
     entry_price_approx: bool = False
+    # ---- Phase B (2026-11-30): operator cost-basis ANCHOR provenance ----------
+    # These four fields are READ-ONLY annotations written by the live driver when
+    # `--use-operator-cost-basis` RE-ANCHORS `entry_price` on the operator's
+    # weighted cost (`account_state.entry_cost_basis`) instead of the decision-day
+    # reference price. AGENTS Rule 11 (backtest/live parity): the backtest stores
+    # the real fill price, so the live anchor must be the operator's actual cost.
+    # They are emitted by `to_dict()` ONLY when set, so every pre-existing state /
+    # ticket stays byte-identical while the switch is OFF.
+    #: True only on a state whose anchor was replaced by the operator cost basis.
+    entry_cost_basis_applied: bool = False
+    #: WHICH mechanism supplied the cost: `prior_state` (inherited from the previous
+    #: round), `operator_fill` (this session's manual sidecar) or
+    #: `sidecar_backfill` (bounded cross-session sidecar walk).
+    entry_cost_basis_source: Optional[str] = None
+    #: The day the weighted cost was actually entered (never the requesting date).
+    entry_cost_basis_source_date: Optional[str] = None
+    #: True when the operator's cost basis sits ABOVE the stored `peak_price`. The
+    #: peak is deliberately NOT lifted to the cost (that would fabricate a peak the
+    #: asset never printed); this flag tells a reader why `peak_price < entry_price`.
+    peak_below_cost: bool = False
 
     def is_holding(self) -> bool:
         """Returns True if the asset is currently held in any position state."""
@@ -315,6 +335,24 @@ class AssetLifecycleState:
             "last_exit_price": float(self.last_exit_price),
             "cold_start": bool(self.cold_start),
             "entry_price_approx": bool(self.entry_price_approx),
+            **(
+                {
+                    "entry_cost_basis_applied": True,
+                    **(
+                        {"entry_cost_basis_source": str(self.entry_cost_basis_source)}
+                        if self.entry_cost_basis_source
+                        else {}
+                    ),
+                    **(
+                        {"entry_cost_basis_source_date": str(self.entry_cost_basis_source_date)}
+                        if self.entry_cost_basis_source_date
+                        else {}
+                    ),
+                }
+                if self.entry_cost_basis_applied
+                else {}
+            ),
+            **({"peak_below_cost": True} if self.peak_below_cost else {}),
         }
 
     @classmethod
@@ -342,6 +380,18 @@ class AssetLifecycleState:
             last_exit_price=float(d.get("last_exit_price", 0.0) or 0.0),
             cold_start=bool(d.get("cold_start", False)),
             entry_price_approx=bool(d.get("entry_price_approx", False)),
+            # Phase B annotations: absent keys decode to the inert defaults, so every
+            # archived state written before this change loads identically.
+            entry_cost_basis_applied=bool(d.get("entry_cost_basis_applied", False)),
+            entry_cost_basis_source=(
+                str(d["entry_cost_basis_source"]) if d.get("entry_cost_basis_source") else None
+            ),
+            entry_cost_basis_source_date=(
+                str(d["entry_cost_basis_source_date"])
+                if d.get("entry_cost_basis_source_date")
+                else None
+            ),
+            peak_below_cost=bool(d.get("peak_below_cost", False)),
         )
 
 
@@ -1574,6 +1624,8 @@ def simulate_position_lifecycle(
     request_meta: Optional[Dict[Any, Dict[str, Dict[str, Any]]]] = None,
     inertia_meta: Optional[Dict[Any, Dict[str, Dict[str, Any]]]] = None,
     voided_buy_events: Optional[Union[Dict[Any, Set[str]], pd.Series]] = None,
+    entry_anchor_prices: Optional[pd.DataFrame] = None,
+    entry_anchor_source: str = "fill",
 ) -> Tuple[pd.DataFrame, List[Dict[str, Any]]]:
     """Pure causal simulation of position lifecycle state machine across time.
 
@@ -1631,6 +1683,31 @@ def simulate_position_lifecycle(
     dead-gate bug L2.63 fixes. Build the series through
     `build_lifecycle_market_breadths` (one derivation for all three backtest
     call sites) rather than by hand.
+
+    `entry_anchor_prices` (Phase C, default `None` = strict no-op): a
+    per-(date, symbol) DataFrame of the price a NEW position's `entry_price` is
+    anchored on. Anchor ON ENTRY is the hard-stop / ATR-trailing basis, so this
+    is the only knob that decides whether a stop is measured against what was
+    PAID or against the decision-day reference price:
+
+      * `None` -- the kernel's own `ctx.price` (the decision-day close) stays the
+        anchor. This is the `--cost-anchor reference` ABLATION arm: it reproduces
+        the live default's behaviour (`account_state.entry_prices`) and is the
+        pre-Phase-C backtest behaviour, bit for bit.
+      * a finite, positive value for that bar -- that value REPLACES the kernel's
+        `entry_price` (and only that: `peak_price`, `held_bars`, the streaks and
+        `current_weight` are untouched, exactly like the live
+        `annotate_lifecycle_state_with_cost_basis` re-anchor), so the stop ladder
+        is measured against the real fill. `peak_below_cost` records the
+        peak-under-cost case instead of lifting the peak. A NaN / non-positive
+        cell is "no fill bar known" and leaves the kernel's value in place.
+
+    The anchor never feeds the ENTRY/EXIT gates themselves -- `step_` has already
+    decided before it is applied -- so it cannot create or suppress a signal; it
+    only re-bases the stop ladder of a position that was already opened.
+
+    `entry_anchor_source` (default `"fill"`) is stamped verbatim into
+    `entry_anchor_source` on every BUY record, purely for audit.
     """
     if cfg is None:
         cfg = resolve_position_lifecycle_config()
@@ -1731,7 +1808,29 @@ def simulate_position_lifecycle(
 
     lifecycle_records: List[Dict[str, Any]] = []
 
-    for t in target_weights.index:
+    # (Phase C) Anchor matrix, reindexed ONCE onto the simulation's own grid so
+    # the per-bar lookup is positional. `None` (the default) keeps every entry on
+    # the kernel's decision-day close -- the `reference` ablation arm.
+    anchor_arr: Optional[np.ndarray] = None
+    if entry_anchor_prices is not None:
+        if not isinstance(entry_anchor_prices, pd.DataFrame):
+            raise TypeError(
+                "entry_anchor_prices must be a pandas DataFrame indexed by date with one "
+                f"column per symbol (or None), got {type(entry_anchor_prices).__name__}."
+            )
+        anchor_arr = (
+            entry_anchor_prices.reindex(index=target_weights.index, columns=symbols)
+            .to_numpy(dtype=float)
+        )
+    anchor_col = {sym: k for k, sym in enumerate(symbols)}
+
+    #: A BUY decided out of one of these states OPENS a position, so it is the
+    #: only kind of BUY the cost anchor may re-base. A BUY emitted at
+    #: `raw_target_weight > current_weight` while already holding is an ADD-ON:
+    #: its `entry_price` is the mother position's basis and must not move.
+    _entry_states_before = (PositionState.FLAT, PositionState.PENDING_ENTRY, PositionState.COOLDOWN)
+
+    for t_idx, t in enumerate(target_weights.index):
         decisions: Dict[str, LifecycleDecision] = {}
         # OPT-IN forced-exit channel: this bar's set, or `None` (strict no-op).
         bar_forced_exits = _forced_exits_for_bar(forced_exits, t)
@@ -1870,6 +1969,26 @@ def simulate_position_lifecycle(
             rec["symbol"] = sym
             if echo_audit is not None:
                 rec["inertia_echo_audit"] = echo_audit
+            # (Phase C) COST ANCHOR -- re-base a NEWLY OPENED position onto the
+            # price its order actually fills at. Applied AFTER the kernel has
+            # already decided (so it can never create or suppress a signal), and
+            # touching ONLY `entry_price` + `peak_below_cost`, exactly like the
+            # live `annotate_lifecycle_state_with_cost_basis` re-anchor: raising
+            # the peak to the cost would invent a high-water mark the asset never
+            # printed. A NaN / non-positive cell means "no fill bar known", so the
+            # kernel's own value stays and the record says which arm produced it.
+            if dec.action == "BUY":
+                _anchor: Optional[float] = None
+                if anchor_arr is not None and dec.state_before in _entry_states_before:
+                    _cand = float(anchor_arr[t_idx, anchor_col[sym]])
+                    if np.isfinite(_cand) and _cand > 0:
+                        _anchor = _cand
+                        st.entry_price = _cand
+                        st.peak_below_cost = bool(st.peak_price > 0 and st.peak_price < _cand)
+                rec["entry_anchor_price"] = float(st.entry_price)
+                rec["entry_anchor_source"] = (
+                    entry_anchor_source if _anchor is not None else "reference"
+                )
             lifecycle_records.append(rec)
 
         # Check if any asset triggered an actionable trade (BUY or SELL)

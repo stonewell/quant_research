@@ -1097,3 +1097,75 @@ def test_caption_site_is_conditional_and_cannot_precede_an_early_exit():
     ]
     assert between, "expected top-level statements between the caption and the direction line"
     assert not any(_is_terminator(stmt) for stmt in between)
+
+
+# ---------------------------------------------------------------------------
+# (D4, 2026-11-30) the cash-proxy row's nested `inertia_check` follows the residual
+# ---------------------------------------------------------------------------
+
+
+def test_d4_cash_residual_writeback_restamps_inertia_check():
+    """BIL: `delta_weight` 0.0049 (model) -> 0.1185 (actual residual) in the audit block.
+
+    `detail_reason.inertia_check` is stamped in the row loop from the MODEL delta, but the
+    cash proxy is the one row whose target is rewritten afterwards (`initial cash - Σ
+    equity trade_value`). The frame column was updated; the nested block was not, so an
+    auditor reading only the audit block saw a different order from the one printed.
+    """
+    from scripts.run_live_strategy import stamp_cash_residual_inertia
+
+    detail = {
+        "inertia_check": {"delta_weight": 0.0049, "threshold": 0.05, "triggered": False},
+    }
+    block = stamp_cash_residual_inertia(detail, 0.1185)
+
+    assert block is detail["inertia_check"]
+    assert block["delta_weight"] == 0.1185
+    assert block["basis"] == "cash_residual"
+    # `triggered` keeps its MODEL verdict on purpose: the residual is arithmetic, not a
+    # signal, so re-deriving the gate here would be a new claim.
+    assert block["triggered"] is False
+
+    # rounds to 4dp, like every other ticket weight delta
+    assert stamp_cash_residual_inertia(detail, 0.118549)["delta_weight"] == 0.1185
+
+    # a row without a usable block is left alone, never crash
+    assert stamp_cash_residual_inertia({"detail_reason": {}}, 0.1) is None
+    assert stamp_cash_residual_inertia(None, 0.1) is None
+    assert stamp_cash_residual_inertia({"inertia_check": {}}, float("nan")) is None
+
+
+# ---------------------------------------------------------------------------
+# (D8, 2026-11-30) NAV provenance persisted into summary.json
+# ---------------------------------------------------------------------------
+
+
+def test_d8_nav_form_original_prefers_the_gate_block_then_state_then_cli():
+    """`nav_form_original` preserves the operator FORM value verbatim; `nav_adopted_source`
+    says which number was actually sized against (`mtm` on a normal LV12 round)."""
+    from scripts.run_live_strategy import resolve_nav_form_original
+
+    report = {"portfolio_health": {"nav_form": 199935.46}}
+    assert resolve_nav_form_original(report, {"nav_form": 1.0}, fallback=100.0) == 199935.46
+    # no gate block -> the carried state
+    assert resolve_nav_form_original({}, {"nav_form": 191630.06}, fallback=100.0) == 191630.06
+    # nothing recorded -> the CLI value this run was launched with
+    assert resolve_nav_form_original(None, None, fallback=100000.0) == 100000.0
+    # unusable inputs never invent a number
+    assert resolve_nav_form_original({"nav_form": 0.0}, {}, fallback=None) is None
+    assert resolve_nav_form_original(None, None, fallback=float("nan")) is None
+
+
+def test_d8_summary_fields_are_audit_only_and_wired():
+    """Source contract: both fields land in the Stage-2 `summary.json` persist, and the two
+    values are computed BEFORE that write."""
+    with open(
+        os.path.join(_REPO_ROOT, "scripts", "run_live_strategy.py"), "r", encoding="utf-8"
+    ) as f:
+        source = f.read()
+
+    compute_at = source.index("nav_form_original = resolve_nav_form_original(")
+    assert compute_at < source.index('"nav_form_original": nav_form_original,')
+    assert '"nav_adopted_source": nav_adopted_source,' in source
+    assert 'nav_adopted_source = "mtm" if _nav_source_resolved in ("", "mtm") else _nav_source_resolved' in source
+

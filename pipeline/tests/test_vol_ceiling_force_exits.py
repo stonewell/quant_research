@@ -40,9 +40,12 @@ from scripts.run_live_strategy import (  # noqa: E402
     TICKET_SELL_STDOUT_MARKER,
     VOL_CEILING_FORCE_EXIT_MIN_OVERAGE,
     VOL_CEILING_FORCE_EXIT_REASON,
+    annotate_lot_rounding_drag,
     apply_vol_ceiling_force_exits,
+    compute_ceiling_exceeded,
     format_vol_ceiling_force_exit_line,
     format_vol_ceiling_force_exit_skip_line,
+    lot_rounding_drag_for_row,
     resolve_vol_ceiling_force_exits_enabled,
     verify_ticket_stdout_order_parity,
 )
@@ -462,10 +465,109 @@ def test_force_pass_runs_after_lifecycle_and_before_the_budget_passes():
     normalize_call = source.index("weight_budget = normalize_model_target_weights(")
     assert force_call < normalize_call
     # `ceiling_exceeded_by` is measured AFTER the forced pass and keeps the pre-force value
-    exceeded = source.index('vol_overlay["ceiling_exceeded_by"] = round(')
+    exceeded = source.index('vol_overlay["ceiling_exceeded_by"] = compute_ceiling_exceeded(')
     assert exceeded > force_call
-    assert 'vol_overlay["ceiling_exceeded_by_before_force"] = round(' in source
+    # (D3, 2026-11-30) BOTH numbers now go through the ONE shared pure formula, and the
+    # pre-force one is fed the TARGET-coordinate book (`post_lifecycle_equity_sum_before_
+    # force`), i.e. the same base as its sibling -- not `delivered + forced`.
+    assert 'vol_overlay["ceiling_exceeded_by_before_force"] = compute_ceiling_exceeded(' in source
+    assert "def compute_ceiling_exceeded(" in source
+    assert "vol_overlay.get(\"post_lifecycle_equity_sum_before_force\")" in source
     # with the switch OFF no forced-exit key is written at all (1.3.0 byte-identical)
     assert 'if vol_force_report.get("skipped_reason") != "disabled":' in source
     # attribution: a forced de-risk gets its own bucket, never "the lifecycle ate it"
     assert '_code = "vol_ceiling_force_exit"' in source
+
+
+# ---------------------------------------------------------------------------
+# 8. (D1) the forced row's `lot_rounding.target_shares_raw` is SIGNED
+# ---------------------------------------------------------------------------
+#
+# FORENSIC CONTEXT (archived 600900.SH round). A forced full exit is a SELL, so its
+# delivered shares are `-shares`; `apply_vol_ceiling_force_exits` wrote the raw target
+# UNSIGNED (`+float(shares)`) while `delta_weight` two lines above was correctly `-cur_w`.
+# `lot_rounding_drag_for_row` then computed `(-shares - shares) * price`, i.e. a phantom
+# drag of exactly TWICE the sold value:
+#
+#     detail_reason.lot_rounding.drag_rmb        -24,824.0  ->  0.0
+#     ticket lot_rounding_drag.drag_rmb          -39,709.88 ->  ~-14,885.88
+#     ticket lot_rounding_drag.drag_pct_nav      -19.797    ->  ~-7.42   (NAV 200,585.06)
+#
+# The row below reproduces that name exactly: 400 sh @ 31.03 == 6.187899% of 200,585.06.
+
+#: The archived NAV the 600900.SH row was measured against.
+_ARCHIVED_NAV = 200_585.06
+_ROW_WEIGHT = 0.06187899
+_ROW_SHARES = 400
+_ROW_PRICE = 31.03
+
+
+def _d1_rows():
+    """A book that is ~2.24pp over the ceiling with ONE exiting name to flatten."""
+    rows = [
+        _row(
+            "600900.SH",
+            weight=_ROW_WEIGHT,
+            exit_confirming=True,
+            holding_bars=8,
+            shares=_ROW_SHARES,
+            price=_ROW_PRICE,
+        ),
+        _row("600000.SH", weight=0.55, state="HELD_ACTIVE", price=10.0),
+        _row(CASH, weight=0.38, state="", shares=0, price=1.0),
+    ]
+    return rows
+
+
+def test_d1_forced_exit_raw_shares_is_signed_like_delta_weight():
+    rows = _d1_rows()
+    report = apply_vol_ceiling_force_exits(
+        rows,
+        capped_equity_sum=0.58944439,
+        binding=True,
+        portfolio_value=_ARCHIVED_NAV,
+        cash_proxy=CASH,
+        default_market="china",
+    )
+    assert report["applied"] is True
+    assert [f["symbol"] for f in report["forced_exits"]] == ["600900.SH"]
+
+    row = rows[0]
+    assert row["action"] == "SELL"
+    assert row["shares"] == _ROW_SHARES
+    assert row["delta_weight"] == pytest.approx(-_ROW_WEIGHT)  # signed, always was
+    # THE FIX: a SELL-to-zero's raw target is negative, matching `delta_shares`.
+    assert row["detail_reason"]["lot_rounding"]["target_shares_raw"] == -float(_ROW_SHARES)
+
+    # ... and the whole-lot drag of a PERFECTLY lot-aligned full exit is exactly zero.
+    assert lot_rounding_drag_for_row(row)["drag_rmb"] == 0.0
+    annotate_lot_rounding_drag(rows, cash_proxy=CASH, portfolio_value=_ARCHIVED_NAV)
+    assert row["detail_reason"]["lot_rounding"]["drag_rmb"] == 0.0
+    assert row["detail_reason"]["lot_rounding"]["delivered_shares"] == -_ROW_SHARES
+
+    # The defect's own arithmetic, pinned: with the pre-fix unsigned raw (+400) the same
+    # row measures -24,824.0. This is the discriminating probe, not a proxy.
+    assert (-float(_ROW_SHARES) - float(_ROW_SHARES)) * _ROW_PRICE == -24_824.0
+
+
+# ---------------------------------------------------------------------------
+# 9. (D3) `ceiling_exceeded_by_before_force` lives on the TARGET coordinate
+# ---------------------------------------------------------------------------
+
+
+def test_d3_before_force_overage_uses_the_post_lifecycle_target_book():
+    """0.61193814 (post-lifecycle) - 0.58944439 (capped) == 0.02249375.
+
+    The pre-fix expression was `delivered + forced - capped`, a DELIVERED-coordinate sum,
+    which printed `0.0` for the archived round because the forced pass had already brought
+    delivery inside the ceiling. The probe is therefore the value itself: 0.0 -> 0.02249375.
+    """
+    assert compute_ceiling_exceeded(0.61193814, 0.58944439) == 0.02249375
+    # clamp at zero: a book inside the ceiling has no overage
+    assert compute_ceiling_exceeded(0.50, 0.58944439) == 0.0
+    # the DELIVERED-coordinate sibling (unchanged meaning) rides the same formula
+    assert compute_ceiling_exceeded(0.5166, 0.3995) == 0.1171
+    # an absent / unusable ceiling is None, never 0.0 and never "sell everything"
+    assert compute_ceiling_exceeded(0.50, None) is None
+    assert compute_ceiling_exceeded(0.50, float("nan")) is None
+    assert compute_ceiling_exceeded(None, 0.58944439) == 0.0

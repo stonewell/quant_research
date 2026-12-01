@@ -2717,3 +2717,70 @@ def test_pre_gate_weight_preserved_on_veto_sell_and_legacy_none_advances_streak(
     assert "request_semantics" not in dec_legacy.detail
     assert "pre_gate_weight" not in dec_legacy.detail
     assert "veto_reason" not in dec_legacy.detail
+
+
+# --------------------------------------------------------------------------- #
+# (D9b, 2026-11-30) The gate-8 tenure lock's PORTFOLIO-DELEVERAGE exemption is
+# recorded on the decision instead of staying silent.
+# --------------------------------------------------------------------------- #
+# `is_portfolio_deleverage` deliberately lets a trim through the anti-whipsaw
+# tenure lock (and gate 7's inertia band). The verdict is unchanged; what was
+# missing is any on-decision sign that a lock was OVERRIDDEN -- a reader saw
+# `held_bars < min_holding_bars` next to a live SELL and had to know the code to
+# explain it.
+
+def _d9b_locked_state(symbol="600900.SH"):
+    return AssetState(
+        symbol=symbol,
+        state=PositionState.HELD_GESTATION,
+        held_bars=0,                 # +1 at gate 2 -> 1 < min_holding_bars=2
+        entry_price=10.0,
+        peak_price=10.5,
+        current_weight=0.30,
+    )
+
+
+def test_d9b_deleverage_trim_records_the_tenure_lock_override():
+    cfg = PositionPolicyConfig(guard_latency_bars=2, min_holding_bars=2)
+
+    decision = AssetPolicy().step(
+        _d9b_locked_state(), 0.20, PolicyContext(price=10.3, is_portfolio_deleverage=True), cfg
+    )
+
+    # DECISION UNCHANGED: a trim of a held position, allowed by the exemption.
+    assert decision.action == PolicyAction.SELL
+    assert decision.target_weight == pytest.approx(0.20)
+    assert decision.detail["is_portfolio_deleverage"] is True
+    # ... PLUS the auditable fact: which lock was bypassed and why.
+    assert decision.detail["tenure_lock_overridden"] is True
+    assert decision.detail["override_reason"] == "portfolio_deleverage"
+
+    # Control: the SAME bar without deleverage is still tenure-locked (no override key).
+    blocked = AssetPolicy().step(
+        _d9b_locked_state(), 0.20, PolicyContext(price=10.3), cfg
+    )
+    assert blocked.action == PolicyAction.HOLD_FILTERED
+    assert blocked.blocking_reason is BlockingReason.TENURE_LOCKED
+    assert "tenure_lock_overridden" not in blocked.detail
+    assert "override_reason" not in blocked.detail
+
+
+def test_d9b_no_override_claim_when_the_lock_would_not_have_blocked():
+    """`held_bars >= min_holding_bars`: nothing was overridden, so nothing is claimed."""
+    cfg = PositionPolicyConfig(guard_latency_bars=2, min_holding_bars=2)
+    state = AssetState(
+        symbol="600000.SH",
+        state=PositionState.HELD_ACTIVE,
+        held_bars=5,
+        entry_price=10.0,
+        peak_price=10.5,
+        current_weight=0.30,
+    )
+
+    decision = AssetPolicy().step(
+        state, 0.20, PolicyContext(price=10.3, is_portfolio_deleverage=True), cfg
+    )
+    assert decision.action == PolicyAction.SELL
+    assert decision.detail["is_portfolio_deleverage"] is True
+    assert "tenure_lock_overridden" not in decision.detail
+    assert "override_reason" not in decision.detail
