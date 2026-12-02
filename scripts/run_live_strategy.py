@@ -3408,6 +3408,11 @@ def resolve_operator_cost_basis(
     prior_date = (
         prior.get(ENTRY_COST_BASIS_SOURCE_DATE_FIELD) if isinstance(prior, dict) else None
     )
+    has_today_key = (
+        isinstance(account_state, dict)
+        and ENTRY_COST_BASIS_FIELD in account_state
+        and isinstance(account_state.get(ENTRY_COST_BASIS_FIELD), dict)
+    )
     today_basis = _clean_entry_cost_basis(account_state.get(ENTRY_COST_BASIS_FIELD))
     today_source = str(account_state.get(ENTRY_COST_BASIS_SOURCE_FIELD) or "").strip().lower()
     today_date = account_state.get(ENTRY_COST_BASIS_SOURCE_DATE_FIELD)
@@ -3438,6 +3443,10 @@ def resolve_operator_cost_basis(
         return today_basis, (
             _known_source(today_source) or ENTRY_COST_BASIS_SOURCE_OPERATOR_FILL
         ), (str(today_date) if today_date else None)
+    if has_today_key:
+        # Explicitly present empty dict (e.g. pruned after full liquidation): never
+        # fall through to `prior_basis` and resurrect liquidated lot costs.
+        return {}, None, None
     if prior_basis:
         return prior_basis, ENTRY_COST_BASIS_SOURCE_PRIOR_STATE, (
             str(prior_date) if prior_date else None
@@ -5400,6 +5409,18 @@ def apply_vol_ceiling_force_exits(
     post_before = 0.0
     for r in equity_rows:
         post_before += max(0.0, _row_weight(r, "target_weight"))
+    _deferred_sum = round(
+        sum(
+            float(
+                (((r.get("detail_reason") or {}).get("deleverage_locked_cap") or {}).get("deferred_weight") or 0.0)
+            )
+            for r in equity_rows
+            if isinstance(r, dict)
+        ),
+        6,
+    )
+    if _deferred_sum > 0.0:
+        result["deleverage_locked_deferred_equity_sum"] = _deferred_sum
     result["post_lifecycle_equity_sum_before_force"] = round(
         post_before, TARGET_WEIGHT_EFFECTIVE_DECIMALS
     )
@@ -5844,8 +5865,10 @@ def format_vol_overlay_delivery_warning(
 #: Default (main-board 60/00) price limit. Also the block-level `threshold_pct` reference --
 #: the AUTHORITATIVE band is the per-row `limit_pct` (see `classify_price_limit_pct`).
 DEFAULT_PRICE_LIMIT_PCT = 0.10
-#: ChiNext (300/301) and STAR market (688) daily limit.
+#: ChiNext (300/301) and STAR market (688/689/588) daily limit.
 GROWTH_BOARD_PRICE_LIMIT_PCT = 0.20
+#: Beijing Stock Exchange (43/83/87/92 / .BJ) daily limit.
+BSE_PRICE_LIMIT_PCT = 0.30
 #: ST / *ST daily limit.
 ST_PRICE_LIMIT_PCT = 0.05
 
@@ -5871,29 +5894,40 @@ FILL_DEVIATION_INFO = "INFO"
 FILL_DEVIATION_DEGRADED_TICKET_KEYS = ("vol_overlay_delivery_ok", "vol_overlay_lifecycle_ok")
 
 
-def classify_price_limit_pct(symbol: str, *, is_st: Optional[bool] = None) -> float:
-    """The board's daily price-limit `limit_pct` for `symbol` (the severity yardstick).
+def classify_price_limit_pct(symbol: str, *, is_st: Optional[bool] = None) -> Optional[float]:
+    """The board's daily price-limit `limit_pct` for `symbol`, or `None` for unlimited markets.
 
-    A-share bands (by code prefix, the only signal this runner actually has):
-      * ChiNext `300`/`301` and STAR `688` -> 20%;
-      * everything else (main board `60`/`00`) -> 10%.
+    Market & board bands:
+      * US / HK equities & ETFs (`.HK`, 4-5 digit HK tickers, non-China alpha tickers such
+        as `AAPL`/`SPY`/`BIL`) -> `None` (no statutory daily price-limit board; `is_st` is
+        ignored outside China A-shares);
+      * ST / *ST China A-shares (`is_st=True`) -> 5%;
+      * Beijing Stock Exchange (`.BJ` or `43`/`83`/`87`/`92` prefixes) -> 30%;
+      * ChiNext (`300`/`301`) and STAR equities/CDRs/ETFs (`688`/`689`/`588`) -> 20%;
+      * everything else in China A-shares (main board `60`/`00`, standard `51`/`15`/`16`
+        ETFs) -> 10%.
 
-    DISCLOSED SIMPLIFICATION #1 (ST/*ST): the 5% band can only be recognised from a NAME feed
-    (`*ST`/`ST` prefix), and this runner has no reliable one (the universe file's names are
-    display strings, not a trading-status source). Rather than GUESS from a stock name, an ST
-    name is therefore judged at the DEFAULT 10% band -- i.e. its gap is under-reported, never
-    over-reported. `is_st=True` exists so a caller WITH a status feed can opt into the 5% band;
-    no caller in this script passes it today.
-
-    DISCLOSED SIMPLIFICATION #2 (Beijing Stock Exchange): BSE codes (`43`/`83`/`87`/`920`) have a
-    30% band, which the D7 severity table does not define. They fall through to the 10% default
-    and can therefore report a WARN/HIGH the board itself would allow -- a conservative
-    (over-cautious) direction for an audit that only ever ANNOTATES.
+    DISCLOSED SIMPLIFICATIONS:
+      * ST/*ST: the 5% band requires a trading-status feed (`is_st=True`); without one, ST
+        names fall back to the 10% main-board band rather than guessing from display names.
+      * `159xxx` SZSE ETFs: ChiNext-tracking `159xxx` ETFs (20%) share the `159` prefix with
+        10% broad/sector ETFs and have no static mapping in this repo, so `15xxxx` stays at
+        the conservative 10% default.
     """
+    raw = str(symbol or "").strip().upper()
+    code = raw.split(".")[0]
+    if raw.endswith(".HK") or (
+        code.isdigit() and len(code) in (4, 5) and not raw.endswith((".SH", ".SZ", ".BJ"))
+    ):
+        return None
+    is_china = raw.endswith((".SH", ".SZ", ".BJ")) or (code.isdigit() and len(code) == 6)
+    if not is_china:
+        return None
     if is_st:
         return ST_PRICE_LIMIT_PCT
-    code = str(symbol or "").strip().upper().split(".")[0]
-    if code.startswith("688") or code.startswith("30"):
+    if raw.endswith(".BJ") or code.startswith(("43", "83", "87", "92")):
+        return BSE_PRICE_LIMIT_PCT
+    if code.startswith(("688", "689", "300", "301", "588")):
         return GROWTH_BOARD_PRICE_LIMIT_PCT
     return DEFAULT_PRICE_LIMIT_PCT
 
@@ -5993,8 +6027,17 @@ def evaluate_fill_deviation(
             continue
         measured += 1
         deviation = (next_open - reference) / reference
-        limit_pct = float(limit_fn(symbol))
-        severity = classify_fill_deviation_severity(deviation, limit_pct)
+        raw_limit = limit_fn(symbol)
+        if raw_limit is None:
+            advisory = classify_fill_deviation_severity(deviation, threshold_pct)
+            severity = (
+                FILL_DEVIATION_HIGH if advisory == FILL_DEVIATION_ERROR else advisory
+            )
+            limit_out: Optional[float] = None
+        else:
+            limit_val = float(raw_limit)
+            severity = classify_fill_deviation_severity(deviation, limit_val)
+            limit_out = round(limit_val, 4) if np.isfinite(limit_val) else None
         if severity == FILL_DEVIATION_INFO:
             continue
         rows_out.append(
@@ -6003,7 +6046,7 @@ def evaluate_fill_deviation(
                 "reference_price": round(float(reference), 4),
                 "next_open": round(float(next_open), 4),
                 "deviation_pct": round(float(deviation), 4),
-                "limit_pct": round(float(limit_pct), 4),
+                "limit_pct": limit_out,
                 "severity": severity,
             }
         )
@@ -6073,11 +6116,14 @@ def format_fill_deviation_lines(block: Optional[Dict[str, Any]]) -> List[str]:
         return []
     warn_rows = [r for r in rows if str(r.get("severity")) != FILL_DEVIATION_ERROR]
     error_rows = [r for r in rows if str(r.get("severity")) == FILL_DEVIATION_ERROR]
+    def _fmt_limit(lp: Any) -> str:
+        return f"limit {float(lp):.0%}" if lp is not None else "limit N/A"
+
     lines: List[str] = []
     if warn_rows:
         parts = [
             f"{r.get('symbol')} {float(r.get('deviation_pct') or 0.0):+.2%}"
-            f"/limit {float(r.get('limit_pct') or 0.0):.0%}[{r.get('severity')}]"
+            f"/{_fmt_limit(r.get('limit_pct'))}[{r.get('severity')}]"
             for r in warn_rows
         ]
         lines.append(
@@ -6088,7 +6134,7 @@ def format_fill_deviation_lines(block: Optional[Dict[str, Any]]) -> List[str]:
     if error_rows:
         parts = [
             f"{r.get('symbol')} {float(r.get('deviation_pct') or 0.0):+.2%}"
-            f"/limit {float(r.get('limit_pct') or 0.0):.0%}"
+            f"/{_fmt_limit(r.get('limit_pct'))}"
             for r in error_rows
         ]
         lines.append(
@@ -6141,7 +6187,20 @@ def resolve_next_open_prices(
         try:
             if "Open" not in df.columns:
                 return None
-            after = df.loc[df.index > as_of_ts]
+            idx = df.index
+            if isinstance(idx, pd.DatetimeIndex):
+                if idx.tz is not None:
+                    idx = idx.tz_localize(None)
+                idx = idx.normalize()
+            else:
+                try:
+                    idx = pd.to_datetime(idx)
+                    if getattr(idx, "tz", None) is not None:
+                        idx = idx.tz_localize(None)
+                    idx = idx.normalize()
+                except (TypeError, ValueError):
+                    return None
+            after = df.loc[idx > as_of_ts]
         except (TypeError, ValueError, KeyError):
             return None
         if after is None or after.empty:
@@ -6378,6 +6437,117 @@ def reconcile_delivered_weight_budget(
 
     summary["target_weight_sum"] = round(total_effective, TARGET_WEIGHT_EFFECTIVE_DECIMALS)
     summary["budget_ok"] = bool(-tolerance <= total_effective <= 1.0 + tolerance)
+    return summary
+
+
+def guard_nearest_buy_lots_against_vol_ceiling(
+    rows: List[Dict[str, Any]],
+    *,
+    capped_equity_sum: Optional[float],
+    binding: bool,
+    portfolio_value: float,
+    cash_proxy: Optional[str] = None,
+    lot_size_fn: Optional[Any] = None,
+    tolerance: float = WEIGHT_BUDGET_TOLERANCE,
+) -> Dict[str, Any]:
+    """Pull `--lot-round-nearest` upward-rounded BUY lots back to floor when they breach a binding Stage-1 vol ceiling.
+
+    Pure arithmetic on plain dicts (no I/O). No-op unless `binding=True`, `capped_equity_sum`
+    is finite `> 0`, `portfolio_value > 0`, and `Σ eff(equity) > capped_equity_sum + tolerance`.
+    Never shaves floor-rounded BUY rows (`delta_shares <= floor_shares`) or non-BUY rows.
+    """
+    lot_size_fn = lot_size_fn or resolve_lot_size
+    pv = float(portfolio_value or 0.0)
+    summary: Dict[str, Any] = {
+        "applied": False,
+        "clamped_rows": [],
+        "reverted_to_flat": [],
+        "equity_weight_sum_before": 0.0,
+        "equity_weight_sum_after": 0.0,
+    }
+    try:
+        cap = float(capped_equity_sum)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return summary
+    if not binding or not np.isfinite(cap) or cap <= 0.0 or pv <= 0.0 or not rows:
+        return summary
+
+    equity = [r for r in rows if not (cash_proxy is not None and r.get("symbol") == cash_proxy)]
+
+    def eff(row: Dict[str, Any]) -> float:
+        return market_value_weight(row.get("target_shares"), row.get("price"), pv)
+
+    def _raw_buy_shares(row: Dict[str, Any]) -> Optional[float]:
+        detail = row.get("detail_reason")
+        lot_blk = detail.get("lot_rounding") if isinstance(detail, dict) else None
+        raw_val = None
+        if isinstance(lot_blk, dict) and lot_blk.get("target_shares_raw") is not None:
+            raw_val = lot_blk.get("target_shares_raw")
+        elif row.get("raw_shares") is not None:
+            raw_val = row.get("raw_shares")
+        if raw_val is None:
+            return None
+        try:
+            val = float(raw_val)
+        except (TypeError, ValueError):
+            return None
+        return val if np.isfinite(val) else None
+
+    total = float(sum(eff(r) for r in equity))
+    summary["equity_weight_sum_before"] = round(total, TARGET_WEIGHT_EFFECTIVE_DECIMALS)
+    summary["equity_weight_sum_after"] = summary["equity_weight_sum_before"]
+    if total <= cap + tolerance:
+        return summary
+
+    guard = 0
+    while total > cap + tolerance and guard < 100000:
+        guard += 1
+        candidates: List[Tuple[float, float, str, Dict[str, Any], int]] = []
+        for r in equity:
+            if str(r.get("action") or "").strip().upper() != "BUY":
+                continue
+            sym = str(r.get("symbol") or "")
+            lot = max(1, int(lot_size_fn(sym) or 1))
+            delta_sh = int(r.get("delta_shares") or 0)
+            if delta_sh < lot:
+                continue
+            raw_sh = _raw_buy_shares(r)
+            if raw_sh is None:
+                continue
+            floor_sh = round_buy_shares_to_lot(raw_sh, lot, nearest=False)
+            if delta_sh <= floor_sh:
+                continue
+            price = _row_weight(r, "price")
+            if price <= 0.0:
+                continue
+            overshoot = (float(delta_sh) - float(raw_sh)) / float(lot)
+            candidates.append((-overshoot, eff(r), sym, r, lot))
+        if not candidates:
+            break
+        candidates.sort(key=lambda item: (item[0], item[1], item[2]))
+        _, _, sym, row, lot = candidates[0]
+        price = _row_weight(row, "price")
+        row["target_shares"] = int(row.get("target_shares") or 0) - lot
+        row["delta_shares"] = int(row.get("delta_shares") or 0) - lot
+        row["shares"] = int(abs(row["delta_shares"]))
+        row["trade_value"] = float(row["delta_shares"]) * price
+        row["trade_value_rmb"] = row["trade_value"]
+        detail = row.get("detail_reason")
+        if isinstance(detail, dict):
+            lot_blk = detail.setdefault("lot_rounding", {})
+            if isinstance(lot_blk, dict):
+                lot_blk["shares"] = int(abs(row["delta_shares"]))
+                lot_blk["vol_ceiling_clamped"] = True
+        if int(row.get("current_shares") or 0) == 0 and int(row.get("target_shares") or 0) == 0:
+            row["action"] = "HOLD_FILTERED"
+            if sym and sym not in summary["reverted_to_flat"]:
+                summary["reverted_to_flat"].append(sym)
+        if sym and sym not in summary["clamped_rows"]:
+            summary["clamped_rows"].append(sym)
+        summary["applied"] = True
+        total = float(sum(eff(r) for r in equity))
+
+    summary["equity_weight_sum_after"] = round(total, TARGET_WEIGHT_EFFECTIVE_DECIMALS)
     return summary
 
 
@@ -7488,9 +7658,6 @@ def main(cli_args: Optional[List[str]] = None):
             operator_cost_basis_source_date,
         ) = resolve_operator_cost_basis(account_state)
         if operator_cost_basis:
-            entry_prices = apply_operator_cost_basis_to_entry_prices(
-                entry_prices, operator_cost_basis
-            )
             print(
                 f"[INFO/COST BASIS] 启用操作员加权成本锚 (source={operator_cost_basis_source}"
                 + (
@@ -9044,6 +9211,8 @@ def main(cli_args: Optional[List[str]] = None):
         # `detail_reason` injection below can read it unconditionally.
         _deleverage_locked_cap_block: Optional[Dict[str, Any]] = None
         _deleverage_capped = False
+        _cost_basis_reanchored = False
+        _cost_basis_peak_below_cost = False
         tgt_w = float(target_series[sym])
         # (2026-10-22 incident, Fix 6) FREEZE the raw strategy target here, before
         # step_position_lifecycle() overwrites `tgt_w` with
@@ -9106,6 +9275,7 @@ def main(cli_args: Optional[List[str]] = None):
         stale_input_lot: Optional[Dict[str, Any]] = None
 
         if sym == cash_proxy:
+            asset_market = "cash"
             action = "SWEEP_CASH" if delta_w > 0 else "RELEASE_CASH"
             reason = "流动性闲置资金归集/释放"
             fast_path_badge = None
@@ -9188,21 +9358,25 @@ def main(cli_args: Optional[List[str]] = None):
                     state.entry_price_approx = False
                 if state.entry_price > 0:
                     state.peak_price = max(state.peak_price, state.entry_price, price if current_shares > 0 else 0.0)
+                elif state.is_holding() and current_shares > 0 and price > 0:
+                    state.peak_price = max(state.peak_price, float(price))
                 # (Phase B) RE-ANCHOR on the operator's weighted cost, AFTER the peak
-                # recompute above -- so the peak can never be lifted by the new (usually
-                # higher) cost. `annotate_lifecycle_state_with_cost_basis` touches ONLY
-                # `entry_price` + provenance: `entry_streak` / `peak_price` / `held_bars`
-                # / `breakdown_streak` keep their history. When ON, the same cost also
-                # already replaced this symbol's `entry_prices` entry above, so the
-                # persisted reference becomes the operator's real basis (parity with the
-                # backtest's fill-price anchor).
-                if operator_cost_basis_active and sym in operator_cost_basis:
-                    annotate_lifecycle_state_with_cost_basis(
+                # recompute above -- so the peak can never be lifted by an underwater
+                # operator cost. Gated on held state so non-held (`FLAT` / `COOLDOWN`)
+                # symbols never carry active cost-basis provenance.
+                if (
+                    operator_cost_basis_active
+                    and sym in operator_cost_basis
+                    and state.is_holding()
+                    and (current_shares > 0 or cur_w > 1e-6)
+                ):
+                    _cost_basis_peak_below_cost = annotate_lifecycle_state_with_cost_basis(
                         state,
                         operator_cost_basis[sym],
-                        operator_cost_basis_source,
+                        operator_cost_basis_source or ENTRY_COST_BASIS_SOURCE_OPERATOR_FILL,
                         operator_cost_basis_source_date,
                     )
+                    _cost_basis_reanchored = True
             else:
                 cur_sh = current_shares
                 is_held = (cur_sh > 0) or (cur_w > 1e-6)
@@ -9229,16 +9403,16 @@ def main(cli_args: Optional[List[str]] = None):
                     price=price,
                     current_weight=cur_w,
                 )
-                # (Phase B) A cold start that already received the operator's cost needs
-                # the same provenance annotations as a hydrated one. A cold start WITHOUT
-                # a cost keeps the recorded approximation (`entry_price_approx=True`).
-                if operator_cost_basis_active and sym in operator_cost_basis:
-                    annotate_lifecycle_state_with_cost_basis(
+                # (Phase B) Re-anchor cold-started HELD positions AFTER cold-start peak
+                # initialization so an underwater operator cost never lifts `peak_price`.
+                if operator_cost_basis_active and sym in operator_cost_basis and is_held and state.is_holding():
+                    _cost_basis_peak_below_cost = annotate_lifecycle_state_with_cost_basis(
                         state,
                         operator_cost_basis[sym],
-                        operator_cost_basis_source,
+                        operator_cost_basis_source or ENTRY_COST_BASIS_SOURCE_OPERATOR_FILL,
                         operator_cost_basis_source_date,
                     )
+                    _cost_basis_reanchored = True
 
             # Pre-execution brokerage reconciliation:
             # If the brokerage account has zero shares/weight but UPLSM thinks it is holding,
@@ -9265,6 +9439,8 @@ def main(cli_args: Optional[List[str]] = None):
                 state.entry_cost_basis_source = None
                 state.entry_cost_basis_source_date = None
                 state.peak_below_cost = False
+                _cost_basis_reanchored = False
+                _cost_basis_peak_below_cost = False
 
             # (D6, 2026-10-29 incident) The MIRROR of the reconciliation above, and the
             # one that was missing: the lifecycle machine says the asset is gone (FLAT)
@@ -9614,7 +9790,7 @@ def main(cli_args: Optional[List[str]] = None):
         # so holding the shares automatically lowers the cash/BIL target and the book still
         # sums to 1 -- no extra cash bookkeeping is needed here.
         # ---------------------------------------------------------------------------
-        if deleverage_locked_max_cut is not None and sym != cash_proxy:
+        if deleverage_locked_max_cut is not None and sym != cash_proxy and asset_market == "china":
             _capped_tgt, _deleverage_locked_cap_block = apply_deleverage_locked_cap(
                 cur_w,
                 tgt_w,
@@ -9756,9 +9932,31 @@ def main(cli_args: Optional[List[str]] = None):
                     else:
                         lot_sell_shares = round_sell_shares_to_lot(raw_sell_shares, sym_lot)
                     lot_sell_shares = min(max(0, lot_sell_shares), current_shares)
-                    delta_shares = -lot_sell_shares
-                    target_shares = current_shares + delta_shares
-                    actual_trade_val = delta_shares * price
+                    if _deleverage_capped and lot_sell_shares == 0:
+                        action = "HOLD_FILTERED"
+                        blocking_reason = BlockingReason.TENURE_LOCKED
+                        tgt_w = cur_w
+                        delta_w = 0.0
+                        abs_delta = 0.0
+                        raw_shares = 0.0
+                        delta_shares = 0
+                        target_shares = current_shares
+                        actual_trade_val = 0.0
+                        reason = f"{reason} [锁定期去杠杆上限取整为0手，维持原股数]"
+                        state.current_weight = cur_w
+                        if sym in updated_lifecycle_states and isinstance(updated_lifecycle_states[sym], dict):
+                            updated_lifecycle_states[sym]["current_weight"] = cur_w
+                        if isinstance(_deleverage_locked_cap_block, dict):
+                            _req_dw = abs(
+                                float(_deleverage_locked_cap_block.get("requested_delta_weight") or 0.0)
+                            )
+                            _deleverage_locked_cap_block["applied_delta_weight"] = 0.0
+                            _deleverage_locked_cap_block["deferred_weight"] = round(_req_dw, 6)
+                            _deleverage_locked_cap_block["lot_floored_to_zero"] = True
+                    else:
+                        delta_shares = -lot_sell_shares
+                        target_shares = current_shares + delta_shares
+                        actual_trade_val = delta_shares * price
             else:
                 target_shares = current_shares
                 delta_shares = 0
@@ -9945,7 +10143,7 @@ def main(cli_args: Optional[List[str]] = None):
                 # through. AUDIT ONLY -- the lock's effect on the order is untouched.
                 **(
                     {"overridden": True, "override_reason": "portfolio_deleverage"}
-                    if is_portfolio_deleverage and is_tenure_locked
+                    if is_portfolio_deleverage and is_tenure_locked and asset_market == "china"
                     else {}
                 ),
             },
@@ -10058,7 +10256,7 @@ def main(cli_args: Optional[List[str]] = None):
         # re-deriving it from `lifecycle_state.entry_price`, and `would_hard_stop`
         # states whether the DEPLOYED threshold actually fired. AUDIT ONLY: no gate
         # or sizing pass reads this block.
-        if operator_cost_basis_active and sym in operator_cost_basis and sym != cash_proxy:
+        if _cost_basis_reanchored and sym != cash_proxy:
             _cb_entry = float(operator_cost_basis[sym])
             _cb_loss = (
                 (float(price) / _cb_entry - 1.0)
@@ -10067,13 +10265,13 @@ def main(cli_args: Optional[List[str]] = None):
             )
             _cb_hard = float(getattr(lifecycle_cfg, "hard_stop_loss_pct", 0.08))
             detail_reason["cost_basis_anchor"] = {
-                "source": operator_cost_basis_source,
+                "source": operator_cost_basis_source or ENTRY_COST_BASIS_SOURCE_OPERATOR_FILL,
                 "entry_price": round(_cb_entry, 6),
                 "current_price": round(float(price), 6),
                 "loss_pct": round(float(_cb_loss), 6),
                 "hard_stop_loss_pct": _cb_hard,
                 "would_hard_stop": bool(_cb_loss <= -_cb_hard),
-                "peak_below_cost": bool(getattr(state, "peak_below_cost", False)),
+                "peak_below_cost": bool(_cost_basis_peak_below_cost),
             }
         detail_reason["advisory"] = advisory_block
         if echo_audit is not None:
@@ -10186,6 +10384,19 @@ def main(cli_args: Optional[List[str]] = None):
             enabled=resolve_vol_ceiling_force_exits_enabled(strategy_key, params),
             default_market=getattr(args, "market", None),
         )
+        _deferred_sum = round(
+            sum(
+                float(
+                    (((r.get("detail_reason") or {}).get("deleverage_locked_cap") or {}).get("deferred_weight") or 0.0)
+                )
+                for r in rows
+                if isinstance(r, dict) and (cash_proxy is None or str(r.get("symbol")) != str(cash_proxy))
+            ),
+            6,
+        )
+        if _deferred_sum > 0.0:
+            vol_force_report["deleverage_locked_deferred_equity_sum"] = _deferred_sum
+            vol_overlay["deleverage_locked_deferred_equity_sum"] = _deferred_sum
         if vol_force_report.get("skipped_reason") != "disabled":
             vol_overlay["forced_exits"] = vol_force_report["forced_exits"]
             vol_overlay["forced_exit_equity_sum"] = vol_force_report[
@@ -10274,6 +10485,25 @@ def main(cli_args: Optional[List[str]] = None):
     # is already held, and never by inventing a SELL) and always starts with the SMALLEST
     # delivered position, which is where lot-rounding amplification comes from.
     _lot_fn = lambda s: resolve_lot_size(s, args.lot_size)
+    if lot_round_nearest and vol_overlay is not None and bool(vol_overlay.get("binding")):
+        _nearest_cap_guard = guard_nearest_buy_lots_against_vol_ceiling(
+            rows,
+            capped_equity_sum=vol_overlay.get("capped_equity_sum"),
+            binding=True,
+            portfolio_value=args.portfolio_value,
+            cash_proxy=cash_proxy,
+            lot_size_fn=_lot_fn,
+        )
+        for _rev_sym in _nearest_cap_guard.get("reverted_to_flat") or []:
+            _rev_st = updated_lifecycle_states.get(_rev_sym)
+            if isinstance(_rev_st, dict):
+                _rev_st["state"] = PositionState.FLAT.value
+                _rev_st["held_bars"] = 0
+                _rev_st["current_weight"] = 0.0
+                _rev_st["entry_price"] = 0.0
+                _rev_st["peak_price"] = 0.0
+                _rev_st["entry_streak"] = 0
+                _rev_st["exit_streak"] = 0
     weight_budget = merge_weight_budget_summaries(
         weight_budget,
         reconcile_delivered_weight_budget(
@@ -11231,6 +11461,21 @@ def main(cli_args: Optional[List[str]] = None):
             )
     else:
         _cost_held_symbols = set(post_holdings.keys())
+        if ENTRY_COST_BASIS_FIELD in account_state and isinstance(
+            account_state.get(ENTRY_COST_BASIS_FIELD), dict
+        ):
+            _existing_off = account_state[ENTRY_COST_BASIS_FIELD]
+            _pruned_off = prune_operator_cost_basis(_existing_off, _cost_held_symbols)
+            if len(_pruned_off) != len(_existing_off):
+                _dropped_off = sorted(set(_existing_off) - set(_pruned_off))
+                account_state[ENTRY_COST_BASIS_FIELD] = dict(_pruned_off)
+                if not _pruned_off:
+                    account_state.pop(ENTRY_COST_BASIS_SOURCE_FIELD, None)
+                    account_state.pop(ENTRY_COST_BASIS_SOURCE_DATE_FIELD, None)
+                print(
+                    "[INFO/COST BASIS] 本轮清仓标的成本已从 state 移除: "
+                    f"{', '.join(_dropped_off)}（重新建仓需操作员重新录入）"
+                )
 
     # Provenance annotations must not outlive the position they describe: a departed or
     # flat symbol loses them even when the switch was ON earlier in the day (a no-op

@@ -39,6 +39,7 @@
         // backend seeds from the archive instead of being handed back its own plan -- which
         // would size "held == target" and emit ZERO orders, silently.
         holdingsEdited: false,
+        entryPricesDirty: false,
         accountState: {},
         // (LVCASH, 2026-11-18) The cash leg of the round whose book is CURRENTLY on screen
         // (engine-measured, same valuation date).  `null` means "no authoritative number":
@@ -1075,8 +1076,16 @@
         // the flag again (see `renderHoldingsTable`).  Delegated on the <tbody> so the flag
         // survives row add/delete without touching each row's listeners.
         if (el.tbodyHoldings) {
-            el.tbodyHoldings.addEventListener("input", () => { state.holdingsEdited = true; });
-            el.tbodyHoldings.addEventListener("change", () => { state.holdingsEdited = true; });
+            const onHoldingsTableInput = (ev) => {
+                const target = ev && ev.target;
+                if (target && target.classList && target.classList.contains("holding-entry-price")) {
+                    state.entryPricesDirty = true;
+                    return;
+                }
+                state.holdingsEdited = true;
+            };
+            el.tbodyHoldings.addEventListener("input", onHoldingsTableInput);
+            el.tbodyHoldings.addEventListener("change", onHoldingsTableInput);
         }
         el.inputValue.addEventListener("input", () => {
             // (LVCASH) Only a REAL keystroke lands here (programmatic `.value =` fires no
@@ -1669,6 +1678,7 @@
         // again, which is exactly what "not edited" means.  Every deploy path therefore sends
         // `current_holdings: null` until the operator touches the table.
         state.holdingsEdited = false;
+        state.entryPricesDirty = false;
         el.tbodyHoldings.innerHTML = "";
         const keys = Object.keys(holdingsMap).filter(k => k !== "BIL" && k !== "CASH");
 
@@ -2382,6 +2392,11 @@
     async function saveHoldings() {
         const holdings = getHoldingsFromTable();
         const entryPrices = getEntryPricesFromTable();
+        const clearedEntryPrices = (
+            Object.keys(entryPrices).length === 0
+            && state.entryPricesDirty
+            && Object.keys(state.entryPrices || {}).length > 0
+        );
         const dateVal = el.inputDate.value || state.currentDate;
         const nav = parseFloat(el.inputValue.value) || 100000.0;
         const keys = getActiveKeys();
@@ -2399,9 +2414,11 @@
                 cash: getCashInput(),
                 strategy_key: keys.stratKey,
                 universe_key: keys.univKey,
-                // (Phase A) Only when the operator actually supplied a weighted cost; an
-                // all-blank column omits the key entirely.
-                ...(Object.keys(entryPrices).length ? { entry_prices: entryPrices } : {}),
+                // (Phase A) Send `entry_prices` when non-empty, or `{}` when the operator
+                // explicitly cleared previously saved costs; otherwise omit the key.
+                ...(Object.keys(entryPrices).length
+                    ? { entry_prices: entryPrices }
+                    : (clearedEntryPrices ? { entry_prices: {} } : {})),
                 // Present ONLY on the re-submit the operator explicitly accepted above.
                 ...(confirmPlanBook ? { confirm_plan_book: true } : {}),
             }),
@@ -2466,6 +2483,12 @@
             // The operator has now confirmed the REAL book: the "planned" label no longer
             // describes this table, so drop it rather than leave a misleading banner.
             clearHoldingsPlanNotice();
+            state.holdings = holdings;
+            state.entryPrices = entryPrices;
+            state.entryPricesSourceDate = Object.keys(entryPrices).length ? dateVal : null;
+            state.entryCostBasisSource = null;
+            state.holdingsEdited = false;
+            state.entryPricesDirty = false;
             setConsoleStatus("持仓已保存", false);
         } catch (err) {
             logConsole(`[ERROR] 保存持仓失败: ${err}`);
@@ -2575,6 +2598,22 @@
         }
     }
 
+    function confirmUnsavedEntryPricesBeforeDeploy(label) {
+        if (!state.entryPricesDirty) return true;
+        const proceed = window.confirm(
+            "检测到「加权成交价」有尚未保存的修改。\n\n" +
+            "・直接发起「" + label + "」不会自动写入 operator_holdings.json，未保存的成本修改将在面板刷新时丢失且不会参与本轮归档；\n" +
+            "・建议先选「取消」，点击「💾 保存持仓」落盘后再执行。\n\n" +
+            "是否忽略未保存的加权成交价修改并继续执行「" + label + "」？"
+        );
+        if (!proceed) {
+            logConsole("[ABORT] 已取消" + label + "：请先点击「💾 保存持仓」保存加权成交价修改。");
+            showToast("已取消：请先点击「💾 保存持仓」保存加权成交价", "error");
+            return false;
+        }
+        return true;
+    }
+
     async function handleDeployAction(activeBtn = el.btnRunDeploy) {
         if (state.mode === "multi") {
             return await runMultiStrategyNettingDeploy(activeBtn);
@@ -2592,6 +2631,9 @@
         const emptyBookConfirmed = confirmEmptyBookIfNeeded(holdings);
         if (emptyBookConfirmed === false) {
             abortEmptyBookDeploy("多策略净额调仓");
+            return;
+        }
+        if (!confirmUnsavedEntryPricesBeforeDeploy("多策略净额调仓")) {
             return;
         }
         const matrixId = (el.selectMultiMatrix && el.selectMultiMatrix.value) || state.selectedMatrixId || "tri_core_blend";
@@ -2711,6 +2753,9 @@
             abortEmptyBookDeploy("实盘调仓");
             return;
         }
+        if (!confirmUnsavedEntryPricesBeforeDeploy("实盘调仓")) {
+            return;
+        }
         const deployParams = {
             ...baseParams,
             // (ITEM 1, 2026-10-30) An UNEDITED table is the archive's own book painted back
@@ -2807,6 +2852,9 @@
         const emptyBookConfirmed = confirmEmptyBookIfNeeded(holdings);
         if (emptyBookConfirmed === false) {
             abortEmptyBookDeploy("全流程执行");
+            return;
+        }
+        if (!confirmUnsavedEntryPricesBeforeDeploy("全流程执行")) {
             return;
         }
         const deployParams = {

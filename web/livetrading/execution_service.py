@@ -2291,21 +2291,66 @@ class ExecutionService:
             logging.warning("[ENTRY COST BASIS] 写入失败（忽略）: %s", exc)
 
     @staticmethod
+    def _row_has_executed_shares(row: Mapping[str, Any]) -> bool:
+        """True when a ticket order row actually moves a non-zero share count.
+
+        Zero-share rows (lot-rounded to 0, capped to 0, etc.) never executed a trade and must
+        not widen the mismatch audit scope or mark a cost basis as stale against a non-trade.
+        Rows that omit share fields altogether default to True so minimal unit-test fixtures
+        keep their documented behaviour.
+        """
+        if "delta_shares" in row and row["delta_shares"] is not None:
+            if isinstance(row["delta_shares"], bool):
+                return False
+            try:
+                val = float(row["delta_shares"])
+            except (TypeError, ValueError):
+                return False
+            return math.isfinite(val) and abs(int(val)) > 0
+        if "shares" in row and row["shares"] is not None:
+            if isinstance(row["shares"], bool):
+                return False
+            try:
+                val = float(row["shares"])
+            except (TypeError, ValueError):
+                return False
+            return math.isfinite(val) and abs(int(val)) > 0
+        if (
+            "current_shares" in row
+            and row["current_shares"] is not None
+            and "target_shares" in row
+            and row["target_shares"] is not None
+        ):
+            if isinstance(row["current_shares"], bool) or isinstance(
+                row["target_shares"], bool
+            ):
+                return False
+            try:
+                cur = float(row["current_shares"])
+                tgt = float(row["target_shares"])
+            except (TypeError, ValueError):
+                return False
+            return math.isfinite(cur) and math.isfinite(tgt) and int(tgt) != int(cur)
+        return True
+
+    @staticmethod
     def _ticket_order_symbols(
         ticket_records: Optional[Iterable[Any]],
     ) -> List[str]:
-        """Symbols this round actually ORDERED (BUY / SELL rows), full exits included.
+        """Symbols this round actually ORDERED (non-zero BUY / SELL rows), full exits included.
 
         Third source of the audit's symbol scope: a row that liquidates a position to zero
         shares is exactly the row whose price reference disappears from the post-round
         `entry_prices` map (see `_entry_cost_basis_mismatch`), so the ticket itself has to
-        keep it in scope. `HOLD` rows are not orders and are ignored here.
+        keep it in scope. `HOLD` rows and zero-share orders are ignored here.
         """
         symbols = set()
         for row in ticket_records or ():
             if not isinstance(row, Mapping):
                 continue
             if str(row.get("action") or "").upper() not in ("BUY", "SELL"):
+                continue
+            if not ExecutionService._row_has_executed_shares(row):
                 continue
             symbol = str(row.get("symbol") or "").strip()
             if symbol:
@@ -2360,6 +2405,7 @@ class ExecutionService:
         *,
         ticket_entry_prices: Optional[Mapping[str, Any]] = None,
         round_symbols: Optional[Iterable[Any]] = None,
+        operator_cost_basis: Optional[Mapping[str, Any]] = None,
     ) -> Dict[str, Dict[str, float]]:
         """Compare the operator basis with the ticket's own `entry_prices`, record-only.
 
@@ -2370,7 +2416,8 @@ class ExecutionService:
 
         SCOPE -- the union of every symbol the round touched, NOT just the post-round book:
 
-          * `account_state.entry_cost_basis` keys -- what the operator typed;
+          * `account_state.entry_cost_basis` (plus optional pre-round `operator_cost_basis`)
+            keys -- what the operator typed;
           * this round's `account_state.entry_prices` keys -- the engine's own reference
             (merged by `ticket_entry_prices`, which also carries the PRE-round reference);
           * `round_symbols` -- everything the ticket ordered, SELL-full-exit rows included.
@@ -2383,15 +2430,21 @@ class ExecutionService:
         reference survives in `prior_state.entry_prices` / the pre-child snapshot, which is
         why the ticket side is the merged map rather than `state["entry_prices"]` alone.
         """
-        if not isinstance(state, dict):
+        if not isinstance(state, dict) and operator_cost_basis is None:
             return {}
-        basis = state.get(ENTRY_COST_BASIS_FIELD)
+        state_map = state if isinstance(state, Mapping) else {}
+        if operator_cost_basis is None:
+            basis = state_map.get(ENTRY_COST_BASIS_FIELD)
+        else:
+            basis = cls._merged_entry_prices(
+                operator_cost_basis, state_map.get(ENTRY_COST_BASIS_FIELD)
+            )
         if not isinstance(basis, Mapping) or not basis:
             return {}
-        current = state.get("entry_prices")
+        current = state_map.get("entry_prices")
         if ticket_entry_prices is None:
             ticket = cls._merged_entry_prices(
-                cls._prior_entry_prices_from_state(state), current
+                cls._prior_entry_prices_from_state(state_map), current
             )
         else:
             ticket = cls._merged_entry_prices(ticket_entry_prices, current)
@@ -2575,6 +2628,8 @@ class ExecutionService:
     def _entry_basis_resets(
         cost_basis: Optional[Mapping[str, Any]],
         prior_ticket_entry_prices: Optional[Mapping[str, Any]],
+        *,
+        source: Optional[str] = None,
     ) -> Dict[str, Any]:
         """``{symbol: {old, new, source}}`` where the ticket's reference basis CHANGED.
 
@@ -2589,6 +2644,7 @@ class ExecutionService:
         """
         if not cost_basis or not prior_ticket_entry_prices:
             return {}
+        resolved_source = str(source) if source else ENTRY_COST_BASIS_SOURCE_OPERATOR_FILL
         resets: Dict[str, Any] = {}
         for symbol, raw_new in cost_basis.items():
             old_raw = prior_ticket_entry_prices.get(symbol)
@@ -2608,7 +2664,7 @@ class ExecutionService:
             resets[str(symbol)] = {
                 "old": old,
                 "new": new,
-                "source": ENTRY_COST_BASIS_SOURCE_OPERATOR_FILL,
+                "source": resolved_source,
             }
         return resets
 
@@ -2621,6 +2677,7 @@ class ExecutionService:
         input_at: Any = None,
         last_trade_dates: Optional[Mapping[str, Any]] = None,
         prior_ticket_entry_prices: Optional[Mapping[str, Any]] = None,
+        source: Optional[str] = None,
     ) -> Dict[str, Any]:
         """The three D6' blocks that apply this round (possibly none).
 
@@ -2650,7 +2707,9 @@ class ExecutionService:
             blocks["cost_basis_stale"] = stale
 
         try:
-            resets = cls._entry_basis_resets(cost_basis, prior_ticket_entry_prices)
+            resets = cls._entry_basis_resets(
+                cost_basis, prior_ticket_entry_prices, source=source
+            )
         except Exception as exc:
             logging.warning("[COST BASIS HEALTH] entry_basis_reset 生成失败（忽略）: %s", exc)
             resets = {}
@@ -2733,6 +2792,8 @@ class ExecutionService:
             if not isinstance(row, Mapping):
                 continue
             if str(row.get("action") or "") not in ("BUY", "SELL"):
+                continue
+            if not ExecutionService._row_has_executed_shares(row):
                 continue
             symbol = str(row.get("symbol") or "").strip()
             if symbol:
@@ -4969,13 +5030,19 @@ class ExecutionService:
         operator_entry_cost_basis = self._entry_price_map(
             round_entry_cost_basis.get(ENTRY_PRICES_FIELD)
         )
+        operator_entry_cost_basis_source = round_entry_cost_basis.get(
+            ENTRY_COST_BASIS_SOURCE_FIELD
+        )
+        operator_entry_cost_basis_source_date = round_entry_cost_basis.get(
+            ENTRY_PRICES_SOURCE_DATE_FIELD
+        )
         self._install_entry_cost_basis(
             account_state_file,
             operator_entry_cost_basis,
             source_date=self._round_entry_cost_basis_source_date(
                 round_entry_cost_basis
             ),
-            source=round_entry_cost_basis.get(ENTRY_COST_BASIS_SOURCE_FIELD),
+            source=operator_entry_cost_basis_source,
             reference=round_entry_cost_basis.get(ENTRY_PRICE_REFERENCE_FIELD),
         )
         # (D6', 2026-11-30) Inputs for the read-only cost-basis health checks, captured
@@ -4984,7 +5051,10 @@ class ExecutionService:
         # say which reference basis the operator replaced. `_install_entry_cost_basis` above
         # never touches `entry_prices`, so the snapshot below is the previous round's basis.
         prior_ticket_entry_prices = self._ticket_entry_prices(account_state_file)
-        operator_entry_prices_input_at = self._entry_prices_input_at_from_sidecar(run_dir)
+        operator_entry_prices_input_at = (
+            self._entry_prices_input_at_from_sidecar(run_dir)
+            or operator_entry_cost_basis_source_date
+        )
 
         # (NAV) Mark the book BEFORE any further side effect or argv assembly.  Fails
         # closed: a book that cannot be valued is a refusal by default (see `_resolve_nav`),
@@ -5262,14 +5332,37 @@ class ExecutionService:
         round_entry_cost_basis = self._resolve_round_entry_cost_basis(
             val_date, strat_key, univ_key
         )
+        post_basis = self._entry_price_map(
+            round_entry_cost_basis.get(ENTRY_PRICES_FIELD)
+        )
         entry_price_reference = dict(
             round_entry_cost_basis.get(ENTRY_PRICE_REFERENCE_FIELD) or {}
         )
+        if isinstance(post_holdings, dict):
+            post_held_syms = {
+                str(s)
+                for s, q in post_holdings.items()
+                if str(s).upper() not in ("BIL", "CASH")
+                and self.storage._is_positive_book_qty(q)
+            }
+            post_basis = {s: p for s, p in post_basis.items() if s in post_held_syms}
+            state_refs = (
+                self._entry_price_map(state_data.get("entry_prices"))
+                if isinstance(state_data, Mapping)
+                else {}
+            )
+            fallback_refs = self._entry_price_map(entry_price_reference)
+            merged_refs = {**fallback_refs, **state_refs}
+            entry_price_reference = {
+                s: merged_refs[s]
+                for s in sorted(post_held_syms - set(post_basis))
+                if s in merged_refs
+            }
         if isinstance(state_data, dict):
             try:
                 self._apply_entry_cost_basis_state(
                     state_data,
-                    round_entry_cost_basis.get(ENTRY_PRICES_FIELD),
+                    post_basis,
                     source=round_entry_cost_basis.get(ENTRY_COST_BASIS_SOURCE_FIELD),
                     source_date=self._round_entry_cost_basis_source_date(
                         round_entry_cost_basis
@@ -5319,6 +5412,7 @@ class ExecutionService:
                 state_data,
                 ticket_entry_prices=round_ticket_reference,
                 round_symbols=self._ticket_order_symbols(ticket_records),
+                operator_cost_basis=operator_entry_cost_basis,
             )
         except Exception as exc:  # warn-only: never block a round
             logging.warning(
@@ -5481,6 +5575,7 @@ class ExecutionService:
                     ticket_payload, ticket_records, session_date=val_date
                 ),
                 prior_ticket_entry_prices=prior_round_reference,
+                source=operator_entry_cost_basis_source,
             )
         )
         # (state-inheritance, 2026-12-01) DISCLOSED APPROXIMATION.  A position opened in THIS

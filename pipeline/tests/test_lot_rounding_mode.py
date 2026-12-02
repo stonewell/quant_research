@@ -36,6 +36,7 @@ if _REPO_ROOT not in sys.path:
 
 from scripts.run_live_strategy import (  # noqa: E402
     LOT_WEIGHT_DISCLOSURE_NOTE_THRESHOLD,
+    guard_nearest_buy_lots_against_vol_ceiling,
     lot_round_nearest_enabled,
     lot_rounding_disclosure,
     reconcile_delivered_weight_budget,
@@ -198,3 +199,102 @@ def test_nearest_overbuy_is_reconciled_and_budget_stays_ok():
     assert shaved["detail_reason"]["lot_rounding"]["shares"] == 400
     # The untouched row keeps its nearest-rounded 600.
     assert rows[0]["delta_shares"] == 600
+
+
+# ---------------------------------------------------------------------------------------
+# 6. Med #7: `guard_nearest_buy_lots_against_vol_ceiling`
+# ---------------------------------------------------------------------------------------
+def _nearest_buy_row(symbol, *, price, current, target, delta, raw_shares):
+    row = _buy_row(symbol, price=price, current=current, target=target, delta=delta)
+    row["detail_reason"]["lot_rounding"]["target_shares_raw"] = float(raw_shares)
+    return row
+
+
+def test_guard_nearest_buy_lots_clamps_rounded_up_buys_when_vol_ceiling_binds():
+    """(a) Binding vol ceiling (`0.40`) breached by `--lot-round-nearest` upward rounding
+    (`255 -> 300` + `160 -> 200` = `0.50` of 100k NAV) pulls rounded-up BUY lots back to
+    floor (`200` + `100` = `0.30 <= 0.40`, stopping after 1 lot on `160 -> 200` once
+    `0.40 <= 0.40`), setting `vol_ceiling_clamped=True`.
+    """
+    rows = [
+        # overshoot = (300 - 255)/100 = 0.45 lots; floor = 200
+        _nearest_buy_row("600000.SH", price=100.0, current=0, target=300, delta=300, raw_shares=255.0),
+        # overshoot = (200 - 160)/100 = 0.40 lots; floor = 100
+        _nearest_buy_row("000001.SZ", price=100.0, current=0, target=200, delta=200, raw_shares=160.0),
+    ]
+    out = guard_nearest_buy_lots_against_vol_ceiling(
+        rows,
+        capped_equity_sum=0.40,
+        binding=True,
+        portfolio_value=100_000.0,
+    )
+    assert out["applied"] is True
+    # Highest overshoot (`600000.SH`, +0.45 lot) pulled back first: 300 -> 200 brings Σ eff to 0.40!
+    assert out["clamped_rows"] == ["600000.SH"]
+    assert out["equity_weight_sum_after"] <= 0.40 + 1e-9
+    assert rows[0]["delta_shares"] == 200
+    assert rows[0]["target_shares"] == 200
+    assert rows[0]["shares"] == 200
+    assert rows[0]["detail_reason"]["lot_rounding"]["shares"] == 200
+    assert rows[0]["detail_reason"]["lot_rounding"]["vol_ceiling_clamped"] is True
+    # Second row stayed at 200 since 0.20 + 0.20 == 0.40 already fits `capped_equity_sum`.
+    assert rows[1]["delta_shares"] == 200
+    assert "vol_ceiling_clamped" not in rows[1]["detail_reason"]["lot_rounding"]
+
+
+def test_guard_nearest_buy_lots_noop_when_not_binding_and_never_shaves_floor_rows():
+    """(b) Non-binding ceiling leaves rounded-up BUY rows untouched;
+    (c) Floor-rounded BUY rows (`delta_shares <= floor_shares`) are never shaved even
+        when Σ eff exceeds `capped_equity_sum`.
+    """
+    # (b) binding=False -> strict no-op
+    rows_nb = [
+        _nearest_buy_row("600000.SH", price=100.0, current=0, target=200, delta=200, raw_shares=160.0),
+    ]
+    out_nb = guard_nearest_buy_lots_against_vol_ceiling(
+        rows_nb,
+        capped_equity_sum=0.10,
+        binding=False,
+        portfolio_value=100_000.0,
+    )
+    assert out_nb["applied"] is False
+    assert rows_nb[0]["delta_shares"] == 200
+
+    # (c) Floor-rounded BUY (`raw_shares=240 -> delta=200 == floor_shares`) + existing holding:
+    rows_floor = [
+        _nearest_buy_row("600000.SH", price=100.0, current=200, target=400, delta=200, raw_shares=240.0),
+    ]
+    out_floor = guard_nearest_buy_lots_against_vol_ceiling(
+        rows_floor,
+        capped_equity_sum=0.30,
+        binding=True,
+        portfolio_value=100_000.0,
+    )
+    assert out_floor["applied"] is False
+    assert rows_floor[0]["delta_shares"] == 200
+    assert "vol_ceiling_clamped" not in rows_floor[0]["detail_reason"]["lot_rounding"]
+
+
+def test_guard_nearest_buy_lots_zero_to_one_lot_pullback_downgrades_to_hold_filtered():
+    """(d) A new entry rounded up from `0 -> 100` (`raw_shares=60.0`, `floor_shares=0`)
+    that breaches `capped_equity_sum` is pulled back to `0` shares, downgraded from
+    `BUY` to `HOLD_FILTERED`, and reported in `reverted_to_flat`.
+    """
+    rows = [
+        _nearest_buy_row("300394.SZ", price=160.0, current=0, target=100, delta=100, raw_shares=60.0),
+    ]
+    out = guard_nearest_buy_lots_against_vol_ceiling(
+        rows,
+        capped_equity_sum=0.12,
+        binding=True,
+        portfolio_value=100_000.0,
+    )
+    assert out["applied"] is True
+    assert out["reverted_to_flat"] == ["300394.SZ"]
+    assert rows[0]["action"] == "HOLD_FILTERED"
+    assert rows[0]["target_shares"] == 0
+    assert rows[0]["delta_shares"] == 0
+    assert rows[0]["shares"] == 0
+    assert rows[0]["trade_value"] == 0.0
+    assert rows[0]["detail_reason"]["lot_rounding"]["shares"] == 0
+    assert rows[0]["detail_reason"]["lot_rounding"]["vol_ceiling_clamped"] is True

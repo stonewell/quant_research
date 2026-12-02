@@ -711,3 +711,134 @@ def test_deploy_reports_a_departed_symbols_basis_through_the_summary(
         "new": 27.825,
         "source": "operator_fill",
     }
+
+
+# ---------------------------------------------------------------------------
+# Med #10 regressions: Day 2+ staleness, inherited reset source, 0-share orders
+# ---------------------------------------------------------------------------
+def test_zero_share_orders_are_ignored_by_ticket_order_symbols_and_last_trade_dates():
+    """Med #10: `delta_shares: 0` / `shares: 0` / `current == target` rows did NOT execute."""
+    svc = execution_service.ExecutionService
+    rows = [
+        {"symbol": "600519.SH", "action": "BUY", "delta_shares": 0, "shares": 0},
+        {"symbol": "601318.SH", "action": "SELL", "current_shares": 200, "target_shares": 200},
+        {"symbol": "300394.SZ", "action": "BUY", "delta_shares": 100, "current_shares": 0, "target_shares": 100},
+    ]
+    assert svc._ticket_order_symbols(rows) == ["300394.SZ"]
+    assert svc._last_trade_dates_from_ticket(
+        {"execution_date": "2026-11-30"}, rows, session_date="2026-11-30"
+    ) == {"300394.SZ": "2026-11-30"}
+
+
+def test_entry_basis_resets_reports_real_prior_state_source():
+    """Med #10: inherited basis reset records `source='prior_state'` instead of hardcoding `operator_fill`."""
+    svc = execution_service.ExecutionService
+    checks = svc._cost_basis_health_checks(
+        {"600900.SH": 27.825},
+        latest_closes={"600900.SH": 28.0},
+        input_at="2026-11-24",
+        last_trade_dates={"600900.SH": "2026-11-30"},
+        prior_ticket_entry_prices={"600900.SH": 30.38},
+        source="prior_state",
+    )
+    assert checks["entry_basis_reset"]["600900.SH"] == {
+        "old": 30.38,
+        "new": 27.825,
+        "source": "prior_state",
+    }
+    assert checks["cost_basis_stale"]["600900.SH"] == {
+        "input_at": "2026-11-24",
+        "last_trade_date": "2026-11-30",
+    }
+
+
+def test_day_two_deploy_detects_stale_inherited_cost_and_prior_state_reset(
+    workspace, monkeypatch
+):
+    """Med #10 end-to-end: Day 2 has NO local sidecar; `input_at` falls back to Day 1 `source_date`."""
+    day1 = PREV_SESSION
+    day2 = AS_OF
+    strategy_file = _strategy_file(workspace)
+    strat_key, univ_key = _keys(workspace, strategy_file)
+    d1_dir = workspace["storage"].get_run_dir(
+        strat_key, univ_key, day1, prefer_existing=False
+    )
+    os.makedirs(d1_dir, exist_ok=True)
+    # Day 1 has the operator sidecar, attested post_holdings, summary, and account_state with basis.
+    workspace["storage"]._save_json(
+        os.path.join(d1_dir, "operator_holdings.json"),
+        {
+            "saved_at": f"{day1}T16:00:00+00:00",
+            "source": "operator_manual_correction",
+            "holdings": {SYMBOL: 100},
+            "entry_prices": {SYMBOL: 27.825},
+            "entry_prices_source": "operator_fill",
+            "entry_prices_semantics": "operator_weighted_cost",
+            "entry_prices_input_at": f"{day1}T16:00:00+00:00",
+        },
+    )
+    workspace["storage"].ensure_post_holdings_attestation(
+        d1_dir, {SYMBOL: 100}, as_of=day1
+    )
+    workspace["storage"]._save_json(
+        os.path.join(d1_dir, "summary.json"),
+        {"date": day1, "health_status": "SUCCESS", "deploy_status": "SUCCESS"},
+    )
+    workspace["storage"]._save_json(
+        os.path.join(d1_dir, "account_state.json"),
+        {
+            "as_of_date": day1,
+            "entry_prices": {SYMBOL: 30.38},
+            "entry_cost_basis": {SYMBOL: 27.825},
+            "entry_cost_basis_source": "operator_fill",
+            "strategy_version": "1.0.0",
+            "base_version": "1.0.0",
+        },
+    )
+
+    monkeypatch.setattr(
+        execution_service.ExecutionService, "_resolve_nav", _nav_with_close(29.5)
+    )
+    ticket = {
+        "ticket_schema": "lv2",
+        "execution_session": "next_open",
+        "price_reference": "next_open",
+        "execution_date": day2,
+        "orders": [
+            {
+                "symbol": SYMBOL,
+                "name": SYMBOL,
+                "action": "BUY",
+                "delta_shares": 100,
+                "current_shares": 100,
+                "target_shares": 200,
+                "price": 29.5,
+            }
+        ],
+    }
+    captured = _patch_subprocess_writing(
+        monkeypatch, {"live_trading_ticket.json": ticket}
+    )
+    svc = execution_service.ExecutionService(storage=workspace["storage"])
+    result = svc.run_live_deploy(
+        strategy_file=strategy_file,
+        custom_symbols=[SYMBOL],
+        as_of_date=day2,
+        portfolio_value=100_000.0,
+        current_holdings={SYMBOL: 100},
+        data_provider="synthetic",
+    )
+    assert result["status"] == "success", result
+    summary = _read_json(
+        os.path.join(_flag(captured[0], "--output-dir"), "summary.json")
+    )
+    # Day 1 cost (2026-11-24) predates Day 2 BUY add-on (2026-11-27) -> flagged stale!
+    assert summary["cost_basis_stale"][SYMBOL] == {
+        "input_at": day1,
+        "last_trade_date": day2,
+    }
+    assert summary["entry_basis_reset"][SYMBOL] == {
+        "old": 30.38,
+        "new": 27.825,
+        "source": "prior_state",
+    }

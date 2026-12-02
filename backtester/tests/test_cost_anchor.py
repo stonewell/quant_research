@@ -10,11 +10,12 @@ those two prices are the same, so nothing looked wrong; under `next_open` (or
 `next_vwap`) they differ by the overnight gap, and the stop was then measured
 against a price the portfolio never paid.
 
-`--cost-anchor fill` (DEFAULT) hands the simulator the price the queued entry
-actually fills at. `--cost-anchor reference` deliberately keeps the decision-day
-close: it is the ABLATION arm that reproduces the live default's behaviour
-(`account_state.entry_prices`), so the two anchors can be compared on one
-dataset. It must never become the default.
+`--cost-anchor reference` (DEFAULT pending `CA1` Rule 9 adjudication; parity
+with live default `--use-operator-cost-basis=False`, AGENTS Rules 9 & 11) keeps
+the decision-day close (`account_state.entry_prices`) so pre-Phase-C backtest
+numbers stay unchanged until `CA1` adjudicates empirical value. `--cost-anchor
+fill` is the OPT-IN arm that hands the simulator the price the queued entry
+actually fills at, so the two anchors can be compared on one dataset.
 
 WHAT IS PINNED HERE
 -------------------
@@ -402,18 +403,25 @@ def test_live_parity_fill_anchor_and_reference_anchor_agree_with_the_live_path()
 # 6. Plumbing: modes are validated, the builder shifts to the fill bar, and the
 #    summary-level knob cannot be something else.
 # --------------------------------------------------------------------------- #
-def test_cost_anchor_mode_is_validated_and_default_is_fill():
+def test_cost_anchor_mode_is_validated_and_default_is_reference():
+    import backtester.run_backtest as rb
+
     assert COST_ANCHOR_MODES == ("fill", "reference")
     universe = _gap_universe()
     with pytest.raises(ValueError, match="cost_anchor must be one of"):
         run_allocation_backtest(
             universe, _sparse_weights(universe), cost_anchor="decision_close",
         )
-    # Default arm == fill, stated on the returned payload.
+    # Default arm == reference (pending CA1 Rule 9 adjudication; parity with
+    # live default `--use-operator-cost-basis=False`).
     default = run_allocation_backtest(
         universe, _sparse_weights(universe), enable_position_lifecycle=False,
     )
-    assert default["cost_anchor"] == "fill"
+    assert default["cost_anchor"] == "reference"
+    assert default["entry_anchor_source"] == "reference"
+
+    parsed = rb.build_arg_parser().parse_args(["--strategy-file", "dummy.json"])
+    assert parsed.cost_anchor == "reference"
 
 
 def test_build_entry_anchor_prices_shifts_to_the_fill_bar_for_next_open():
@@ -454,6 +462,10 @@ def test_walkforward_warmup_anchor_matches_the_engine_anchor():
     assert rb._warmup_entry_anchor(
         universe, weights, SimpleNamespace(cost_anchor="reference", execution_price="next_open")
     ) is None
+    # Bare namespace with no `cost_anchor` attribute also defaults to `reference` -> None.
+    assert rb._warmup_entry_anchor(
+        universe, weights, SimpleNamespace(execution_price="next_open")
+    ) is None
 
     # `close` mode: the matrix is the close itself, so the warm-up and the
     # in-engine path agree by value as well as by code path.
@@ -461,3 +473,190 @@ def test_walkforward_warmup_anchor_matches_the_engine_anchor():
         universe, weights, SimpleNamespace(cost_anchor="fill", execution_price="close")
     )
     assert close_anchor.iloc[_SIGNAL_BAR, 0] == pytest.approx(_REFERENCE_ENTRY)
+
+
+def test_gap_down_fill_resets_phantom_peak_for_atr_trailing_stop_while_gap_up_never_lifts_peak():
+    """High #2: Under `next_open` + `cost_anchor='fill'`, a gap-down fill (`80.0`
+    after decision-day close `100.0`) was never owned at `100.0`, so `peak_price`
+    must reset down to `80.0` -- preventing a spurious `TRAILING_STOP` on the
+    winning bar `t+1` (`85.0`) under realistic `atr_multiplier=4.5`. Conversely,
+    a gap-up fill (`120.0` after decision close `100.0`) must NOT lift `peak_price`
+    above `100.0`, setting `peak_below_cost=True`.
+    """
+    from common.position_lifecycle import simulate_position_lifecycle
+
+    # 1. Gap-down with realistic `atr_multiplier=4.5` and controlled tight ATR (~2.0)
+    #    so phantom peak 100.0 would have stop 100 - 4.5*2 = 91.0 > 85.0 (spurious SELL),
+    #    whereas reset peak 80.0 has stop 80 - 4.5*2 = 71.0 < 85.0 (HOLD).
+    universe = _gap_universe()
+    idx = next(iter(universe.values())).index
+    df = universe[_SYMBOL].copy()
+    df["High"] = df["Close"] + 1.0
+    df["Low"] = df["Close"] - 1.0
+    universe_tight_atr = {_SYMBOL: df}
+
+    result_gap_down = run_allocation_backtest(
+        universe_tight_atr,
+        _sparse_weights(universe_tight_atr),
+        initial_capital=100_000.0,
+        commission_pct=0.0,
+        slippage_pct=0.0,
+        min_shares=1,
+        execution_price="next_open",
+        enable_position_lifecycle=True,
+        lifecycle_config=_cfg(atr_multiplier=4.5),
+        enable_market_breadth=False,
+        cost_anchor="fill",
+    )
+    trailing_stops = [
+        r for r in result_gap_down["lifecycle_records"]
+        if r["action"] == "SELL"
+        and str((r.get("detail_reason") or {}).get("last_exit_type")) == "TRAILING_STOP"
+    ]
+    assert trailing_stops == [], (
+        f"gap-down fill should reset phantom peak to 80.0 and NOT fire TRAILING_STOP at 85.0: {trailing_stops}"
+    )
+    entry_rec = _buy_records(result_gap_down)[0]
+    assert entry_rec["detail_reason"]["state_after"]["entry_price"] == pytest.approx(_FILL_ENTRY)
+    assert entry_rec["detail_reason"]["state_after"]["peak_price"] == pytest.approx(_FILL_ENTRY)
+
+    # 2. Gap-up fill (`120.0` vs decision close `100.0`): `peak_price` stays `100.0`
+    #    (never lifted to an unprinted HWM) and `peak_below_cost` becomes `True`.
+    gap_up_univ = _gap_universe()
+    gap_up_df = gap_up_univ[_SYMBOL].copy()
+    gap_up_df["Close"] = 100.0
+    gap_up_df["Open"] = 100.0
+    gap_up_df.iloc[_FILL_BAR, gap_up_df.columns.get_loc("Open")] = 120.0
+    gap_up_df["High"] = np.maximum(gap_up_df["Open"], gap_up_df["Close"]) * 1.001
+    gap_up_df["Low"] = np.minimum(gap_up_df["Open"], gap_up_df["Close"]) * 0.999
+
+    # Stop simulation on the entry bar itself so we can inspect the opening state directly.
+    single_weights = _sparse_weights({_SYMBOL: gap_up_df}).iloc[: _SIGNAL_BAR + 1]
+    anchor_df = build_entry_anchor_prices(
+        {_SYMBOL: gap_up_df}, idx, [_SYMBOL], execution_price="next_open"
+    )
+    _, gap_up_records = simulate_position_lifecycle(
+        universe={_SYMBOL: gap_up_df.iloc[: _SIGNAL_BAR + 1]},
+        target_weights=single_weights,
+        cfg=_cfg(hard_stop_loss_pct=0.50, atr_multiplier=1000.0),
+        market="other",
+        entry_anchor_prices=anchor_df,
+        entry_anchor_source="fill",
+    )
+    open_buy = [r for r in gap_up_records if r["action"] == "BUY"][0]
+    assert open_buy["entry_anchor_price"] == pytest.approx(120.0)
+    assert open_buy["entry_anchor_source"] == "fill"
+    assert open_buy["detail_reason"]["state_after"]["entry_price"] == pytest.approx(120.0)
+    assert open_buy["detail_reason"]["state_after"]["peak_price"] == pytest.approx(100.0)
+
+
+def test_opening_buy_syncs_state_after_and_addon_buy_retains_fill_anchor_source():
+    """High #5: Opening BUY syncs `detail_reason['state_after']['entry_price']` with
+    `entry_anchor_price`, and a subsequent add-on BUY while holding keeps the mother
+    position's `entry_anchor_price` AND `entry_anchor_source == 'fill'`.
+    """
+    universe = _gap_universe()
+    weights = _sparse_weights(universe, weight=0.30)
+    # Add-on BUY several bars later (+25pp clears the 5% inertia threshold).
+    weights.iloc[_SIGNAL_BAR + 4] = 0.55
+
+    result = run_allocation_backtest(
+        universe,
+        weights,
+        initial_capital=100_000.0,
+        commission_pct=0.0,
+        slippage_pct=0.0,
+        min_shares=1,
+        execution_price="next_open",
+        enable_position_lifecycle=True,
+        lifecycle_config=_cfg(),
+        enable_market_breadth=False,
+        cost_anchor="fill",
+    )
+    buys = _buy_records(result)
+    assert len(buys) == 2, f"expected opening BUY + add-on BUY, got {len(buys)}"
+
+    opening, addon = buys[0], buys[1]
+    assert opening["entry_anchor_price"] == pytest.approx(_FILL_ENTRY)
+    assert opening["entry_anchor_source"] == "fill"
+    assert opening["detail_reason"]["state_after"]["entry_price"] == pytest.approx(_FILL_ENTRY)
+
+    # Add-on BUY preserves mother position's fill basis AND its 'fill' source provenance.
+    assert addon["entry_anchor_price"] == pytest.approx(_FILL_ENTRY)
+    assert addon["entry_anchor_source"] == "fill"
+
+
+def test_warmup_entry_anchor_handles_calendar_hole_and_next_vwap_ignores_excluded_symbols():
+    """Med #3: A non-trading calendar hole in `weights.index` must not shift into
+    `NaN` when building the entry anchor, and `build_entry_anchor_prices(...,
+    symbols=['AAA'], execution_price='next_vwap')` must succeed even when an
+    unrelated symbol `'CASH'` in `universe` has no `VWAP`/`Amount` column.
+    """
+    from types import SimpleNamespace
+
+    import backtester.run_backtest as rb
+
+    universe = _gap_universe()
+    idx = next(iter(universe.values())).index
+    # Insert a Saturday non-trading hole right after `_SIGNAL_BAR` in `weights.index`.
+    hole_day = idx[_SIGNAL_BAR] + pd.Timedelta(days=1)
+    if hole_day in idx:
+        hole_day = idx[_SIGNAL_BAR] + pd.Timedelta(hours=12)
+    holed_idx = idx.insert(_SIGNAL_BAR + 1, hole_day)
+    holed_weights = pd.DataFrame(np.nan, index=holed_idx, columns=[_SYMBOL], dtype=float)
+    holed_weights.loc[idx[_SIGNAL_BAR], _SYMBOL] = 0.5
+
+    warm_anchor = rb._warmup_entry_anchor(
+        universe,
+        holed_weights,
+        SimpleNamespace(cost_anchor="fill", execution_price="next_open"),
+    )
+    assert warm_anchor is not None
+    # Signal bar still shifts to the next trading session's open (`_FILL_ENTRY`), not NaN!
+    assert warm_anchor.loc[idx[_SIGNAL_BAR], _SYMBOL] == pytest.approx(_FILL_ENTRY)
+    assert np.isnan(warm_anchor.loc[hole_day, _SYMBOL])
+
+    # `next_vwap` with an excluded `'CASH'` symbol lacking VWAP/Amount:
+    aaa_df = universe[_SYMBOL].copy()
+    aaa_df["Volume"] = 1_000.0
+    aaa_df["Amount"] = aaa_df["Open"] * 1_000.0
+    cash_df = pd.DataFrame({"Open": 100.0, "High": 100.0, "Low": 100.0, "Close": 100.0}, index=idx)
+    vwap_univ = {_SYMBOL: aaa_df, "CASH": cash_df}
+
+    vwap_anchor = build_entry_anchor_prices(
+        vwap_univ, idx, symbols=[_SYMBOL], execution_price="next_vwap"
+    )
+    assert list(vwap_anchor.columns) == [_SYMBOL]
+    assert vwap_anchor.iloc[_SIGNAL_BAR, 0] == pytest.approx(_FILL_ENTRY)
+
+
+def test_cli_suppress_inertia_echo_default_is_none_so_strategy_json_false_is_honored():
+    """Low #8: `--suppress-inertia-echo` / `--no-suppress-inertia-echo` default to
+    `None` on the CLI parser so `"suppress_inertia_echo": false` in strategy JSON
+    is honored when neither CLI flag is passed, while omitting both still resolves
+    to `True`.
+    """
+    import backtester.run_backtest as rb
+
+    args_default = rb.build_arg_parser().parse_args(["--strategy-file", "dummy.json"])
+    assert args_default.suppress_inertia_echo is None
+    assert (
+        resolve_position_lifecycle_config({"suppress_inertia_echo": False}, args_default).suppress_inertia_echo
+        is False
+    )
+    assert resolve_position_lifecycle_config({}, args_default).suppress_inertia_echo is True
+
+    args_on = rb.build_arg_parser().parse_args(
+        ["--strategy-file", "dummy.json", "--suppress-inertia-echo"]
+    )
+    assert (
+        resolve_position_lifecycle_config({"suppress_inertia_echo": False}, args_on).suppress_inertia_echo
+        is True
+    )
+    args_off = rb.build_arg_parser().parse_args(
+        ["--strategy-file", "dummy.json", "--no-suppress-inertia-echo"]
+    )
+    assert (
+        resolve_position_lifecycle_config({"suppress_inertia_echo": True}, args_off).suppress_inertia_echo
+        is False
+    )

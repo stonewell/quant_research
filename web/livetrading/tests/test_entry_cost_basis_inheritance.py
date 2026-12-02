@@ -609,3 +609,104 @@ def test_sync_helper_stores_the_cache_and_never_prefills_from_reference_prices()
             f"approximated reference price would be shown as an operator fill "
             f"({_APP_JS_PATH})"
         )
+
+
+# ---------------------------------------------------------------------------
+# 9. High #4 & Med #8 regressions (2026-12-01 review fixes)
+# ---------------------------------------------------------------------------
+def test_confirmed_flat_intermediate_session_does_not_resurrect_day_one_basis(workspace):
+    """High #4(a): a confirmed-flat `{}` session returns `set()`, never `None`, dropping closed lots."""
+    storage = workspace
+    _write_book(storage, _DAY_ONE, _BOOK)
+    _write_sidecar(storage, _DAY_ONE, _PRICES)
+    _write_round_state(
+        storage, _DAY_ONE, basis=_PRICES, source_date=_DAY_ONE, reference=_PRICES
+    )
+    # Day 2 liquidates to all-cash `{}` (confirmed flat, no basis keys left).
+    _write_book(storage, _DAY_TWO, {})
+    _write_round_state(storage, _DAY_TWO, reference={})
+    assert storage._session_book_symbols(
+        _session_dir(storage, _DAY_TWO), _STRATEGY, _UNIVERSE
+    ) == set()
+
+    # Day 3 re-buys 600900.SH: Day 1's closed-lot cost MUST NOT be resurrected.
+    _write_book(storage, _DAY_THREE, {"600900.SH": 400})
+    _write_round_state(storage, _DAY_THREE, reference={"600900.SH": 31.25})
+
+    resolved = storage.resolve_entry_cost_basis(
+        _DAY_THREE, strategy_key=_STRATEGY, universe_key=_UNIVERSE
+    )
+    assert resolved[ENTRY_PRICES_FIELD] is None
+    assert resolved[ENTRY_COST_BASIS_SOURCE_FIELD] is None
+    assert resolved[ENTRY_PRICE_APPROX_FIELD] is True
+    assert resolved[ENTRY_PRICE_REFERENCE_FIELD] == {"600900.SH": 31.25}
+
+
+def test_four_day_gap_liquidation_then_rebuy_does_not_resurrect_day_one_cost(workspace):
+    """High #4(b): intersecting EVERY intermediate session catches Day 2 exit + Day 3 re-buy on Day 4."""
+    storage = workspace
+    d1, d2, d3, d4 = "2026-11-24", "2026-11-25", "2026-11-26", "2026-11-27"
+    _write_book(storage, d1, {"600900.SH": 400, "600660.SH": 600})
+    _write_sidecar(
+        storage,
+        d1,
+        {"600900.SH": 27.825, "600660.SH": 53.834},
+        book={"600900.SH": 400, "600660.SH": 600},
+    )
+    _write_round_state(
+        storage,
+        d1,
+        basis={"600900.SH": 27.825, "600660.SH": 53.834},
+        source_date=d1,
+        reference={"600900.SH": 30.0, "600660.SH": 55.0},
+    )
+    # Day 2 sells 600900.SH (keeps 600660.SH), state chain lacks basis keys.
+    _write_book(storage, d2, {"600660.SH": 600})
+    _write_round_state(storage, d2, reference={"600660.SH": 55.2})
+    # Day 3 re-opens 600900.SH (still no basis keys written).
+    _write_book(storage, d3, {"600900.SH": 400, "600660.SH": 600})
+    _write_round_state(
+        storage, d3, reference={"600900.SH": 31.5, "600660.SH": 55.4}
+    )
+    # Day 4 holds both -> 600660.SH was held continuously so it inherits; 600900.SH closed on d2 so it starts approx!
+    _write_book(storage, d4, {"600900.SH": 400, "600660.SH": 600})
+    _write_round_state(
+        storage, d4, reference={"600900.SH": 31.8, "600660.SH": 55.6}
+    )
+
+    resolved = storage.resolve_entry_cost_basis(
+        d4, strategy_key=_STRATEGY, universe_key=_UNIVERSE
+    )
+    assert resolved[ENTRY_PRICES_FIELD] == {"600660.SH": 53.834}
+    assert "600900.SH" not in resolved[ENTRY_PRICES_FIELD]
+    assert resolved[ENTRY_PRICE_APPROX_FIELD] is True
+    assert resolved[ENTRY_PRICE_REFERENCE_FIELD] == {"600900.SH": 31.8}
+
+
+def test_zero_share_book_entries_are_ignored_in_session_book_symbols(workspace):
+    """High #4(c): `0` or `{"shares": 0}` in a book is NOT a held position."""
+    storage = workspace
+    _write_book(
+        storage,
+        _DAY_ONE,
+        {"600900.SH": 0, "600660.SH": {"shares": 0}, "300394.SZ": 200, "BIL": 500},
+    )
+    syms = storage._session_book_symbols(
+        _session_dir(storage, _DAY_ONE), _STRATEGY, _UNIVERSE
+    )
+    assert syms == {"300394.SZ"}
+
+
+def test_get_holdings_exposes_entry_price_approx_even_when_entry_prices_is_none(workspace):
+    """Med #8: `GET /api/holdings` discloses `entry_price_approx` & `entry_price_reference` when `entry_prices` is None."""
+    storage = workspace
+    _write_book(storage, _DAY_ONE, {"600900.SH": 400})
+    _write_round_state(storage, _DAY_ONE, reference={"600900.SH": 30.38})
+
+    body = TestClient(create_app(storage)).get(
+        f"/api/holdings?date={_DAY_ONE}&strategy={_STRATEGY}&universe={_UNIVERSE}"
+    ).json()
+    assert body["600900.SH"] == 400
+    assert ENTRY_PRICES_FIELD not in body
+    assert body[ENTRY_PRICE_APPROX_FIELD] is True
+    assert body[ENTRY_PRICE_REFERENCE_FIELD] == {"600900.SH": 30.38}

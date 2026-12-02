@@ -303,17 +303,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
                         "The last two need data this CLI does not load (a VWAP/Amount column, and 5m "
                         "bars respectively) and fail with an explicit ValueError rather than silently "
                         "degrading to another price.")
-    p.add_argument("--cost-anchor", type=str, default="fill",
+    p.add_argument("--cost-anchor", type=str, default="reference",
                    choices=["fill", "reference"],
                    help="(Phase C) Which price a NEW position's lifecycle entry_price is anchored on, "
                         "i.e. the basis its hard stop / ATR trailing ladder is measured against. "
-                        "'fill' (DEFAULT, the truth) anchors on the price the entry order actually "
-                        "fills at: with --execution-price close that is the signal bar's close (which "
-                        "IS the fill), with next_open/next_vwap it is the next session's execution "
-                        "price, i.e. the bar the queued order fills on. 'reference' is an ABLATION "
-                        "arm ONLY: it leaves the decision-day close as the anchor, reproducing the "
-                        "live default's behaviour (account_state.entry_prices) so the two anchors can "
-                        "be compared on one dataset. It must never become the default. Under "
+                        "'reference' (DEFAULT pending CA1 Rule 9 adjudication; parity with live "
+                        "default --use-operator-cost-basis=False, AGENTS Rules 9 & 11) keeps the "
+                        "decision-day close as the anchor, reproducing the live default's behaviour "
+                        "(account_state.entry_prices) and preserving pre-Phase-C backtest numbers. "
+                        "'fill' is the OPT-IN arm for next_* modes: it anchors on the price the "
+                        "entry order actually fills at (with --execution-price close that is the "
+                        "signal bar's close; with next_open/next_vwap it is the next session's "
+                        "execution price, matching live --use-operator-cost-basis). Under "
                         "--execution-price close the two arms are identical BY CONSTRUCTION (anchor "
                         "== fill == decision close), so the arms only discriminate under a next_* "
                         "mode. The arm is written to walkforward_summary.json as cost_anchor and each "
@@ -453,11 +454,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
                         "Any result produced under this flag is NOT comparable to a default "
                         "run -- label it with the differing input set.")
     p.add_argument("--suppress-inertia-echo",
-                   dest="suppress_inertia_echo", action="store_true", default=True,
+                   dest="suppress_inertia_echo", action="store_true", default=None,
                    help="Suppress inertia echo buy orders when internal model inertia carries a "
-                        "position higher than the raw model target. Default True.")
+                        "position higher than the raw model target. Default True (via lifecycle config).")
     p.add_argument("--no-suppress-inertia-echo",
-                   dest="suppress_inertia_echo", action="store_false", default=True,
+                   dest="suppress_inertia_echo", action="store_false", default=None,
                    help="Disable inertia echo buy suppression, allowing model inertia to force BUY orders.")
     p.add_argument("--lifecycle-suppress-general-inertia-echo",
                    dest="lifecycle_suppress_general_inertia_echo", action="store_true", default=None,
@@ -837,7 +838,7 @@ def _evaluate_walkforward_fold(ctx: dict, spec: dict) -> tuple:
                         entry_anchor_prices=_warmup_entry_anchor(
                             buffered_universe, full_weights, args,
                         ),
-                        entry_anchor_source=getattr(args, "cost_anchor", "fill"),
+                        entry_anchor_source=getattr(args, "cost_anchor", "reference"),
                     )
                     eval_weights = warmed_weights.reindex(index=eval_index, columns=eval_symbols)
                     seed_row = (
@@ -898,7 +899,7 @@ def _evaluate_walkforward_fold(ctx: dict, spec: dict) -> tuple:
                     ),
                     # (Phase C) `--cost-anchor` arm, threaded unchanged so a fold
                     # is measured exactly like the standard run.
-                    cost_anchor=getattr(args, "cost_anchor", "fill"),
+                    cost_anchor=getattr(args, "cost_anchor", "reference"),
                 )
                 if result["equity_curve"].empty:
                     fold_metrics = _nan_fold_metrics()
@@ -1197,7 +1198,7 @@ def _warmup_entry_anchor(universe, weights, args):
     kernel's own decision-day close") and must not touch the code path it is
     ablating.
     """
-    if getattr(args, "cost_anchor", "fill") != "fill":
+    if getattr(args, "cost_anchor", "reference") != "fill":
         return None
     from common.allocation_backtester import build_entry_anchor_prices
 
@@ -1309,7 +1310,7 @@ def run_standard(
             inertia_meta=getattr(template, "_last_inertia_meta", None),
             # (Phase C) `--cost-anchor`: see `_warmup_entry_anchor`.
             entry_anchor_prices=_warmup_entry_anchor(universe, raw_target_weights, args),
-            entry_anchor_source=getattr(args, "cost_anchor", "fill"),
+            entry_anchor_source=getattr(args, "cost_anchor", "reference"),
         )
         if has_warmup:
             eval_weights = warmed_weights.reindex(index=eval_index, columns=eval_symbols)
@@ -1368,7 +1369,7 @@ def run_standard(
             pl_cfg.enable_market_breadth if pl_cfg is not None else False
         ),
         # (Phase C) `--cost-anchor`: same arm a walkforward fold uses.
-        cost_anchor=getattr(args, "cost_anchor", "fill"),
+        cost_anchor=getattr(args, "cost_anchor", "reference"),
     )
 
     if result["equity_curve"].empty:
@@ -2711,12 +2712,12 @@ def main():
             "requested_start": args.start,
             "requested_end": args.end,
             # (Phase C) The cost-anchor arm these folds were measured under. No
-            # fold result is interpretable without it: `fill` re-bases every
-            # entry's stop ladder on the price actually paid, `reference` is the
-            # ablation arm that keeps the decision-day close (the live default's
-            # defect). Omitted from the per-fold *metric* dicts, so
-            # `walkforward_report.csv` keeps its exact columns (L2.37).
-            "cost_anchor": getattr(args, "cost_anchor", "fill"),
+            # fold result is interpretable without it: `reference` (default
+            # pending CA1) keeps the decision-day close, `fill` re-bases every
+            # entry's stop ladder on the price actually paid. Omitted from the
+            # per-fold *metric* dicts, so `walkforward_report.csv` keeps its
+            # exact columns (L2.37).
+            "cost_anchor": getattr(args, "cost_anchor", "reference"),
             "execution_price": getattr(args, "execution_price", "close"),
             "actual_first_fold_start": folds_df["start_date"].iloc[0],
             "actual_last_fold_end": folds_df["end_date"].iloc[-1],

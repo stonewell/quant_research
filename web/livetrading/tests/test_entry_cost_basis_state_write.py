@@ -468,3 +468,36 @@ def test_resolver_failure_only_warns_and_the_round_still_succeeds(
     # Nothing was written from a resolver that could not answer.
     assert ENTRY_COST_BASIS_FIELD not in state
     assert ENTRY_COST_BASIS_SOURCE_FIELD not in state
+
+
+# --------------------------------------------------------------------------- #
+# 6. High #4: same-day sidecar + Stage-2 full liquidation prunes liquidated lot
+# --------------------------------------------------------------------------- #
+def test_same_day_sidecar_plus_stage2_liquidation_does_not_reinject_liquidated_symbol(
+    workspace, monkeypatch
+):
+    """Morning manual save has 600900.SH, afternoon Stage 2 sells 600900.SH to 0 -> pruned from state."""
+    _strategy_file, strat_key, univ_key = _keys(workspace, _SYMBOLS)
+    _write_sidecar(workspace, strat_key, univ_key, _DAY_ONE, _COSTS, _SHARES)
+
+    post_book = {s: n for s, n in _SHARES.items() if s != "600900.SH"}
+    result, _run_dir, state, summary = _deploy(
+        workspace,
+        monkeypatch,
+        date_str=_DAY_ONE,
+        book=post_book,
+        current=_SHARES,
+        rows=_rows(post_book, current=_SHARES),
+    )
+
+    assert result["status"] == "success", result
+    assert summary["deploy_status"] == "SUCCESS"
+    assert "600900.SH" not in state[ENTRY_COST_BASIS_FIELD]
+    assert state[ENTRY_COST_BASIS_FIELD] == {
+        s: p for s, p in _COSTS.items() if s in post_book
+    }
+    # Next session must also see 600900.SH as closed (not resurrected from Day 1's morning sidecar).
+    resolved_day2 = workspace["storage"].resolve_entry_cost_basis(
+        _DAY_TWO, strategy_key=strat_key, universe_key=univ_key
+    )
+    assert "600900.SH" not in (resolved_day2[ENTRY_PRICES_FIELD] or {})

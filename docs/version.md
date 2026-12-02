@@ -8975,8 +8975,10 @@ lookback 缓冲内，而是**直接落在成交折里**；4 只「短历史」sy
   - 被拦截事件前瞻表现：5d 前瞻收益 +0.52%（胜率 50.7%），10d 前瞻收益 +0.97%（胜率 53.8%），20d 前瞻收益 +1.47%（胜率 52.9%）。
 - **18 折因果 Walkforward 配对检验（Arm B 通用截断 vs Arm A 基线）**：
   - 胜折比：**11 / 18 (61.1%)**；
-  - 配对 t 值：`t = -0.5902`，$\Delta\text{Sharpe} = -0.0036$（1.4836 → 1.4800）；
-  - 全周期 CAGR：20.33% → 20.25%（-0.08%），MaxDD：14.55% → 14.53%（改善 0.02%），Turnover：110.41x → 109.81x（改善 -0.60x）。
+  - 折级配对 t 检验：`t = -0.5902`（未达显著正向门槛）。
+- **全周期表现对比（Arm B 通用截断 vs Arm A 基线，基线与 §70.3 `TV1` 同日 200k 整手口径逐位对齐）**：
+  - 全周期 Sharpe：`1.4836 → 1.4800`（`ΔSharpe = -0.0036`）；
+  - 全周期 CAGR：`20.33% → 20.25%`（`-0.08%`），MaxDD：`14.55% → 14.53%`（改善 `-0.02%`），Turnover：`110.41x → 109.81x`（`-0.60x`）。
 - **Rule 9 最终默认值裁决**：
   - 鉴于全周期夏普有微弱退化（-0.0036），按照预定计划门禁：**通用截断 `suppress_general_inertia_echo` 默认保持 `False`（opt-in）**；
   - **定向作废阻断 `suppress_inertia_echo` 默认开启 `True`**：在离线回测中由于无 `.voided.json` 注入，回测权重与基线**逐位完全一致（Zero Drift）**；在实盘中则精准识别作废买单并 100% 阻断虚假回声追买。
@@ -9379,7 +9381,22 @@ buy/sell 都 `floor`，是**既有刻意分歧**（减仓不留零股）。本�
   `web/livetrading/**`；未 bump `BASE_VERSION` / 任何类 `version`（无策略/模板逻辑或参数
   默认值变化，`AssetLifecycleState` 仅新增默认惰性的可选注解字段）。
 
-## (2026-11-30) Phase B 网页透传：`--use-operator-cost-basis` 勾选框（默认关闭）
+## 77. 2026-11-30 Phase A 网页持仓操作员加权成本（sidecar、状态继承、体检与静态资源防混版，无版本号变更）
+
+- **背景与目标（`d6303d6`）**：为实盘控制台「💼 当前实盘持仓」建立操作员手工维护的**加权成交价**（`entry_prices`，元/股）持久化、跨交易日无界继承、只读健康体检与前端防混版机制。Phase A 严守**纯留痕与只读对账契约**——不参与任何信号、权重、股数或止损/离场决策，且保持 `holdings.json` 原有 `{symbol: shares}` 纯股数结构逐字节不变。
+- **核心交付范围**：
+  - **存储与跨日继承（`web/livetrading/storage.py`、`models.py`、`server.py`）**：
+    - 手工保存持仓（`POST /api/holdings`）将操作员录入的正有限加权成本写入同目录边车 `operator_holdings.json`（含 `entry_prices`、`entry_prices_source="operator_fill"`、`entry_prices_semantics="operator_weighted_cost"`、`entry_prices_input_at`；非法/非有限值返回 HTTP 422 且不落盘）；部署路径（指定 `run_dir`）绝不写该边车；
+    - 统一解析入口 `StorageManager.resolve_entry_cost_basis` 建立三级读取优先级：本交易日手工边车（`operator_fill`）→ 上一轮 `account_state.entry_cost_basis` 状态链无界继承（`prior_state`，遵循「操作员未改则成本不变」）→ 有界 5 会话边车回溯兜底（`sidecar_backfill`）；全清仓标的自动剔除、重新开仓标的在未录入新成本前单独披露引擎参考价（`entry_price_approx=true` + `entry_price_reference`，绝不混入 `entry_prices`）。
+  - **Stage-2 状态写回与 D6' 只读健康体检（`web/livetrading/execution_service.py`）**：
+    - Stage 2 子进程运行前后将解析后的成本基准及来源标签写回 `account_state.json`（`entry_cost_basis` / `entry_cost_basis_source` / `entry_cost_basis_source_date`），绝不覆盖引擎滚动 `entry_prices`；
+    - 在 `summary.json` 按需附加四项只读对账块：`entry_cost_basis_mismatch`（操作员成本与票面参考价差异，含当轮清仓离场标的）、`cost_basis_outlier`（偏离最新收盘 >40%）、`cost_basis_stale`（录入日早于最近成交日）与 `entry_basis_reset`（参考基准切换记录）。
+  - **前端面板缓存与静态资源防混版（`web/livetrading/static/index.html`、`static/js/app.js`、`server.py`）**：
+    - 持仓表新增「加权成交价」列，`state.entryPrices` 内存缓存贯穿首屏加载、历史归档切换与调仓后计划刷新（`refreshHoldingsAfterDeploy` / `syncEntryPricesForPanel`），并附列表头列数自检告警；
+    - `index.html` 对 `style.css`、`cash_resolve.js`、`app.js` 挂载 `?v=` 构建戳，中间件对 `/` 与 `/static/index.html` 强制返回 `Cache-Control: no-store`，根治新 JS 配旧 HTML 表头的列错位问题。
+- **测试与版本轴**：新增 `web/livetrading/tests/{test_holdings_entry_prices.py, test_holdings_entry_prices_ui_contract.py, test_entry_cost_basis_inheritance.py, test_entry_cost_basis_state_write.py, test_cost_basis_health_checks.py, test_static_asset_cache_control.py}` 全部 100% 离线通过；未改动任何策略/模板类，零 `BASE_VERSION` / `version` 变更。
+
+## 78. 2026-11-30 Phase B 网页透传：`--use-operator-cost-basis` 勾选框（默认关闭，无版本号变更）
 
 - **改动范围**：`web/livetrading/models.py`（`RunDeployRequest.use_operator_cost_basis`
   默认 `False`）、`web/livetrading/server.py`（`/api/run-deploy` 显式转发该关键字）、
@@ -9402,9 +9419,9 @@ buy/sell 都 `floor`，是**既有刻意分歧**（减仓不留零股）。本�
   模型默认 False、省略字段 → argv 不含参数、显式 true → argv 恰多一个末尾 token、
   服务层默认 Off、kill-switch 环境传递、前端 checkbox 不预勾选 + 元素缺失兜底 false。
 - **未改动**：`scripts/**`（`--use-operator-cost-basis` 已存在，本任务只做透传）、
-  `common/**`、`web/livetrading/storage.py`；未 bump 版本、未 commit。
+  `common/**`、`web/livetrading/storage.py`；未 bump 版本。
 
-## (2026-11-30) D9c：组合级去杠杆对「锁定期持仓」的单轮削减上限（默认 OFF）
+## 79. 2026-11-30 D9c：组合级去杠杆对「锁定期持仓」的单轮削减上限（默认 OFF，无版本号变更）
 
 - **背景**：11-30 那轮 `.../2026-11-30/145159/` 的 `300394.SZ` 处于 `HELD_GESTATION`、
   `held_bars=1`、`holding_lock.locked=true`（`min_holding_bars=2` 未满），inertia delta
@@ -9441,9 +9458,11 @@ buy/sell 都 `floor`，是**既有刻意分歧**（减仓不留零股）。本�
   kill-switch 覆盖、300394 等价算术 4.07pp/1.63pp、非 locked 不受限（纯函数+集成）、
   强平/force-exit 不受限、延后权益反映在现金腿且交付权重和=1、判别力探针）。
 - **未改动**：`common/**`（含 `position_policy.py` / `position_lifecycle.py`）、
-  `web/livetrading/**`、回测器与任何策略类；未 bump `BASE_VERSION` / 类 `version`；未 commit。
+  `web/livetrading/**`、回测器与任何策略类；未 bump `BASE_VERSION` / 类 `version`。
 
-## (2026-11-30) Phase C 回测侧成本锚：`--cost-anchor {fill,reference}`（默认 `fill`，无版本号变更）
+## 80. 2026-11-30 Phase C 回测侧成本锚：`--cost-anchor {fill,reference}`（初版默认 `fill`，2026-12-01 回退默认 `reference` 待 `CA1`，无版本号变更）
+
+> **（2026-12-01 默认值回退注记，详见 §81）**：为严格遵守 AGENTS Rule 9（未完成 18 折正价值消融前不得改动默认路径）与 Rule 11（回测与实盘默认路径同源对齐），`run_allocation_backtest` 与 `backtester/run_backtest.py --cost-anchor` 的默认值已于 **2026-12-01** 由 `"fill"` 回退为 **`"reference"`**（与实盘 `--use-operator-cost-basis` 默认 OFF 对齐），待 `docs/development_plan.md §2.39 CA1` 完成 18 折消融后双端统一裁决。下文保留 2026-11-30 初版接线与探针记录供对照。
 
 - **背景（与 §76 互补的另一半）**：§76 修的是实盘侧——把 live 的 `entry_price` 从「决策日
   参考价」换到「操作员真实加权成本」（`--use-operator-cost-basis`，默认 OFF）。但当时
@@ -9455,7 +9474,7 @@ buy/sell 都 `floor`，是**既有刻意分歧**（减仓不留零股）。本�
   一个隔夜跳空，止损就被量在**从未支付过的价格**上。没有可切换的锚，Rule 9 消融也无从做起。
 - **改动（`common/allocation_backtester.py`）**：
   - 新增 `COST_ANCHOR_MODES = ("fill", "reference")` 与 `run_allocation_backtest(cost_anchor=...)`
-    （**默认 `fill`**）；非法取值 `raise ValueError`。
+    （初版默认 `fill`，2026-12-01 回退为默认 `reference`）；非法取值 `raise ValueError`。
   - 把 B3.1 的「执行价规划」原样抽成 `_build_execution_price_plan()`，并把调用点上移到
     生命周期块之前——锚与台账必须从**同一张**执行价矩阵推导，不允许第二份手写推导。
   - 新增 `_entry_anchor_matrix()`（唯一的「信号日 → 成交日」平移实现）与公开
@@ -9471,15 +9490,14 @@ buy/sell 都 `floor`，是**既有刻意分歧**（减仓不留零股）。本�
   创造或压制任何信号。每条 BUY 记录追加 `entry_anchor_price` / `entry_anchor_source`
   （`fill` 或 `reference`，含无成交日时的诚实回落标注）。
 - **改动（`backtester/run_backtest.py`）**：新增 CLI `--cost-anchor {fill,reference}`
-  （`default="fill"`）；贯穿 4 处 `run_allocation_backtest` 与 2 处 walkforward/standard
+  （初版 `default="fill"`，2026-12-01 回退为 `default="reference"`）；贯穿 2 处启用生命周期的 `run_allocation_backtest` 与 2 处 walkforward/standard
   预热 `simulate_position_lifecycle`（`_warmup_entry_anchor`，否则预热 fold 与标准运行会
   用不同的锚量止损）；`walkforward_summary.json` 写入 `cost_anchor` + `execution_price`；
   `lifecycle_records.csv` / `walkforward_lifecycle_records.csv` 末列追加
   `entry_anchor_price` / `entry_anchor_source`（既有列位置不变）。
-- **臂的语义（必须记住）**：`fill` = 真值（该笔委托**实际成交**的价格：`close` 模式即信号
+- **臂的语义（必须记住）**：`fill` = 成交价成本锚（该笔委托**实际成交**的价格：`close` 模式即信号
   日收盘价；`next_*` 模式即次日执行价，也就是队列成交的那根 bar）；`reference` =
-  **仅用于消融**，保留决策日收盘价，故意复现 live 默认（`account_state.entry_prices`）的
-  缺陷。`reference` **不得成为默认**。
+  决策日收盘参考锚，与当前 live 默认（未开 `--use-operator-cost-basis` 时的 `account_state.entry_prices`）同源对齐（2026-12-01 起双端默认均保持 `reference` / OFF，待 `CA1` 裁决）。
 - **重要事实：`close` 模式下两臂按构造完全相同**（锚 == 成交价 == 决策日收盘价），因此该
   模式下的 Rule 10 实验**没有判别力**，零差异只能判「实验无效」，绝不能写成「无害」。
   消融必须在 `--execution-price next_open`（或 `next_vwap`）下做。
@@ -9488,7 +9506,7 @@ buy/sell 都 `floor`，是**既有刻意分歧**（减仓不留零股）。本�
   lifecycle_records 的 sha256 前缀一致）。`fill` 在 `close` 下同样逐字节相同（证明接线性与
   惰性），在 `next_open` 下随之改变：
 
-  | 指标（`next_open`） | HEAD / `reference` | `fill`（新默认） | 说明 |
+  | 指标（`next_open`） | HEAD / `reference` | `fill`（成交锚臂） | 说明 |
   |---|---|---|---|
   | 首次开仓锚 | 94.4486（决策日收盘） | 89.4466（次日开盘，实际成交价） | 语义修正 |
   | 硬止损次数 | 1 | 0 | 参考锚把「+6% 的浮盈仓」当成 -15% 强平 |
@@ -9532,15 +9550,38 @@ buy/sell 都 `floor`，是**既有刻意分歧**（减仓不留零股）。本�
   其原定成交 bar。每笔实际成交价仍在 `rebalance_report["price"]`，可与锚对账；成交撮合本身
   未改动。做不到「回填实际成交价」是刻意的：那需要先跑台账再回溯改状态机，属于按结果
   反推的 look-ahead，且会破坏单遍因果模拟。
-- **Rule 9 义务**：本开关默认就是真值臂（`fill`），未把任何策略参数/信号改为默认 ON；
-  `reference` 仅为消融臂。上面两张表即为该消融的量化结果。
+- **Rule 9 与回退说明**：2026-12-01 起默认已回退为 `reference`（与 HEAD 逐字节一致），显式传 `--cost-anchor fill` 开启成交价成本锚臂参与 `CA1` 消融。
 - **回归证据**：`backtester/tests` 130 → 137 passed；`pipeline/tests` 1825 passed / 1 skipped
-  （不变）；`common/tests` 1694 passed / 1 failed（该失败 `test_l2_15_5m_symbol_sync_does_not_
-  assert_intraday_earliest_known` 在改前 HEAD 上同样失败，属既有问题，与本次无关）。
-- **回退方式**：`--cost-anchor reference` 即回到改前行为（已用 sha256 证明逐字节一致）；
-  代码层回退则删除本节的 CLI 参数、`COST_ANCHOR_MODES` / `_entry_anchor_matrix` /
-  `build_entry_anchor_prices`、`cost_anchor` 关键字与 `simulate_position_lifecycle` 的两个
-  新关键字即可（默认路径 `cost_anchor="fill"`，故需同时恢复默认）。
+  （不变）；`common/tests` 既有 `test_l2_15_5m_symbol_sync_does_not_assert_intraday_earliest_known`
+  夹具属性缺失问题已于 §81 一并修复。
 - **未改动**：`scripts/**`（live 侧 §76 已定稿）、`web/livetrading/**`、
-  `common/position_policy.py`、任何策略类/模板；**未 bump** `BASE_VERSION` 或任何类
-  `version`；未 commit。
+  `common/position_policy.py`、任何策略类/模板；本节未 bump `BASE_VERSION` 或任何类 `version`。
+
+## 81. 2026-12-01 跨周五变更全面审查修复（High×7 / Med×12 / Low×8 + 既有单测修复；BaseBlend BASE_VERSION 2.6.0 → 2.6.1）
+
+- **修改日期**：2026-12-01
+- **涉及模块与版本轴变更（AGENTS Rule 7）**：
+  - **`BaseBlendAllocationStrategy`（`pipeline/research/blend/blend_base.py`）**：`BASE_VERSION` **`2.6.0` → `2.6.1`**（收紧侧通道 `_last_inertia_meta[sym]["tenure_locked"]` 判定，要求同时满足 `is_sell_candidate`，与 `AssetPolicy.inertia_step` 行为严格一致；稀疏目标权重矩阵 `sparse_weights` 逐位零变动）；
+  - **各具体策略类 `version`**：全部保持不变（如 `ChanFourStateBlendStrategy.version = "1.8.0"`）；
+  - **策略导出与配置铁律核验**：重跑 `pipeline/.venv/bin/python pipeline/research_strategy/run_research_strategy.py --dump-strategies` 刷新全部 59 份 `strategy_dumps/*.json`；验证 `git diff -- pipeline/research_strategy/strategies_config.json` 为空，且 `chan_four_state_blend_strategy.json` 严格保持 `"base_version": "2.6.1"`、`"strategy_version": "1.8.0"`、`"blend_weighting_mode": "regime_ic_ir_hybrid"`；同步更新 `common/tests/test_strategy_versioning.py`、`pipeline/research_strategy/tests/test_blend_strategy_versioning.py` 与 `pipeline/research_strategy/tests/test_blend_policy_kernel.py`。
+- **Workstream A（核心回测 / 生命周期 / 盘前预检 / Blend 侧通道 / 既有单测修复）**：
+  1. **Phase C 默认值回退对齐（Rule 9 & Rule 11，High #1）**：将 `common/allocation_backtester.py::run_allocation_backtest` 与 `backtester/run_backtest.py` CLI `--cost-anchor`（及全部 `getattr` 兜底）默认值由 `"fill"` 回退为 **`"reference"`**，消除 `next_open` 路径在 `CA1` 消融前的默认行为漂移，并恢复与实盘 `--use-operator-cost-basis`（默认 OFF）的严格默认对齐；同时修复 `_build_execution_price_plan` `next_vwap` 分支按 `symbols` 遍历（过滤未知标的多余列）及 `build_entry_anchor_prices` 索引求交与重索引（修复 warmup 切片全 `NaN` 回落隐患）。
+  2. **生命周期换锚峰值与溯源修复（`common/position_lifecycle.py`，High #2 & High #5）**：开仓 `BUY` 换锚至 `_cand` 时，仅当 `_cand < st.peak_price`（跳空低开）才同步下调 `st.peak_price = _cand`，跳空高开绝不凭空抬高 `peak_price`（避免虚假浮亏提前触发跟踪止损）；非持仓态自动清理 `entry_cost_basis_*` / `peak_below_cost` 残留标记，且当 `peak_price >= entry_price` 时自动清除 `peak_below_cost`；同步 `dec.detail_reason["state_after"]` 的 `entry_price`/`peak_price`，并为加仓 `BUY` 记录真实的母仓 `entry_anchor_price` 与 `active_anchor_source`。
+  3. **策略/预检、CLI 细节与既有日内单测修复（`common/position_policy.py`、`scripts/live_preflight.py`、`backtester/run_backtest.py`、`blend_base.py`、`test_intraday_features.py`，Med #1, Med #2, Low #3–#8 + 既有单测）**：修复 `resolve_inertia_echo_target` 中 `or 1.0` 吞掉合法 `deleverage_scale=0.0`（熔断清零）的缺陷，并补充 Branch 1（作废定向还原至 `eff_pre`）与 Branch 2（普遍钳制 `max(cur, eff_pre)`）设计不对称性注释；修复 `collect_recent_voided_buy_symbols` 的 `max_lookback_dates <= 0` 边界、仅对含有效工单/作废标记的交易日计入回溯窗口、时间戳子目录与扁平日期目录并存时的漏扫、`"4400.0"` 浮点股数解析与 `snapshot_run_status` 状态优先级；将 `run_backtest.py --suppress-inertia-echo` 默认值改为 `None` 以尊重策略 JSON 配置；补齐 `common/tests/test_intraday_features.py` 中 `_FakeSyncProvider` 缺失的 `keep_logged_in = True` 与 `adjustflag = "3"`。
+- **Workstream B（实盘 CLI `scripts/run_live_strategy.py` 修复）**：
+  1. **High #3 & Med #5（浮亏成本价峰值防抬升与持仓门控）**：移除 hydration/cold-start 前对 `entry_prices` 的提前覆写，保留参考价参与 `peak_price` 初始化（并对零成本水合持仓先置 `state.peak_price = max(state.peak_price, float(price))`），再按持仓态门控 `annotate_lifecycle_state_with_cost_basis`；以 `_cost_basis_reanchored` / `_cost_basis_peak_below_cost` 驱动 `detail_reason["cost_basis_anchor"]`，并在幻影持仓对账分支清理残留标志。
+  2. **High #4-CLI（OFF 运行态裁剪与空字典防复活）**：`resolve_operator_cost_basis` 识别显式空字典 `{}`（`has_today_key`）不再回退复活 `prior_basis`；`--use-operator-cost-basis` OFF 时亦按 `post_holdings` 裁剪 `account_state["entry_cost_basis"]` 并在置空时清理来源字段。
+  3. **High #6 & Med #6（锁仓去杠杆零手数降级与 A 股门控）**：`cash_proxy` 补初始化 `asset_market="cash"`；`--deleverage-locked-max-cut` 与 `holding_lock.overridden` 门控 `asset_market == "china"`；`_deleverage_capped and lot_sell_shares == 0` 时由虚假 `SELL` 降级为 `HOLD_FILTERED`（`BlockingReason.TENURE_LOCKED`、零 `applied_delta_weight`、`lot_floored_to_zero=True`）；`vol_force_report` 与 `vol_overlay` 记录 `deleverage_locked_deferred_equity_sum`。
+  4. **High #7 & Low #1（跨市场涨跌停分类与时区索引修复）**：新增 `BSE_PRICE_LIMIT_PCT = 0.30`，`classify_price_limit_pct` 返回 `Optional[float]`（美港股 `None`、北交所 `0.30`、科创/创业/科创板 ETF `688/689/300/301/588` 为 `0.20`、A 股 ST `0.05`、主板 `0.10`）；`evaluate_fill_deviation` 对 `None`（美港股）封顶 `HIGH` 且不误降级 `vol_overlay_*_ok`，`format_fill_deviation_lines` 输出 `limit N/A`；`resolve_next_open_prices::_take` 通过 `tz_localize(None).normalize()` 修复带时区索引比较。
+  5. **Med #7（近端取整买单与 Stage-1 波动率上限防护）**：新增 `guard_nearest_buy_lots_against_vol_ceiling`，仅在 `--lot-round-nearest` 且 `vol_overlay.binding` 为真时将向上凑整的买单回退至 `floor`（防止突破 `capped_equity_sum`），并将归零标的状态还原为 `FLAT`。
+- **Workstream C（Web 实盘工作站 `web/livetrading` 与台账文档修复）**：
+  1. **原子落盘、显式清空成本与跨日账本交集（`web/livetrading/storage.py`，High #4-Web & Med #9）**：`_save_json` 升级为同目录临时文件 + `fsync` + `os.replace` 原子替换；手工 `save_holdings` 先写 `operator_holdings.json` 再写 `holdings.json`，并对显式清空（`entry_prices: {}`）写入 `entry_prices_cleared: true` 阻断同日与跨日复活；`_session_book_symbols` 改为仅读取当期本地账本（区分目录缺失 `None` 与确认空仓 `set()`、对比 `post_holdings.meta.json` 与手工边车先后顺序、过滤零股与现金代理）；`resolve_entry_cost_basis` 对跨越的每一个中间交易日做持仓交集，彻底杜绝多日空档期内「清仓再买回」误继承旧批次成本。
+  2. **盘后状态裁剪与体检口径修正（`web/livetrading/execution_service.py`、`server.py`、`index.html`、`app.js`，Med #8, #10–#12 & Low #2）**：Stage 2 子进程结束后按 `post_holdings` 正持仓股数过滤写回 `account_state.json` 的 `entry_cost_basis`（防止早盘手工边车把当日清仓标的重新塞回状态），同时向 `_entry_cost_basis_mismatch` 传入盘前 `operator_entry_cost_basis` 保全离场标的对账；`_ticket_order_symbols` 与 `_last_trade_dates_from_ticket` 过滤 0 股未成交行；Day 2+ 继承成本以 `entry_prices_source_date` 兜底参与 `cost_basis_stale` 检测，且 `entry_basis_reset` 如实记录 `prior_state` 来源；`GET /api/holdings` 在 `entry_prices` 为空时亦正常披露 `entry_price_approx` / `entry_price_reference`；静态中间件对所有 `.html` 强制 `no-store`、无 `?v=` 的 `/static/*` 返回 `no-cache`，并将 `index.html` 构建戳升级至 `?v=20261201b`、移除未勾选默认复选框上的「（推荐）」字样；`app.js` 拆分 `entryPricesDirty` 与 `holdingsEdited` 并在三大调仓入口前增加未保存加权成本二次确认拦截。
+- **离线验证结果（100% 离线，`-p no:cacheprovider`）**：
+  - **各工作流专项验证**：Workstream A 9 文件专项 **502 passed, 0 failed**（+ `test_intraday_features.py` 目标用例 **1 passed**）；Workstream B 6 文件专项 **172 passed, 0 failed**；Workstream C 8 文件专项 **103 passed, 0 failed**。
+  - **五大测试套件全量离线回归（合计 4,882 passed, 0 failed, 3 skipped, 1 xfailed）**：
+    - `common/tests`：**1,696 passed, 1 skipped, 0 failed**（含 `test_l2_15_5m_symbol_sync_does_not_assert_intraday_earliest_known` 通过）；
+    - `backtester/tests`：**142 passed, 0 failed**；
+    - `web/livetrading/tests`：**551 passed, 1 skipped, 0 failed**；
+    - `pipeline/research_strategy/tests`：**655 passed, 1 xfailed, 0 failed**；
+    - `pipeline/tests`：**1,838 passed, 1 skipped, 0 failed**。

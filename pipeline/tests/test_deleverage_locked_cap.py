@@ -241,6 +241,13 @@ def test_flag_caps_locked_trim_and_records_deferral(tmp_path, patched_weights, m
     # The existing D9b annotation is preserved untouched.
     assert capped[_SYM]["detail_reason"]["holding_lock"]["overridden"] is True
     assert capped[_SYM]["detail_reason"]["holding_lock"]["override_reason"] == "portfolio_deleverage"
+    # High #6: sub-lot capped trim (0 lots) downgrades phantom SELL -> HOLD_FILTERED.
+    assert capped[_SYM]["action"] == "HOLD_FILTERED"
+    assert capped[_SYM]["shares"] == 0
+    assert capped[_SYM]["blocking_reason"] == "TENURE_LOCKED"
+    assert block["applied_delta_weight"] == pytest.approx(0.0)
+    assert block["lot_floored_to_zero"] is True
+    assert not any(r["action"] == "SELL" and r["shares"] == 0 for r in capped.values())
     # The trimmed weight is the cap-space target, and it sits ABOVE the full-cut target.
     assert capped[_SYM]["target_weight"] == pytest.approx(default[_SYM]["current_weight"] - abs(block["applied_delta_weight"]), abs=1e-6)
     assert capped[_SYM]["target_weight"] > default[_SYM]["target_weight"]
@@ -328,6 +335,8 @@ def test_vol_ceiling_force_exit_still_flattens_locked_position():
     assert row["target_shares"] == 0
     # The force-exit row-pass is a DIFFERENT path; the cap never constrains it.
     assert row["detail_reason"]["vol_ceiling_force_exit"]["shares"] == 183
+    # Med #6: deferred locked equity is recorded on the vol-ceiling report when > 0.
+    assert report["deleverage_locked_deferred_equity_sum"] == pytest.approx(0.0163)
 
 
 # --------------------------------------------------------------------------- #
@@ -382,3 +391,91 @@ def test_probe_default_minus_100_flag_sells_less(tmp_path, patched_weights, monk
     assert capped[_SYM]["delta_shares"] == 0
     assert capped[_SYM]["target_shares"] == capped[_SYM]["current_shares"]
     assert capped[_SYM]["detail_reason"]["deleverage_locked_cap"]["deferred_weight"] > 0
+
+
+# --------------------------------------------------------------------------- #
+# 8. Multi-lot real SELL (>= 100 shares) & Non-China market gating
+# --------------------------------------------------------------------------- #
+def test_higher_nav_multi_lot_capped_trim_stays_sell_with_100_shares(
+    tmp_path, patched_weights, monkeypatch
+):
+    """When NAV is large enough that `lot_sell_shares >= 100` (e.g. 400k RMB -> ~183 raw
+    capped shares -> 100 shares sold), `action` stays `'SELL'`, `shares == 100`, and
+    `lot_floored_to_zero` is NOT set.
+    """
+    monkeypatch.delenv(_KILL, raising=False)
+    capped = _rows(
+        _run(
+            tmp_path,
+            patched_weights,
+            extra=["--deleverage-locked-max-cut", "0.25"],
+            portfolio_value="400000",
+            tag="cap_400k",
+        )
+    )
+    row = capped[_SYM]
+    block = row["detail_reason"]["deleverage_locked_cap"]
+    assert row["action"] == "SELL"
+    assert row["shares"] == 100
+    assert row["delta_shares"] == -100
+    assert not block.get("lot_floored_to_zero")
+    assert block["applied_delta_weight"] < 0.0
+
+
+def test_non_china_symbols_are_not_capped_and_holding_lock_overridden_not_set(
+    tmp_path, patched_weights, monkeypatch
+):
+    """Med #6: `--deleverage-locked-max-cut` and `holding_lock.overridden` are scoped
+    to China T+1 / minimum-holding markets (`asset_market == 'china'`); US (`AAPL`) and
+    HK (`00700.HK`) symbols are not capped and do not set `holding_lock.overridden`.
+    """
+    from scripts.run_live_strategy import main as live_main
+
+    monkeypatch.delenv(_KILL, raising=False)
+    for non_cn in ("AAPL", "00700.HK"):
+        sub_dir = tmp_path / non_cn.replace(".", "_")
+        sub_dir.mkdir(parents=True, exist_ok=True)
+        univ_file = _write_universe(sub_dir, [non_cn, _CASH])
+        holdings_file = _write_json(sub_dir, "holdings.json", {non_cn: 0.1628, _CASH: 0.8372})
+        state_file = _write_json(sub_dir, "account_state.json", _account_state({non_cn: 0}))
+        patched_weights({non_cn: 0.1628, _CASH: 0.8372})
+
+        out_def = sub_dir / "def"
+        out_cap = sub_dir / "cap"
+        live_main(
+            _live_args(
+                sub_dir,
+                univ_file,
+                state_file,
+                extra=["--current-holdings-file", holdings_file, "--min-holding-bars", "2"],
+                portfolio_value="200000",
+                out_dir=out_def,
+            )
+        )
+        # Re-write state_file before second run since `live_main` updates it in place.
+        state_file = _write_json(sub_dir, "account_state.json", _account_state({non_cn: 0}))
+        live_main(
+            _live_args(
+                sub_dir,
+                univ_file,
+                state_file,
+                extra=[
+                    "--current-holdings-file",
+                    holdings_file,
+                    "--min-holding-bars",
+                    "2",
+                    "--deleverage-locked-max-cut",
+                    "0.25",
+                ],
+                portfolio_value="200000",
+                out_dir=out_cap,
+            )
+        )
+        with open(out_def / "live_trading_ticket.json", encoding="utf-8") as f:
+            rows_def = _rows(json.load(f))
+        with open(out_cap / "live_trading_ticket.json", encoding="utf-8") as f:
+            rows_cap = _rows(json.load(f))
+
+        assert "deleverage_locked_cap" not in rows_cap[non_cn]["detail_reason"]
+        assert "overridden" not in rows_cap[non_cn]["detail_reason"]["holding_lock"]
+        assert rows_cap[non_cn]["delta_shares"] == rows_def[non_cn]["delta_shares"]

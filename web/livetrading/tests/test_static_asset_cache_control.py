@@ -39,7 +39,7 @@ from storage import StorageManager  # noqa: E402
 _INDEX_PATH = os.path.join(_WEB_DIR, "static", "index.html")
 
 #: The build stamp the HTML shell must name on all three assets.
-_BUILD = "20261201a"
+_BUILD = "20261201b"
 
 
 @pytest.fixture
@@ -111,6 +111,26 @@ def test_versioned_javascript_keeps_the_long_cache(static_client):
     assert "no-store" not in cache_control
     assert "max-age=31536000" in cache_control
     assert "immutable" in cache_control
+
+
+def test_unversioned_static_asset_revalidates_instead_of_immutable(static_client):
+    """Med #12: an unversioned `/static/*` fetch must get `no-cache`, never `immutable`."""
+    res = static_client.get("/static/js/app.js")
+    assert res.status_code == 200
+    cache_control = res.headers.get("Cache-Control", "")
+    assert cache_control == "no-cache"
+    assert "immutable" not in cache_control
+
+
+def test_html_shell_with_query_or_wildcard_accept_is_still_no_store(static_client):
+    """Med #12: `.html` always gets `no-store` regardless of `?v=` or `Accept: */*`."""
+    res = static_client.get(
+        "/static/index.html",
+        params={"v": _BUILD},
+        headers={"Accept": "*/*"},
+    )
+    assert res.status_code == 200
+    assert res.headers.get("Cache-Control") == "no-store"
 
 
 def test_app_js_warns_on_column_count_mismatch():

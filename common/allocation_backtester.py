@@ -111,17 +111,18 @@ EXECUTION_PRICE_MODES = ("close", "next_open", "next_vwap", "intraday_twap")
 # Task (Phase C, 2026-11-30) `--cost-anchor`: which price a NEW position's
 # lifecycle `entry_price` is anchored on.
 #
-#   `fill`      (DEFAULT, the truth) -- the price the entry order is actually
-#               filled at: `close` mode anchors on the signal bar's close (which
-#               IS the fill price in that mode), a `next_*` mode anchors on the
-#               next session's execution price, i.e. the price the queued order
-#               fills at. This is what `run_live_strategy.py --use-operator-cost-basis`
-#               re-anchors live onto the operator's real weighted cost.
-#   `reference` (ABLATION ONLY) -- the DECISION-DAY close, i.e. the same number
-#               the live default uses (`account_state.entry_prices`). It
-#               deliberately reproduces the live defect so the two anchors can be
-#               compared on one dataset (AGENTS Rule 10); it must never become
-#               the default.
+#   `reference` (DEFAULT pending `CA1` Rule 9 adjudication; AGENTS Rules 9 & 11
+#               parity with live default `--use-operator-cost-basis=False`) --
+#               the DECISION-DAY close, i.e. the same number the live default
+#               uses (`account_state.entry_prices`), keeping pre-Phase-C
+#               backtest behavior unchanged until `CA1` adjudicates empirical
+#               value.
+#   `fill`      (OPT-IN arm for `next_*` execution modes) -- the price the entry
+#               order is actually filled at: `close` mode anchors on the signal
+#               bar's close (which IS the fill price in that mode), a `next_*`
+#               mode anchors on the next session's execution price, i.e. the
+#               price the queued order fills at. This mirrors live's opt-in
+#               `run_live_strategy.py --use-operator-cost-basis`.
 #
 # Both arms are labelled in the artifacts: `run_allocation_backtest` returns
 # `cost_anchor` / `entry_anchor_source`, and every BUY lifecycle record carries
@@ -432,7 +433,11 @@ def _build_execution_price_plan(
         # widening the cache's default columns: the narrower default is what keeps a hit-path read
         # from changing frame shape.
         vwap_cols, vwap_missing = {}, []
-        for sym, df in universe.items():
+        for sym in symbols:
+            df = universe.get(sym)
+            if df is None:
+                vwap_missing.append(sym)
+                continue
             vol = pd.to_numeric(df["Volume"], errors="coerce") if "Volume" in df.columns else None
             vwap_col = pd.to_numeric(df["VWAP"], errors="coerce") if "VWAP" in df.columns else None
             amt_col = pd.to_numeric(df["Amount"], errors="coerce") if "Amount" in df.columns else None
@@ -551,25 +556,23 @@ def build_entry_anchor_prices(
     -- the `fill` arm still runs the same code path in every execution mode.
     """
     cols = list(symbols) if symbols is not None else list(universe.keys())
-    closes = (
-        pd.DataFrame({sym: df["Close"] for sym, df in universe.items()})
-        .reindex(index=index)
-        .reindex(columns=cols)
-    )
+    raw_closes = pd.DataFrame({sym: df["Close"] for sym, df in universe.items() if sym in cols})
+    aligned_idx = raw_closes.index.intersection(index) if not raw_closes.empty else index
+    closes = raw_closes.reindex(index=aligned_idx, columns=cols)
     if execution_price == "close":
-        return closes
+        return closes.reindex(index=index, columns=cols)
     _, _, exec_price_arr = _build_execution_price_plan(
         universe=universe,
-        common_idx=index,
+        common_idx=aligned_idx,
         symbols=cols,
         execution_price=execution_price,
         intraday_data=intraday_data,
     )
     return pd.DataFrame(
         _entry_anchor_matrix(closes.to_numpy(dtype=float), exec_price_arr, True),
-        index=index,
+        index=aligned_idx,
         columns=cols,
-    )
+    ).reindex(index=index, columns=cols)
 
 
 def run_allocation_backtest(
@@ -602,7 +605,7 @@ def run_allocation_backtest(
     lifecycle_config: Optional[Any] = None,
     lifecycle_records: Optional[List[Dict[str, Any]]] = None,
     enable_market_breadth: bool = True,
-    cost_anchor: str = "fill",
+    cost_anchor: str = "reference",
 ) -> dict:
     """
     Simulates portfolio equity curve given daily target weights.
@@ -995,14 +998,15 @@ def run_allocation_backtest(
 
     `cost_anchor` (Phase C, 2026-11-30, one of `COST_ANCHOR_MODES`): which price a
     NEW position's lifecycle `entry_price` is anchored on -- see that constant's
-    block comment. `fill` (DEFAULT) hands `simulate_position_lifecycle` the price
-    the entry order is actually filled at, so the hard-stop / ATR-trailing ladder
-    is measured against what was paid (`close` mode: the signal bar's close, which
-    IS the fill; `next_*` modes: the next session's execution price, i.e. the bar
-    the queue fills on). `reference` is an ABLATION arm only: it leaves the
-    kernel's decision-day close as the anchor, which is exactly the live default's
-    behaviour, so `--cost-anchor reference` on a `next_*` run re-produces today's
-    (pre-Phase-C) numbers bit for bit and the two arms become comparable.
+    block comment. `reference` (DEFAULT pending `CA1` Rule 9 adjudication; parity
+    with live default `--use-operator-cost-basis=False`, AGENTS Rules 9 & 11)
+    leaves the kernel's decision-day close as the anchor, preserving pre-Phase-C
+    numbers bit for bit until `CA1` adjudicates empirical value. `fill` is the
+    opt-in arm for `next_*` execution modes: it hands `simulate_position_lifecycle`
+    the price the entry order is actually filled at, so the hard-stop /
+    ATR-trailing ladder is measured against what was paid (`close` mode: the
+    signal bar's close, which IS the fill; `next_*` modes: the next session's
+    execution price, i.e. the bar the queue fills on).
 
     DISCLOSED APPROXIMATION: the anchor is the price the order WILL fill at, taken
     from the same matrix the ledger fills from -- it is computed before the ledger

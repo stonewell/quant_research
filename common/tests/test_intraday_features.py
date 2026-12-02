@@ -2128,6 +2128,9 @@ def _load_sync_script_module():
 class _FakeSyncProvider:
     """Offline provider double: returns the slice of a synthetic frame inside [start, end]."""
 
+    keep_logged_in = True
+    adjustflag = "3"
+
     def __init__(self, frame: pd.DataFrame, calls=None):
         self.frame = frame
         self.calls = calls if calls is not None else []

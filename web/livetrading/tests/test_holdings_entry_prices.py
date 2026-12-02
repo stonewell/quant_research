@@ -592,3 +592,81 @@ def test_install_entry_cost_basis_without_source_date_keeps_the_old_key_set(temp
     ExecutionService(storage)._install_entry_cost_basis(state_path, {"600519.SH": 10.0})
 
     assert ENTRY_COST_BASIS_SOURCE_DATE_FIELD not in _read_json(state_path)
+
+
+# ---------------------------------------------------------------------------
+# 7. Med #9 & Med #11: explicit `{}` clear + atomic `_save_json`
+# ---------------------------------------------------------------------------
+def test_explicit_empty_entry_prices_marks_cleared_and_blocks_resurrection(
+    client, temp_workspace
+):
+    """Posting `entry_prices: {}` writes `entry_prices_cleared: True` and stops cross-day resurrection."""
+    from storage import ENTRY_PRICES_CLEARED_FIELD
+
+    storage, _ = temp_workspace
+    book = {"600519.SH": 200}
+    # Day 1: operator enters cost and Stage 2 persists it into account_state.
+    res1 = client.post(
+        "/api/holdings",
+        json={
+            "holdings": book,
+            "date": "2026-11-27",
+            "strategy_key": _STRATEGY,
+            "universe_key": _UNIVERSE,
+            "entry_prices": {"600519.SH": 1512.35},
+        },
+    )
+    assert res1.status_code == 200
+    d1_dir = storage.get_run_dir(_STRATEGY, _UNIVERSE, "2026-11-27", prefer_existing=True)
+    storage._save_json(
+        os.path.join(d1_dir, "account_state.json"),
+        {
+            "as_of_date": "2026-11-27",
+            "entry_prices": {"600519.SH": 1500.0},
+            ENTRY_COST_BASIS_FIELD: {"600519.SH": 1512.35},
+            ENTRY_COST_BASIS_SOURCE_FIELD: ENTRY_COST_BASIS_SOURCE_OPERATOR_FILL,
+        },
+    )
+
+    # Day 2: operator explicitly clears all entry prices (`entry_prices: {}`).
+    res2 = client.post(
+        "/api/holdings",
+        json={
+            "holdings": book,
+            "date": _DATE,
+            "strategy_key": _STRATEGY,
+            "universe_key": _UNIVERSE,
+            "entry_prices": {},
+        },
+    )
+    assert res2.status_code == 200
+    sidecar = _read_json(_sidecar_path(storage))
+    assert sidecar.get(ENTRY_PRICES_CLEARED_FIELD) is True
+    assert ENTRY_PRICES_FIELD not in sidecar
+    assert sidecar.get(ENTRY_PRICES_INPUT_AT_FIELD)
+
+    # Same day AND next day must NOT resurrect Day 1's 1512.35!
+    for check_date in (_DATE, "2026-12-01"):
+        got = client.get(
+            f"/api/holdings?date={check_date}&strategy={_STRATEGY}&universe={_UNIVERSE}"
+        ).json()
+        assert ENTRY_PRICES_FIELD not in got, check_date
+
+
+def test_atomic_save_json_preserves_existing_file_on_write_error(temp_workspace, monkeypatch):
+    """Med #9: a mid-write failure in `_save_json` leaves the existing target file intact and cleans `.tmp`."""
+    storage, temp_dir = temp_workspace
+    target = os.path.join(temp_dir, "atomic_target.json")
+    original = {"holdings": {"600519.SH": 200}, "version": 1}
+    storage._save_json(target, original)
+
+    def _fail_dump(*args, **kwargs):
+        raise OSError("simulated disk full during json.dump")
+
+    monkeypatch.setattr(json, "dump", _fail_dump)
+    with pytest.raises(OSError, match="simulated disk full"):
+        storage._save_json(target, {"holdings": {"600519.SH": 999}, "version": 2})
+
+    assert _read_json(target) == original
+    leftover_tmps = [f for f in os.listdir(temp_dir) if f.endswith(".tmp")]
+    assert leftover_tmps == []

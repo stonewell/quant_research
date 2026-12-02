@@ -127,16 +127,53 @@ def test_the_same_gap_is_high_under_the_main_board_10pct():
 
 
 def test_board_classification_by_code_prefix():
-    """ChiNext 30/301 and STAR 688 -> 20%; main board -> 10%; ST unknown -> 10% (no guessing)."""
+    """Market & board classification: US/HK -> None; BSE -> 30%; ChiNext/STAR/STAR-ETF -> 20%; A-share main -> 10%."""
     assert classify_price_limit_pct("300394.SZ") == GROWTH_BOARD_PRICE_LIMIT_PCT
     assert classify_price_limit_pct("301000.SZ") == GROWTH_BOARD_PRICE_LIMIT_PCT
     assert classify_price_limit_pct("688981.SH") == GROWTH_BOARD_PRICE_LIMIT_PCT
+    assert classify_price_limit_pct("689009.SH") == GROWTH_BOARD_PRICE_LIMIT_PCT
+    assert classify_price_limit_pct("588000.SH") == GROWTH_BOARD_PRICE_LIMIT_PCT
+    assert classify_price_limit_pct("430047.BJ") == 0.30
+    assert classify_price_limit_pct("830799.BJ") == 0.30
+    assert classify_price_limit_pct("870299.BJ") == 0.30
+    assert classify_price_limit_pct("920001.BJ") == 0.30
     assert classify_price_limit_pct("600000.SH") == DEFAULT_PRICE_LIMIT_PCT
     assert classify_price_limit_pct("000001.SZ") == DEFAULT_PRICE_LIMIT_PCT
-    assert classify_price_limit_pct("BIL") == DEFAULT_PRICE_LIMIT_PCT
+    assert classify_price_limit_pct("BIL") is None
+    for non_cn in ("AAPL", "SPY", "00700.HK", "3033.HK"):
+        assert classify_price_limit_pct(non_cn) is None
+        assert classify_price_limit_pct(non_cn, is_st=True) is None
     # ST cannot be detected without a status feed: the default band, never a guessed 5%.
     assert classify_price_limit_pct("600000.SH", is_st=None) == DEFAULT_PRICE_LIMIT_PCT
     assert classify_price_limit_pct("600000.SH", is_st=True) == 0.05
+
+
+def test_us_hk_unlimited_large_gap_caps_at_high_and_renders_limit_na():
+    """High #7: A +18% overnight earnings gap on a US/HK symbol (`limit_pct is None`)
+    must report `severity == 'HIGH'` (never A-share board-violation `'ERROR'`), keep
+    `vol_overlay_*_ok` untouched, and render `limit N/A` in `format_fill_deviation_lines`.
+    """
+    block = evaluate_fill_deviation(
+        [_sell_row(symbol="AAPL", price=100.0, shares=10), _sell_row(symbol="00700.HK", price=300.0, shares=100)],
+        as_of="2026-11-27",
+        next_open_by_symbol={"AAPL": 118.0, "00700.HK": 354.0},
+    )
+    assert block["checked"] is True
+    assert block["exceeded"] is True
+    assert fill_deviation_has_error(block) is False
+    assert len(block["rows"]) == 2
+    for row in block["rows"]:
+        assert row["limit_pct"] is None
+        assert row["severity"] == "HIGH"
+
+    payload = {"vol_overlay_delivery_ok": True, "vol_overlay_lifecycle_ok": True}
+    assert degrade_vol_overlay_verdicts_on_fill_error(payload, block) == []
+    assert payload == {"vol_overlay_delivery_ok": True, "vol_overlay_lifecycle_ok": True}
+
+    lines = format_fill_deviation_lines(block)
+    assert len(lines) == 1
+    assert "limit N/A[HIGH]" in lines[0]
+    assert "limit 0%" not in lines[0]
 
 
 def test_severity_brackets_are_fractions_of_the_board_limit():
@@ -292,6 +329,34 @@ def test_missing_cache_is_never_created(tmp_path):
     )
     assert resolved == {}
     assert not cache_dir.exists()
+
+
+def test_resolve_next_open_prices_handles_tz_aware_intraday_indices():
+    """Low #1: Timezone-aware DatetimeIndex (`Asia/Shanghai` & `America/New_York`) with
+    non-midnight `09:30` bars on `as_of_date` and `as_of_date + 1d` must not raise
+    `TypeError` and must exclude the `as_of_date` 09:30 bar, returning the next-day open.
+    """
+    import pandas as pd
+
+    cn_idx = pd.DatetimeIndex(
+        ["2026-11-26 09:30:00", "2026-11-27 09:30:00", "2026-11-30 09:30:00"],
+        tz="Asia/Shanghai",
+    )
+    us_idx = pd.DatetimeIndex(
+        ["2026-11-26 09:30:00", "2026-11-27 09:30:00", "2026-11-30 09:30:00"],
+        tz="America/New_York",
+    )
+    frames = {
+        "600000.SH": pd.DataFrame({"Open": [9.0, 10.0, 10.45], "Close": [9.1, 10.1, 10.5]}, index=cn_idx),
+        "AAPL": pd.DataFrame({"Open": [220.0, 225.0, 231.5], "Close": [221.0, 226.0, 232.0]}, index=us_idx),
+    }
+    resolved = resolve_next_open_prices(
+        ["600000.SH", "AAPL"],
+        as_of_date="2026-11-27",
+        frames=frames,
+        use_cache=False,
+    )
+    assert resolved == {"600000.SH": pytest.approx(10.45), "AAPL": pytest.approx(231.5)}
 
 
 # --------------------------------------------------------------------------- #

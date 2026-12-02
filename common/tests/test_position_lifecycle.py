@@ -2263,3 +2263,84 @@ def test_resolver_threads_enable_market_breadth_and_keeps_it_out_of_the_kernel()
         params={"lifecycle_enable_market_breadth": True}
     )
     assert not hasattr(kernel_cfg, "enable_market_breadth")
+
+
+def test_apply_kernel_state_clears_cost_basis_annotations_on_exit_and_peak_recovery():
+    """Low #6: `_apply_kernel_state` must clear Phase B cost-basis annotations when
+    a position exits (`not state.is_holding()`) and clear `peak_below_cost` once
+    `peak_price >= entry_price` while still holding.
+    """
+    from common.position_lifecycle import _apply_kernel_state
+
+    # 1. Held position with underwater cost basis (`peak_below_cost=True`) rallies
+    #    above cost (`peak_price >= entry_price`): `peak_below_cost` clears while
+    #    cost-basis provenance stays intact on the still-held position.
+    st_held = AssetLifecycleState(
+        symbol="600900.SH",
+        state=PositionState.HELD_ACTIVE,
+        held_bars=3,
+        entry_price=100.0,
+        peak_price=95.0,
+        current_weight=0.10,
+        broker_weight=0.10,
+        entry_cost_basis_applied=True,
+        entry_cost_basis_source="operator_fill",
+        entry_cost_basis_source_date="2026-11-28",
+        peak_below_cost=True,
+    )
+    _apply_kernel_state(
+        st_held,
+        {
+            "state": PositionState.HELD_ACTIVE.value,
+            "held_bars": 4,
+            "entry_price": 100.0,
+            "peak_price": 102.5,
+            "current_weight": 0.10,
+        },
+    )
+    assert st_held.is_holding()
+    assert st_held.peak_below_cost is False
+    assert st_held.entry_cost_basis_applied is True
+    assert st_held.entry_cost_basis_source == "operator_fill"
+    assert st_held.entry_cost_basis_source_date == "2026-11-28"
+    assert "peak_below_cost" not in st_held.to_dict()
+
+    # 2. Full SELL exit into COOLDOWN (or FLAT): all four Phase B annotations clear
+    #    so persisted `to_dict()` does not carry stale cost-basis provenance onto a
+    #    closed position.
+    st_exit = AssetLifecycleState(
+        symbol="600900.SH",
+        state=PositionState.HELD_ACTIVE,
+        held_bars=5,
+        entry_price=100.0,
+        peak_price=94.0,
+        current_weight=0.10,
+        broker_weight=0.10,
+        entry_cost_basis_applied=True,
+        entry_cost_basis_source="prior_state",
+        entry_cost_basis_source_date="2026-11-27",
+        peak_below_cost=True,
+    )
+    _apply_kernel_state(
+        st_exit,
+        {
+            "state": PositionState.COOLDOWN.value,
+            "held_bars": 0,
+            "cooldown_remaining": 5,
+            "entry_price": 0.0,
+            "peak_price": 0.0,
+            "current_weight": 0.0,
+            "last_exit_type": "HARD_STOP",
+            "last_exit_price": 91.0,
+        },
+    )
+    assert not st_exit.is_holding()
+    assert st_exit.entry_cost_basis_applied is False
+    assert st_exit.entry_cost_basis_source is None
+    assert st_exit.entry_cost_basis_source_date is None
+    assert st_exit.peak_below_cost is False
+    dumped = st_exit.to_dict()
+    assert "entry_cost_basis_applied" not in dumped
+    assert "entry_cost_basis_source" not in dumped
+    assert "entry_cost_basis_source_date" not in dumped
+    assert "peak_below_cost" not in dumped

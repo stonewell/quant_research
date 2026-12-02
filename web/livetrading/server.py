@@ -143,9 +143,7 @@ def create_app(storage: Optional[StorageManager] = None) -> FastAPI:
             response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
             response.headers["Pragma"] = "no-cache"
             response.headers["Expires"] = "0"
-        elif path in ("/", "/static/index.html") or (
-            path.endswith(".html") and "text/html" in request.headers.get("accept", "").lower()
-        ):
+        elif path in ("/", "/static/index.html") or path.endswith(".html"):
             # (CACHE, 2026-12-01) The HTML shell must NEVER be cached: it names the exact
             # js/css build via the `?v=` query string, so a stale copy re-points the browser
             # at the previous build.  That mixed pair ("new app.js + old index.html") is what
@@ -154,9 +152,12 @@ def create_app(storage: Optional[StorageManager] = None) -> FastAPI:
             response.headers["Pragma"] = "no-cache"
             response.headers["Expires"] = "0"
         elif path.startswith("/static/"):
-            # Versioned js/css may be cached forever: `?v=<date>` in index.html changes the
-            # URL whenever they change, so a new build is a new cache key.
-            response.headers.setdefault("Cache-Control", "public, max-age=31536000, immutable")
+            # Versioned js/css (`?v=<stamp>`) may be cached forever because a new build is a
+            # new URL; unversioned `/static/*` requests revalidate so they never freeze stale.
+            if request.query_params.get("v"):
+                response.headers.setdefault("Cache-Control", "public, max-age=31536000, immutable")
+            else:
+                response.headers["Cache-Control"] = "no-cache"
         return response
 
     # Attach storage and service to app state for testability and route access
@@ -261,14 +262,17 @@ def create_app(storage: Optional[StorageManager] = None) -> FastAPI:
         )
         entry_prices = resolved.get(ENTRY_PRICES_FIELD)
         entry_prices_source_date = resolved.get(ENTRY_PRICES_SOURCE_DATE_FIELD)
-        if entry_prices and isinstance(book, dict):
+        if isinstance(book, dict) and (
+            entry_prices or resolved.get(ENTRY_PRICE_REFERENCE_FIELD)
+        ):
             book = dict(book)
-            book[ENTRY_PRICES_FIELD] = entry_prices
-            if entry_prices_source_date:
-                book[ENTRY_PRICES_SOURCE_DATE_FIELD] = entry_prices_source_date
-            basis_source = resolved.get(ENTRY_COST_BASIS_SOURCE_FIELD)
-            if basis_source and basis_source != ENTRY_COST_BASIS_SOURCE_OPERATOR_FILL:
-                book[ENTRY_COST_BASIS_SOURCE_FIELD] = basis_source
+            if entry_prices:
+                book[ENTRY_PRICES_FIELD] = entry_prices
+                if entry_prices_source_date:
+                    book[ENTRY_PRICES_SOURCE_DATE_FIELD] = entry_prices_source_date
+                basis_source = resolved.get(ENTRY_COST_BASIS_SOURCE_FIELD)
+                if basis_source and basis_source != ENTRY_COST_BASIS_SOURCE_OPERATOR_FILL:
+                    book[ENTRY_COST_BASIS_SOURCE_FIELD] = basis_source
             # DISCLOSED APPROXIMATION: a position opened in this round has no operator cost,
             # so the panel gets the engine reference price SEPARATELY (never inside
             # `entry_prices`) and can label it instead of pretending it was filled in.

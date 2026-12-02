@@ -715,3 +715,169 @@ def test_opt_out_and_general_echo_opt_in_regressions():
     # Clamped to max(cur_w, eff_pre) = max(0.05, 0.03) = 0.05
     assert res_gen == pytest.approx(0.05)
     assert audit_gen["resolved_target"] == pytest.approx(0.05)
+
+
+# ==============================================================================
+# 7. Preflight Edge Cases, Explicit Zero Deleverage Scale, & Tenure Attribution
+# ==============================================================================
+
+
+def test_collect_recent_voided_buys_share_parsing_status_precedence_and_lookback(tmp_path):
+    """Med #1, Med #2, Low #7 regressions for `collect_recent_voided_buy_symbols`:
+    - `delta_shares=None` falls back to `shares=4400`, and string float `"4400.0"` parses cleanly.
+    - `deploy_status="FAILED"` takes strict precedence over `status="SUCCESS"` / `health_status="SUCCESS"`
+      and does NOT falsely clear a prior voided symbol.
+    - 10 empty or health-only date directories do NOT starve `max_lookback_dates=10`.
+    - A flat `date_dir` ticket/voided marker is still evaluated alongside `<HHMMSS>` subdirs.
+    """
+    session_root = os.path.join(str(tmp_path), _ARCHIVE, _STRAT, _UNIV)
+
+    # 2026-11-01: Flat date_dir voided BUY (`delta_shares=None`, `shares=4400`) alongside
+    # a newer `<HHMMSS>` health-only subdir on the same date!
+    d_void = os.path.join(session_root, "2026-11-01")
+    _write_json(
+        os.path.join(d_void, "live_trading_ticket.json"),
+        {
+            "orders": [
+                {"symbol": "601728.SH", "action": "BUY", "delta_shares": None, "shares": 4400, "target_weight": 0.176},
+                {"symbol": "600584.SH", "action": "BUY", "shares": "4400.0", "target_weight": 0.120},
+            ]
+        },
+    )
+    _write_json(os.path.join(d_void, "live_trading_ticket.voided.json"), {"reason": "operator_void"})
+    # Sibling `<HHMMSS>` subdir on 2026-11-01 (health-only) must not hide flat `date_dir`
+    _write_json(
+        os.path.join(d_void, "093000", "summary.json"),
+        {"date": "2026-11-01", "health_status": "SUCCESS"},
+    )
+
+    # 2026-11-02: Non-voided run with `status="SUCCESS"` & `health_status="SUCCESS"`,
+    # BUT `deploy_status="FAILED"` -> must NOT clear 601728.SH!
+    d_failed = os.path.join(session_root, "2026-11-02", "150000")
+    _write_json(
+        os.path.join(d_failed, "summary.json"),
+        {"date": "2026-11-02", "status": "SUCCESS", "health_status": "SUCCESS", "deploy_status": "FAILED"},
+    )
+    _write_json(
+        os.path.join(d_failed, "live_trading_ticket.json"),
+        {"orders": [{"symbol": "601728.SH", "action": "BUY", "shares": "4400.0"}]},
+    )
+
+    # 2026-11-03 .. 2026-11-12: 10 empty or Stage-1 health-only date directories
+    for day in range(3, 13):
+        dt_str = f"2026-11-{day:02d}"
+        if day % 2 == 0:
+            os.makedirs(os.path.join(session_root, dt_str), exist_ok=True)
+        else:
+            _write_json(
+                os.path.join(session_root, dt_str, "093000", "summary.json"),
+                {"date": dt_str, "health_status": "SUCCESS"},
+            )
+
+    res = collect_recent_voided_buy_symbols(session_root, "2026-11-15", max_lookback_dates=10)
+    assert "601728.SH" in res, "Empty/health-only dirs starved lookback or FAILED deploy cleared symbol"
+    assert res["601728.SH"]["voided_shares"] == 4400
+    assert "600584.SH" in res
+    assert res["600584.SH"]["voided_shares"] == 4400
+
+    # Negative lookback also returns {} cleanly
+    assert collect_recent_voided_buy_symbols(session_root, "2026-11-15", max_lookback_dates=-1) == {}
+
+    # Now add a genuine SUCCESS deploy on 2026-11-13 with float-string shares="1200.0" for 600584.SH:
+    d_ok = os.path.join(session_root, "2026-11-13", "150000")
+    _write_json(os.path.join(d_ok, "summary.json"), {"date": "2026-11-13", "deploy_status": "SUCCESS"})
+    _write_json(
+        os.path.join(d_ok, "live_trading_ticket.json"),
+        {"orders": [{"symbol": "600584.SH", "action": "BUY", "delta_shares": None, "shares": "1200.0"}]},
+    )
+    res_after = collect_recent_voided_buy_symbols(session_root, "2026-11-15", max_lookback_dates=10)
+    assert "600584.SH" not in res_after
+    assert "601728.SH" in res_after
+
+
+def test_resolve_inertia_echo_preserves_explicit_zero_deleverage_scale():
+    """Low #3: `deleverage_scale=0.0` in `inertia_meta` must not coerce to `1.0` via `or 1.0`."""
+    meta = {
+        "inertia_carried": True,
+        "pre_inertia_weight": 0.0,
+        "post_inertia_weight": 0.12,
+        "deleverage_scale": 0.0,
+        "carry_reason": "INERTIA",
+    }
+    resolved, audit = resolve_inertia_echo_target(
+        original_target_weight=0.12,
+        current_weight=0.0,
+        inertia_meta=meta,
+        was_voided_buy=True,
+        suppress_voided_echo=True,
+    )
+    assert resolved == pytest.approx(0.0)
+    assert audit is not None
+    assert audit["deleverage_scale"] == pytest.approx(0.0)
+
+
+def test_blend_base_micro_trim_inside_min_holding_bars_is_inertia_not_tenure_locked():
+    """Low #5 (`BASE_VERSION 2.6.1`): A sub-band micro-trim (`|pre_w - prev_w| < sell_thresh`)
+    during `held_bars < min_holding_bars` is carried by the INERTIA band, NOT by tenure lock,
+    so `_last_inertia_meta` must label it `carry_reason='INERTIA'` (`tenure_locked=False`),
+    while a genuine sell candidate (`pre_w == 0.0` or `diff <= -sell_thresh`) inside
+    `min_holding_bars` is labelled `carry_reason='TENURE_LOCKED'` (`tenure_locked=True`).
+    """
+
+    class _MicroTrimVsFullExitSub(AllocationTemplate):
+        def __init__(self):
+            super().__init__(name="micro_vs_exit", param_grid={}, factor_tags=["relative_momentum"])
+
+        def generate_weights(self, universe: Dict[str, pd.DataFrame], params: Optional[Dict[str, Any]] = None) -> pd.DataFrame:
+            dates = next(iter(universe.values())).index
+            df = pd.DataFrame(0.0, index=dates, columns=["SYM_MICRO", "SYM_EXIT", "BIL"])
+            # Bar 0: establish confirmed positions (`min_entry_bars=1`, below `max_single_position=0.20`)
+            df.iloc[0] = {"SYM_MICRO": 0.18, "SYM_EXIT": 0.18, "BIL": 0.64}
+            # Bar 1 (`new_age == 1 < min_holding_bars=5`):
+            #   - SYM_MICRO trims by -0.02 (0.18 -> 0.16, inside 0.10 inertia band -> NOT a sell candidate)
+            #   - SYM_EXIT drops to 0.0 (full exit -> IS a sell candidate, blocked by tenure lock)
+            df.iloc[1] = {"SYM_MICRO": 0.16, "SYM_EXIT": 0.0, "BIL": 0.84}
+            for i in range(2, len(dates)):
+                df.iloc[i] = df.iloc[1]
+            return df
+
+    class _MicroTrimBlend(GenericBlendStrategy):
+        def get_sub_strategies(self, universe, params=None):
+            return {"sub": _MicroTrimVsFullExitSub()}
+
+        def get_sub_strategy_weights(self, params=None):
+            return {"sub": 1.0}
+
+    dates = pd.bdate_range("2024-01-01", periods=6)
+    universe = {
+        "SYM_MICRO": make_ohlcv_from_closes([100.0] * 6),
+        "SYM_EXIT": make_ohlcv_from_closes([100.0] * 6),
+        "BIL": make_ohlcv_from_closes([100.0] * 6),
+    }
+    for df in universe.values():
+        df.index = dates
+
+    strat = _MicroTrimBlend()
+    params = {
+        "cash_proxy": "BIL",
+        "blend_adaptive_inertia": False,
+        "blend_min_weight_change": 0.10,
+        "blend_entry_threshold": 0.05,
+        "blend_min_entry_bars": 1,
+        "blend_min_holding_bars": 5,
+        "blend_enable_vol_targeting": False,
+        "blend_dynamic_cash_deployment": False,
+        "blend_weighting_mode": "static",
+    }
+    strat.generate_weights(universe, params=params)
+    bar1_meta = strat._last_inertia_meta[pd.Timestamp(dates[1])]
+
+    assert "SYM_MICRO" in bar1_meta
+    assert bar1_meta["SYM_MICRO"]["inertia_carried"] is True
+    assert bar1_meta["SYM_MICRO"]["tenure_locked"] is False
+    assert bar1_meta["SYM_MICRO"]["carry_reason"] == "INERTIA"
+
+    assert "SYM_EXIT" in bar1_meta
+    assert bar1_meta["SYM_EXIT"]["inertia_carried"] is True
+    assert bar1_meta["SYM_EXIT"]["tenure_locked"] is True
+    assert bar1_meta["SYM_EXIT"]["carry_reason"] == "TENURE_LOCKED"

@@ -319,3 +319,59 @@ def test_bundle_and_previous_run_repaints_pass_the_cached_costs():
         "a two-argument repaint of the panel book survives; it blanks the 加权成交价 column "
         f"({_APP_JS_PATH})"
     )
+
+
+# ---------------------------------------------------------------------------
+# (e) Med #11: entry-price edits set `entryPricesDirty` (not `holdingsEdited`),
+#     `saveHoldings` syncs cache/clears dirty, and deploys guard unsaved costs
+# ---------------------------------------------------------------------------
+def test_entry_price_input_marks_entry_prices_dirty_without_flipping_holdings_edited():
+    source = _read_app_js()
+    state_start = source.find("const state = {")
+    state_block = source[state_start : source.find("\n    };", state_start)]
+    assert "entryPricesDirty: false" in state_block
+
+    listener_idx = source.find('classList.contains("holding-entry-price")')
+    assert listener_idx != -1, "delegated listener must distinguish `.holding-entry-price` inputs"
+    listener_window = source[listener_idx : listener_idx + 260]
+    assert "state.entryPricesDirty = true;" in listener_window
+    assert "return;" in listener_window
+    assert listener_window.index("state.entryPricesDirty = true;") < listener_window.index(
+        "return;"
+    )
+
+
+def test_save_holdings_syncs_entry_prices_cache_and_supports_explicit_clear():
+    source = _read_app_js()
+    save_body = _function_body(source, "async function saveHoldings()")
+    assert "clearedEntryPrices" in save_body
+    assert "entry_prices: {}" in save_body
+    ok_at = save_body.rfind("if (!res.ok)")
+    assert ok_at != -1
+    after_ok = save_body[ok_at:]
+    assert "state.entryPrices = entryPrices;" in after_ok
+    assert "state.entryPricesDirty = false;" in after_ok
+    assert "state.holdingsEdited = false;" in after_ok
+
+
+def test_deploy_entrypoints_guard_unsaved_entry_prices():
+    source = _read_app_js()
+    guard_body = _function_body(
+        source, "function confirmUnsavedEntryPricesBeforeDeploy(label)"
+    )
+    assert "if (!state.entryPricesDirty) return true;" in guard_body
+    assert "window.confirm(" in guard_body
+
+    for sig in (
+        "async function runMultiStrategyNettingDeploy(",
+        "async function runLiveDeploy(",
+        "async function runFullWorkflow(",
+    ):
+        fn_body = _function_body(source, sig)
+        guard_at = fn_body.find("confirmUnsavedEntryPricesBeforeDeploy(")
+        assert guard_at != -1, f"{sig} is missing confirmUnsavedEntryPricesBeforeDeploy guard"
+        deploy_params_at = fn_body.find("const deployParams = {")
+        assert deploy_params_at != -1
+        assert guard_at < deploy_params_at, (
+            f"{sig} must guard unsaved entry prices before building deployParams"
+        )

@@ -410,7 +410,10 @@ def test_index_html_ships_an_unticked_checkbox():
     assert not re.search(r"\bchecked\b", tag.group(0)), (
         "the checkbox must ship UNTICKED (web default OFF, Rule 9): " + tag.group(0)
     )
-    assert "成本锚使用加权成交价（推荐）" in html, "checkbox label text changed"
+    assert "<span>成本锚使用加权成交价</span>" in html, "checkbox label text changed"
+    assert "成本锚使用加权成交价（推荐）" not in html, (
+        "unticked Rule-9 default checkbox must not claim（推荐）"
+    )
     assert (
         "开启后以你维护的加权成交价作为成本基准（止损/回撤判定更准）。"
         "未录入成本的标的自动回落参考价并标记 approx。"

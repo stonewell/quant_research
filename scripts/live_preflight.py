@@ -72,10 +72,11 @@ The rule enforced now (second pass) is:
 
 import copy
 import json
+import math
 import os
 import re
 import sys
-from typing import Any, Dict, List, Mapping, NamedTuple, Optional, Tuple
+from typing import Any, Dict, List, Mapping, NamedTuple, Optional, Set, Tuple
 
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -957,6 +958,46 @@ def _run_dir_has_voided_ticket(
     return False
 
 
+_TICKET_OR_VOID_FILES: Tuple[str, ...] = (
+    "live_trading_ticket.json",
+    "netted_trading_ticket.json",
+    *VOIDED_TICKET_MARKERS,
+)
+
+
+def _parse_buy_order_shares(order: Mapping[str, Any]) -> Tuple[bool, int]:
+    """Parse share quantity from a ticket BUY order record.
+
+    Returns `(False, 0)` when neither `"delta_shares"` nor `"shares"` is present
+    OR both are `None`/blank (legacy shareless record). Otherwise prefers
+    non-`None`/non-blank `delta_shares` over `shares`, parses via `float(...)` +
+    `math.isfinite` so float strings like `"4400.0"` succeed, and returns
+    `(True, int(num))` (or `(True, 0)` on parse failure / non-finite / bool).
+    """
+    def _has_value(val: Any) -> bool:
+        if val is None:
+            return False
+        if isinstance(val, str) and not val.strip():
+            return False
+        return True
+
+    has_delta = "delta_shares" in order and _has_value(order.get("delta_shares"))
+    has_shares = "shares" in order and _has_value(order.get("shares"))
+    if not has_delta and not has_shares:
+        return (False, 0)
+
+    raw_val = order.get("delta_shares") if has_delta else order.get("shares")
+    if isinstance(raw_val, bool):
+        return (True, 0)
+    try:
+        num = float(raw_val)
+    except (TypeError, ValueError):
+        return (True, 0)
+    if not math.isfinite(num):
+        return (True, 0)
+    return (True, int(num))
+
+
 def collect_recent_voided_buy_symbols(
     session_root: Optional[str],
     as_of_date: str,
@@ -965,16 +1006,22 @@ def collect_recent_voided_buy_symbols(
 ) -> Dict[str, Dict[str, Any]]:
     """Collect symbols with recently voided BUY orders across past sessions.
 
-    Scans session archive backwards in time up to `max_lookback_dates`.
-    Prevents cross-day inertia echo re-emission when internal model inertia
-    still carries an asset that was voided by operator/veto in a prior session.
+    Scans session archive backwards in time up to `max_lookback_dates` evaluated
+    ticket/voided sessions. Prevents cross-day inertia echo re-emission when
+    internal model inertia still carries an asset that was voided by operator/veto
+    in a prior session.
 
     A symbol remains flagged as voided until a subsequent non-voided SUCCESS session
     explicitly issues a BUY for it (resolving the position gap). If a subsequent
     session does NOT issue a BUY (e.g. suppressed or holding), the symbol remains
     protected against spurious inertia echo buys.
     """
-    if not session_root or not os.path.isdir(str(session_root)) or not as_of_date:
+    if (
+        not session_root
+        or not os.path.isdir(str(session_root))
+        or not as_of_date
+        or max_lookback_dates <= 0
+    ):
         return {}
 
     cutoff_date = str(as_of_date)[:10]
@@ -986,10 +1033,11 @@ def collect_recent_voided_buy_symbols(
     date_dirs = sorted(
         (name for name in entries if _DATE_DIR_RE.match(name) and name < cutoff_date),
         reverse=True,
-    )[:max_lookback_dates]
+    )
 
     resolved_symbols: Set[str] = set()
     voided_buys: Dict[str, Dict[str, Any]] = {}
+    counted_sessions = 0
 
     for run_date in date_dirs:
         date_dir = os.path.join(str(session_root), run_date)
@@ -1011,34 +1059,28 @@ def collect_recent_voided_buy_symbols(
             reverse=True,
         )
 
-        if not instance_dirs:
-            has_ticket_or_void = any(
-                os.path.exists(os.path.join(date_dir, f))
-                for f in (
-                    "live_trading_ticket.json",
-                    "netted_trading_ticket.json",
-                    "live_trading_ticket.voided.json",
-                    "netted_trading_ticket.voided.json",
-                )
-            )
-            if has_ticket_or_void:
-                instance_dirs = [date_dir]
+        has_ticket_or_void = any(
+            os.path.exists(os.path.join(date_dir, f)) for f in _TICKET_OR_VOID_FILES
+        )
+        if has_ticket_or_void:
+            instance_dirs.append(date_dir)
 
+        date_evaluated = False
         for run_dir in instance_dirs:
+            if not any(os.path.exists(os.path.join(run_dir, f)) for f in _TICKET_OR_VOID_FILES):
+                continue
+
             is_voided = _run_dir_has_voided_ticket(run_dir)
             if not is_voided:
-                summary_path = os.path.join(run_dir, "summary.json")
-                if os.path.exists(summary_path):
-                    summary_obj = _load_json_object(summary_path)
-                    if isinstance(summary_obj, dict):
-                        status = str(
-                            summary_obj.get("status")
-                            or summary_obj.get("deploy_status")
-                            or ""
-                        ).strip().upper()
-                        if status and status != "SUCCESS":
-                            continue
+                status, _ = snapshot_run_status(run_dir)
+                if status is None:
+                    summary_obj = _load_json_object(os.path.join(run_dir, "summary.json"))
+                    if isinstance(summary_obj, dict) and summary_obj.get("status"):
+                        status = str(summary_obj.get("status")).strip().upper()
+                if status and status != "SUCCESS":
+                    continue
 
+                date_evaluated = True
                 for ticket_file in ("live_trading_ticket.json", "netted_trading_ticket.json"):
                     ticket_path = os.path.join(run_dir, ticket_file)
                     if not os.path.exists(ticket_path):
@@ -1058,18 +1100,13 @@ def collect_recent_voided_buy_symbols(
                             continue
                         action = str(r.get("action", "")).strip().upper()
                         if action == "BUY":
-                            has_shares = ("delta_shares" in r or "shares" in r)
-                            shares_int = 0
-                            if has_shares:
-                                try:
-                                    shares_int = int(r.get("delta_shares", r.get("shares", 0)) or 0)
-                                except (TypeError, ValueError):
-                                    shares_int = 0
+                            has_shares, shares_int = _parse_buy_order_shares(r)
                             if (not has_shares) or shares_int > 0:
                                 sym = str(r.get("symbol", "")).strip()
                                 if sym:
                                     resolved_symbols.add(sym)
             else:
+                date_evaluated = True
                 for ticket_file in ("live_trading_ticket.json", "netted_trading_ticket.json"):
                     ticket_path = os.path.join(run_dir, ticket_file)
                     if not os.path.exists(ticket_path):
@@ -1089,13 +1126,7 @@ def collect_recent_voided_buy_symbols(
                             continue
                         action = str(r.get("action", "")).strip().upper()
                         if action == "BUY":
-                            has_shares = ("delta_shares" in r or "shares" in r)
-                            shares_int = 0
-                            if has_shares:
-                                try:
-                                    shares_int = int(r.get("delta_shares", r.get("shares", 0)) or 0)
-                                except (TypeError, ValueError):
-                                    shares_int = 0
+                            has_shares, shares_int = _parse_buy_order_shares(r)
                             if (not has_shares) or shares_int > 0:
                                 sym = str(r.get("symbol", "")).strip()
                                 if sym and sym not in resolved_symbols and sym not in voided_buys:
@@ -1109,6 +1140,11 @@ def collect_recent_voided_buy_symbols(
                                         "voided_shares": int(shares_int),
                                         "voided_target_weight": float(tgt_w),
                                     }
+
+        if date_evaluated:
+            counted_sessions += 1
+            if counted_sessions >= max_lookback_dates:
+                break
 
     return voided_buys
 

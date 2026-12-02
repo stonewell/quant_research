@@ -589,3 +589,251 @@ def test_prune_keeps_everything_when_the_book_is_unknown():
 def test_resolver_never_falls_back_to_reference_prices():
     state = {"as_of_date": _AS_OF, "entry_prices": dict(_REFERENCE)}
     assert resolve_operator_cost_basis(state) == ({}, None, None)
+
+
+# --------------------------------------------------------------------------- #
+# 8. High #3 + Med #5 + High #4-CLI regressions
+# --------------------------------------------------------------------------- #
+def test_underwater_cold_start_never_lifts_peak_to_cost_and_keeps_anchor_on_hard_stop(
+    tmp_path, monkeypatch
+):
+    """High #3 + Med #5:
+    1) Underwater cold-start (`cost > close`, within -8% so held) sets `entry_price == cost`,
+       `peak_price == close` (never lifted to `cost`), `peak_below_cost is True`, and does NOT
+       trigger a spurious ATR trailing stop.
+    2) Deeper underwater cold-start (`cost = 120.0 > close`, > -8% loss) fires `HARD_STOP`
+       and STILL populates `detail_reason["cost_basis_anchor"]` (`peak_below_cost=True`,
+       `would_hard_stop=True`) on the exit ticket row even though `_apply_kernel_state`
+       cleared `state.entry_cost_basis_applied` on the closed `COOLDOWN` state.
+    """
+    monkeypatch.delenv("LIVETRADING_DISABLE_OPERATOR_COST_BASIS", raising=False)
+    sym = "601919.SH"
+
+    # First run an unflagged cold-start probe to read the exact synthetic close on `_AS_OF`.
+    probe_state = {
+        "as_of_date": _ENTRY_DATE,
+        "current_nav": 100000.0,
+        "entry_prices": {},
+        "lifecycle_states": {},
+        "holding_bars": {sym: 5},
+    }
+    _, probe_ticket = _run_main(
+        tmp_path,
+        str(tmp_path / "probe"),
+        state=probe_state,
+        symbols=[sym, "BIL"],
+        holdings={sym: 100},
+        monkeypatch=monkeypatch,
+    )
+    close_px = float(_rows_by_symbol(probe_ticket)[sym]["price"])
+    assert close_px > 0.0
+
+    # Case A: Mild underwater cost (+5% above close -> ~ -4.76% loss, inside -8% hard stop).
+    # Cold-start with NO entry_prices and NO lifecycle_states must keep peak_price == close_px.
+    mild_cost = round(close_px * 1.05, 4)
+    cold_mild_in = {
+        "as_of_date": _ENTRY_DATE,
+        "current_nav": 100000.0,
+        "entry_prices": {},
+        "entry_cost_basis": {sym: mild_cost},
+        "entry_cost_basis_source": ENTRY_COST_BASIS_SOURCE_OPERATOR_FILL,
+        "entry_cost_basis_source_date": _ENTRY_DATE,
+        "lifecycle_states": {},
+        "holding_bars": {sym: 5},
+    }
+    _, mild_ticket = _run_main(
+        tmp_path,
+        str(tmp_path / "cold_mild"),
+        state=cold_mild_in,
+        symbols=[sym, "BIL"],
+        holdings={sym: 100},
+        extra_args=["--use-operator-cost-basis"],
+        monkeypatch=monkeypatch,
+    )
+    mild_row = _rows_by_symbol(mild_ticket)[sym]
+    assert mild_row["action"] != "SELL", f"spurious trailing stop fired: {mild_row['reason']}"
+    mild_ls = mild_row["detail_reason"]["lifecycle_state"]
+    assert mild_ls["entry_price"] == pytest.approx(mild_cost)
+    assert mild_ls["peak_price"] == pytest.approx(close_px)
+    assert mild_ls["peak_below_cost"] is True
+    assert mild_row["detail_reason"]["cost_basis_anchor"]["peak_below_cost"] is True
+
+    # Case B: Deep underwater cost (+20% above close, e.g. 120 vs 100 -> -16.67% <= -8% HARD_STOP).
+    deep_cost = round(close_px * 1.20, 4)
+    cold_deep_in = {
+        "as_of_date": _ENTRY_DATE,
+        "current_nav": 100000.0,
+        "entry_prices": {},
+        "entry_cost_basis": {sym: deep_cost},
+        "entry_cost_basis_source": ENTRY_COST_BASIS_SOURCE_OPERATOR_FILL,
+        "entry_cost_basis_source_date": _ENTRY_DATE,
+        "lifecycle_states": {},
+        "holding_bars": {sym: 5},
+    }
+    _, deep_ticket = _run_main(
+        tmp_path,
+        str(tmp_path / "cold_deep"),
+        state=cold_deep_in,
+        symbols=[sym, "BIL"],
+        holdings={sym: 100},
+        extra_args=["--use-operator-cost-basis"],
+        monkeypatch=monkeypatch,
+    )
+    deep_row = _rows_by_symbol(deep_ticket)[sym]
+    assert deep_row["action"] == "SELL"
+    anchor = deep_row["detail_reason"].get("cost_basis_anchor")
+    assert anchor is not None, "cost_basis_anchor must remain populated on the bar HARD_STOP fires"
+    assert anchor["entry_price"] == pytest.approx(deep_cost)
+    assert anchor["peak_below_cost"] is True
+    assert anchor["would_hard_stop"] is True
+    # Meanwhile the closed COOLDOWN lifecycle_state had its stale cost-basis flags cleared:
+    deep_ls = deep_row["detail_reason"]["lifecycle_state"]
+    assert "entry_cost_basis_applied" not in deep_ls
+
+
+def test_hydrated_zero_entry_zero_peak_underwater_cost_sets_peak_to_close_and_skips_non_held(
+    tmp_path, monkeypatch
+):
+    """High #3 + Med #5:
+    - Hydrated `HELD_ACTIVE` state with `entry_price=0.0, peak_price=0.0` + underwater cost
+      sets `peak_price == close` (not `0.0` and not lifted to `cost`), `peak_below_cost=True`.
+    - Non-held (`FLAT` / `COOLDOWN`) symbols present in `operator_cost_basis` do NOT get
+      re-anchored (`entry_price == 0.0`, no `entry_cost_basis_applied`, no `cost_basis_anchor`).
+    """
+    monkeypatch.delenv("LIVETRADING_DISABLE_OPERATOR_COST_BASIS", raising=False)
+    held_sym = "601919.SH"
+    flat_sym = "601728.SH"
+    cool_sym = "600900.SH"
+
+    probe_state = {"as_of_date": _ENTRY_DATE, "current_nav": 100000.0}
+    _, probe_ticket = _run_main(
+        tmp_path,
+        str(tmp_path / "probe_hyd"),
+        state=probe_state,
+        symbols=[held_sym, flat_sym, cool_sym, "BIL"],
+        holdings={held_sym: 100},
+        monkeypatch=monkeypatch,
+    )
+    close_held = float(_rows_by_symbol(probe_ticket)[held_sym]["price"])
+    underwater_cost = round(close_held * 1.05, 4)
+
+    hyd_state_in = {
+        "as_of_date": _ENTRY_DATE,
+        "current_nav": 100000.0,
+        "entry_prices": {},
+        "entry_cost_basis": {
+            held_sym: underwater_cost,
+            flat_sym: 50.0,
+            cool_sym: 60.0,
+        },
+        "entry_cost_basis_source": ENTRY_COST_BASIS_SOURCE_OPERATOR_FILL,
+        "entry_cost_basis_source_date": _ENTRY_DATE,
+        "lifecycle_states": {
+            held_sym: {
+                "symbol": held_sym,
+                "state": "HELD_ACTIVE",
+                "held_bars": 10,
+                "entry_price": 0.0,
+                "peak_price": 0.0,
+                "current_weight": 0.1,
+                "broker_weight": 0.1,
+            },
+            flat_sym: {
+                "symbol": flat_sym,
+                "state": "FLAT",
+                "held_bars": 0,
+                "entry_price": 0.0,
+                "peak_price": 0.0,
+                "current_weight": 0.0,
+                "broker_weight": 0.0,
+            },
+            cool_sym: {
+                "symbol": cool_sym,
+                "state": "COOLDOWN",
+                "held_bars": 0,
+                "cooldown_remaining": 3,
+                "entry_price": 0.0,
+                "peak_price": 0.0,
+                "current_weight": 0.0,
+                "broker_weight": 0.0,
+            },
+        },
+        "holding_bars": {held_sym: 10},
+    }
+    out_state, ticket = _run_main(
+        tmp_path,
+        str(tmp_path / "hyd_run"),
+        state=hyd_state_in,
+        symbols=[held_sym, flat_sym, cool_sym, "BIL"],
+        holdings={held_sym: 100},
+        extra_args=["--use-operator-cost-basis"],
+        monkeypatch=monkeypatch,
+    )
+    rows = _rows_by_symbol(ticket)
+    held_ls = rows[held_sym]["detail_reason"]["lifecycle_state"]
+    assert held_ls["entry_price"] == pytest.approx(underwater_cost)
+    assert held_ls["peak_price"] == pytest.approx(close_held)
+    assert held_ls["peak_below_cost"] is True
+    assert rows[held_sym]["detail_reason"]["cost_basis_anchor"]["peak_below_cost"] is True
+
+    for non_held in (flat_sym, cool_sym):
+        persisted_ls = out_state["lifecycle_states"][non_held]
+        if persisted_ls["state"] in ("FLAT", "COOLDOWN", "PENDING_ENTRY"):
+            assert persisted_ls["entry_price"] == pytest.approx(0.0)
+            assert "entry_cost_basis_applied" not in persisted_ls
+        if non_held in rows:
+            assert "cost_basis_anchor" not in rows[non_held]["detail_reason"]
+
+
+def test_off_run_prunes_liquidated_symbols_and_empty_dict_does_not_resurrect_prior_state(
+    tmp_path, monkeypatch
+):
+    """High #4 (CLI part):
+    1) Default-OFF run (`--use-operator-cost-basis` omitted) that drops 1 symbol from
+       the delivered book prunes ONLY that symbol from `account_state["entry_cost_basis"]`
+       and preserves held symbols + source metadata.
+    2) Default-OFF run with an all-flat delivered book (`post_holdings == {}`) writes
+       `entry_cost_basis == {}`, clears `entry_cost_basis_source*`, and
+       `resolve_operator_cost_basis` on that state (even with `prior_state` present)
+       returns `({}, None, None)` instead of resurrecting `prior_state`.
+    """
+    monkeypatch.delenv("LIVETRADING_DISABLE_OPERATOR_COST_BASIS", raising=False)
+
+    # 1. Partial drop on OFF run: 601919.SH absent from holdings/universe -> pruned.
+    survivors = [s for s in _MAIN_REFERENCE if s != "601919.SH"]
+    partial_state, _ = _run_main(
+        tmp_path,
+        str(tmp_path / "off_partial"),
+        state=_main_state(),
+        symbols=survivors,
+        holdings={s: 100 for s in survivors},
+        monkeypatch=monkeypatch,
+    )
+    assert "601919.SH" not in partial_state[ENTRY_COST_BASIS_FIELD]
+    assert set(partial_state[ENTRY_COST_BASIS_FIELD]) == set(survivors)
+    assert partial_state[ENTRY_COST_BASIS_SOURCE_FIELD] == ENTRY_COST_BASIS_SOURCE_OPERATOR_FILL
+    assert partial_state[ENTRY_COST_BASIS_SOURCE_DATE_FIELD] == _ENTRY_DATE
+
+    # 2. Full flat book (`post_holdings == {}` via Tier-3 circuit halt / empty holdings):
+    prior_snapshot = _main_state()
+    flat_in = _main_state(
+        prior_state=prior_snapshot,
+        lifecycle_states={},
+        holding_bars={},
+    )
+    # Run with cash-only universe `["BIL"]` (`--market china`) and `{}` holdings so `post_holdings == {}`.
+    flat_state, _ = _run_main(
+        tmp_path,
+        str(tmp_path / "off_all_flat"),
+        state=flat_in,
+        symbols=["BIL"],
+        holdings={},
+        extra_args=["--market", "china"],
+        monkeypatch=monkeypatch,
+    )
+    assert flat_state[ENTRY_COST_BASIS_FIELD] == {}
+    assert ENTRY_COST_BASIS_SOURCE_FIELD not in flat_state
+    assert ENTRY_COST_BASIS_SOURCE_DATE_FIELD not in flat_state
+
+    # Even with `prior_state` still carrying `_MAIN_COST`, explicit `{}` must NOT fall back!
+    assert resolve_operator_cost_basis(flat_state) == ({}, None, None)

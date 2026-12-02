@@ -588,6 +588,13 @@ def _apply_kernel_state(state: AssetLifecycleState, snapshot: Dict[str, Any]) ->
     state.last_exit_type = snapshot.get("last_exit_type", state.last_exit_type)
     state.breakdown_streak = int(snapshot.get("breakdown_streak", state.breakdown_streak))
     state.last_exit_price = float(snapshot.get("last_exit_price", state.last_exit_price))
+    if not state.is_holding():
+        state.entry_cost_basis_applied = False
+        state.entry_cost_basis_source = None
+        state.entry_cost_basis_source_date = None
+        state.peak_below_cost = False
+    elif state.peak_below_cost and state.entry_price > 0 and state.peak_price >= state.entry_price:
+        state.peak_below_cost = False
 
 
 def _decision_to_lifecycle(
@@ -1829,6 +1836,11 @@ def simulate_position_lifecycle(
     #: `raw_target_weight > current_weight` while already holding is an ADD-ON:
     #: its `entry_price` is the mother position's basis and must not move.
     _entry_states_before = (PositionState.FLAT, PositionState.PENDING_ENTRY, PositionState.COOLDOWN)
+    active_anchor_source: Dict[str, str] = {
+        sym: ("fill" if getattr(st, "entry_cost_basis_applied", False) else "reference")
+        for sym, st in states.items()
+        if st.is_holding()
+    }
 
     for t_idx, t in enumerate(target_weights.index):
         decisions: Dict[str, LifecycleDecision] = {}
@@ -1964,31 +1976,49 @@ def simulate_position_lifecycle(
             )
             decisions[sym] = dec
 
+            if dec.action == "SELL" and not st.is_holding():
+                active_anchor_source.pop(sym, None)
+
+            # (Phase C) COST ANCHOR -- re-base a NEWLY OPENED position onto the
+            # price its order actually fills at. Applied AFTER the kernel has
+            # already decided (so it can never create or suppress a signal).
+            # Gap-down fill (`_cand < st.peak_price`) was never owned at Close[t],
+            # so reset phantom peak to `_cand`; gap-up fill never lifts peak
+            # (matching live `annotate_lifecycle_state_with_cost_basis`). A NaN /
+            # non-positive cell means "no fill bar known", so the kernel's own
+            # value stays and the record says which arm produced it.
+            _buy_anchor_src: Optional[str] = None
+            if dec.action == "BUY":
+                if dec.state_before in _entry_states_before:
+                    _anchor: Optional[float] = None
+                    if anchor_arr is not None:
+                        _cand = float(anchor_arr[t_idx, anchor_col[sym]])
+                        if np.isfinite(_cand) and _cand > 0:
+                            _anchor = _cand
+                            st.entry_price = _cand
+                            # High #2: gap-down fill was never owned at Close[t]; reset phantom peak.
+                            # Gap-up fill never lifts peak (matches live peak_below_cost contract).
+                            if _cand < st.peak_price:
+                                st.peak_price = _cand
+                            st.peak_below_cost = bool(st.peak_price > 0 and st.peak_price < _cand)
+                    _buy_anchor_src = entry_anchor_source if _anchor is not None else "reference"
+                    active_anchor_source[sym] = _buy_anchor_src
+                    if _anchor is not None and isinstance(dec.detail_reason, dict):
+                        _sa = dec.detail_reason.get("state_after")
+                        if isinstance(_sa, dict):
+                            _sa["entry_price"] = float(st.entry_price)
+                            _sa["peak_price"] = float(st.peak_price)
+                else:
+                    _buy_anchor_src = active_anchor_source.get(sym, "reference")
+
             rec = dec.to_dict()
             rec["date"] = str(t)
             rec["symbol"] = sym
             if echo_audit is not None:
                 rec["inertia_echo_audit"] = echo_audit
-            # (Phase C) COST ANCHOR -- re-base a NEWLY OPENED position onto the
-            # price its order actually fills at. Applied AFTER the kernel has
-            # already decided (so it can never create or suppress a signal), and
-            # touching ONLY `entry_price` + `peak_below_cost`, exactly like the
-            # live `annotate_lifecycle_state_with_cost_basis` re-anchor: raising
-            # the peak to the cost would invent a high-water mark the asset never
-            # printed. A NaN / non-positive cell means "no fill bar known", so the
-            # kernel's own value stays and the record says which arm produced it.
             if dec.action == "BUY":
-                _anchor: Optional[float] = None
-                if anchor_arr is not None and dec.state_before in _entry_states_before:
-                    _cand = float(anchor_arr[t_idx, anchor_col[sym]])
-                    if np.isfinite(_cand) and _cand > 0:
-                        _anchor = _cand
-                        st.entry_price = _cand
-                        st.peak_below_cost = bool(st.peak_price > 0 and st.peak_price < _cand)
                 rec["entry_anchor_price"] = float(st.entry_price)
-                rec["entry_anchor_source"] = (
-                    entry_anchor_source if _anchor is not None else "reference"
-                )
+                rec["entry_anchor_source"] = _buy_anchor_src or "reference"
             lifecycle_records.append(rec)
 
         # Check if any asset triggered an actionable trade (BUY or SELL)

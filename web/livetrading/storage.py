@@ -20,6 +20,7 @@ import math
 import os
 import re
 import sys
+import tempfile
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional, Set, Tuple
 import pandas as pd
@@ -345,6 +346,7 @@ OPERATOR_MANUAL_CORRECTION_SOURCE = "operator_manual_correction"
 #: weighted cost the operator updates after each add/reduce, not a single fill price, and
 #: nothing rolls it forward automatically.
 ENTRY_PRICES_FIELD = "entry_prices"
+ENTRY_PRICES_CLEARED_FIELD = "entry_prices_cleared"
 ENTRY_PRICES_SOURCE_FIELD = "entry_prices_source"
 ENTRY_PRICES_SEMANTICS_FIELD = "entry_prices_semantics"
 ENTRY_PRICES_INPUT_AT_FIELD = "entry_prices_input_at"
@@ -2436,9 +2438,35 @@ class StorageManager:
         return default
 
     def _save_json(self, path: str, data: Any) -> None:
-        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2, ensure_ascii=False, default=str)
+        abs_path = os.path.abspath(path)
+        parent_dir = os.path.dirname(abs_path)
+        os.makedirs(parent_dir, exist_ok=True)
+        fd, tmp_path = tempfile.mkstemp(
+            prefix=f".{os.path.basename(abs_path)}.",
+            suffix=".tmp",
+            dir=parent_dir,
+        )
+        closed = False
+        try:
+            f = os.fdopen(fd, "w", encoding="utf-8")
+            closed = True
+            with f:
+                json.dump(data, f, indent=2, ensure_ascii=False, default=str)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_path, abs_path)
+        except BaseException:
+            if not closed:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            try:
+                if os.path.exists(tmp_path):
+                    os.unlink(tmp_path)
+            except OSError:
+                pass
+            raise
 
     # --------------------------------------------------------------------------
     # Settings Management
@@ -2939,6 +2967,24 @@ class StorageManager:
                 break
         return earlier
 
+    def _entry_prices_state_in_session(
+        self, run_dir: Optional[str]
+    ) -> Tuple[Optional[Dict[str, float]], Optional[str], bool]:
+        """`(prices, source_date, cleared)` for ONE session's sidecars.
+
+        First sidecar in `_operator_sidecar_candidate_dirs` order that asserts either a
+        non-empty `entry_prices` map OR `entry_prices_cleared: true` wins.  Returning
+        `cleared=True` lets callers stop cross-session inheritance/backfill immediately so an
+        explicit operator clear never resurrects yesterday's cost basis.
+        """
+        for candidate, envelope in self._operator_sidecar_envelope_dirs(run_dir):
+            prices = self._entry_prices_from_envelope(envelope)
+            if prices is not None:
+                return prices, _date_from_run_dir(candidate), False
+            if bool(envelope.get(ENTRY_PRICES_CLEARED_FIELD)):
+                return None, _date_from_run_dir(candidate), True
+        return None, None, False
+
     def _entry_prices_in_session(
         self, run_dir: Optional[str]
     ) -> Tuple[Optional[Dict[str, float]], Optional[str]]:
@@ -2950,11 +2996,8 @@ class StorageManager:
         that sidecar lives in (never the instance stamp), so a caller can always say which
         day the number was entered on.
         """
-        for candidate, envelope in self._operator_sidecar_envelope_dirs(run_dir):
-            prices = self._entry_prices_from_envelope(envelope)
-            if prices is not None:
-                return prices, _date_from_run_dir(candidate)
-        return None, None
+        prices, source_date, _cleared = self._entry_prices_state_in_session(run_dir)
+        return prices, source_date
 
     def operator_entry_prices_with_source_for_run_dir(
         self,
@@ -2976,13 +3019,18 @@ class StorageManager:
 
         Returns `(None, None)` when nothing within the bound carries `entry_prices` -- callers
         turn that into an ABSENT response key, never `{}` (which would read as "the operator
-        cleared every fill price").
+        cleared every fill price").  An explicit `entry_prices_cleared: true` sidecar stops
+        the walk immediately and returns `(None, None)`.
         """
-        prices, source_date = self._entry_prices_in_session(run_dir)
+        prices, source_date, cleared = self._entry_prices_state_in_session(run_dir)
+        if cleared:
+            return None, None
         if prices is not None:
             return prices, source_date
         for earlier_dir in self._earlier_session_date_dirs(run_dir, max_backfill):
-            prices, source_date = self._entry_prices_in_session(earlier_dir)
+            prices, source_date, cleared = self._entry_prices_state_in_session(earlier_dir)
+            if cleared:
+                return None, None
             if prices is not None:
                 return prices, source_date or os.path.basename(earlier_dir)
         return None, None
@@ -3122,32 +3170,134 @@ class StorageManager:
                     return prices
         return {}
 
+    @staticmethod
+    def _is_positive_book_qty(qty: Any) -> bool:
+        """True when a book entry represents a strictly positive finite position."""
+        raw = qty
+        if isinstance(raw, dict):
+            if raw.get("shares") is not None:
+                raw = raw.get("shares")
+            elif raw.get("weight") is not None:
+                raw = raw.get("weight")
+            else:
+                return False
+        if isinstance(raw, bool):
+            return False
+        try:
+            numeric = float(raw)
+        except (TypeError, ValueError):
+            return False
+        return math.isfinite(numeric) and numeric > 0.0
+
+    def _sidecar_postdates_plan(
+        self,
+        sidecar_dir: str,
+        sidecar_env: Dict[str, Any],
+        planned_dir: str,
+    ) -> bool:
+        """True only when `operator_holdings.json` was saved AFTER the Stage-2 planned book."""
+        sidecar_file = os.path.join(sidecar_dir, OPERATOR_HOLDINGS_FILENAME)
+        meta_file = os.path.join(planned_dir, POST_HOLDINGS_META_FILENAME)
+        meta = self._load_json(meta_file, default=None)
+        saved_raw = sidecar_env.get("saved_at") if isinstance(sidecar_env, dict) else None
+        gen_raw = meta.get("generated_at") if isinstance(meta, dict) else None
+        if saved_raw and gen_raw:
+            try:
+                dt_saved = datetime.fromisoformat(str(saved_raw).strip())
+                dt_gen = datetime.fromisoformat(str(gen_raw).strip())
+                if (dt_saved.tzinfo is None) != (dt_gen.tzinfo is None):
+                    dt_saved = dt_saved.replace(tzinfo=None)
+                    dt_gen = dt_gen.replace(tzinfo=None)
+                saved_sec = dt_saved.replace(microsecond=0)
+                gen_sec = dt_gen.replace(microsecond=0)
+                if saved_sec > gen_sec:
+                    return True
+                if saved_sec < gen_sec:
+                    return False
+            except ValueError:
+                pass
+        for plan_artifact in (
+            meta_file,
+            os.path.join(planned_dir, POST_HOLDINGS_FILENAME),
+            os.path.join(planned_dir, "live_trading_ticket.json"),
+            os.path.join(planned_dir, "netted_trading_ticket.json"),
+        ):
+            if os.path.exists(sidecar_file) and os.path.exists(plan_artifact):
+                try:
+                    return os.path.getmtime(sidecar_file) > os.path.getmtime(plan_artifact)
+                except OSError:
+                    return False
+        return True
+
     def _session_book_symbols(
         self,
         session_dir: Optional[str],
         strategy_key: Optional[str],
         universe_key: Optional[str],
     ) -> Optional[Set[str]]:
-        """Symbols the session's displayed book holds, or `None` when no book is known.
+        """Symbols THIS session's local book holds, or `None` when no local book is known.
 
-        `None` (unknown) is deliberately distinct from an empty set (confirmed flat): the
-        lineage filter below must not silently drop every cost because one dated dir happens
-        not to carry a book file.
+        `None` (unknown -- absent dir or dir with no book files) is deliberately distinct from
+        an empty `set()` (confirmed flat `{}`):
+          * `None` must not drop costs on a fresh morning before today's dir exists;
+          * `set()` MUST drop costs after a confirmed all-cash liquidation, instead of
+            carrying forward an earlier session's book via `get_holdings(...)`.
         """
-        if not session_dir:
+        if not session_dir or not os.path.isdir(session_dir):
             return None
-        date_str = _date_from_run_dir(session_dir)
-        if not date_str:
-            return None
-        book = self.get_holdings(
-            date_str, strategy_key=strategy_key, universe_key=universe_key
-        )
-        if not isinstance(book, dict) or not book:
+        instances = list(reversed(list_instances_for_date(session_dir)))
+        candidates = list(instances)
+        if os.path.abspath(session_dir) not in {os.path.abspath(c) for c in candidates}:
+            candidates.append(session_dir)
+
+        planned_book: Optional[Dict[str, Any]] = None
+        planned_dir: Optional[str] = None
+        for cand in candidates:
+            if has_stage2_artifact(cand):
+                plan = self._planned_book_from_run_dir(
+                    cand, ("live_trading_ticket", "netted_trading_ticket")
+                )
+                if isinstance(plan, dict):
+                    planned_book = plan
+                    planned_dir = cand
+                    break
+
+        sidecar_book: Optional[Dict[str, Any]] = None
+        sidecar_dir: Optional[str] = None
+        sidecar_env: Optional[Dict[str, Any]] = None
+        for cand, env in self._operator_sidecar_envelope_dirs(session_dir):
+            raw_holdings = env.get("holdings")
+            if isinstance(raw_holdings, dict):
+                sidecar_book = raw_holdings
+                sidecar_dir = cand
+                sidecar_env = env
+                break
+
+        book: Optional[Dict[str, Any]] = None
+        if planned_book is not None and sidecar_book is not None:
+            assert sidecar_dir is not None and sidecar_env is not None and planned_dir is not None
+            if self._sidecar_postdates_plan(sidecar_dir, sidecar_env, planned_dir):
+                book = sidecar_book
+            else:
+                book = planned_book
+        elif planned_book is not None:
+            book = planned_book
+        elif sidecar_book is not None:
+            book = sidecar_book
+        else:
+            for cand in candidates:
+                cand_book, _src = self._display_book_for_run_dir(cand)
+                if isinstance(cand_book, dict):
+                    book = cand_book
+                    break
+
+        if book is None or not isinstance(book, dict):
             return None
         return {
             str(symbol)
-            for symbol in book
+            for symbol, qty in book.items()
             if str(symbol).upper() not in ("BIL", "CASH")
+            and self._is_positive_book_qty(qty)
         }
 
     def resolve_entry_cost_basis(
@@ -3212,8 +3362,6 @@ class StorageManager:
         session_dir = self._session_date_dir_for_run_dir(run_dir) or run_dir
         earlier_dirs = self._earlier_session_date_dirs(run_dir, None)
 
-        # Held-now AND held-before: the only symbols an inherited cost may survive on.
-        allowed: Optional[Set[str]] = None
         held_now = self._session_book_symbols(
             session_dir, strategy_key, universe_key
         )
@@ -3222,59 +3370,100 @@ class StorageManager:
             if earlier_dirs
             else None
         )
-        if held_now is not None and held_prev is not None:
-            allowed = held_now & held_prev
-        elif held_now is not None:
-            allowed = held_now
-        else:
-            allowed = held_prev
 
-        def _restrict(mapping: Dict[str, float]) -> Dict[str, float]:
-            if allowed is None:
-                return dict(mapping)
-            return {s: p for s, p in mapping.items() if s in allowed}
+        # 1. This session's own manual sidecar (including an explicit clear).
+        own_prices, own_source_date, own_cleared = self._entry_prices_state_in_session(
+            run_dir
+        )
 
-        # 1. This session's own manual sidecar.
-        own_prices, own_source_date = self._entry_prices_in_session(run_dir)
+        combined: Dict[str, float] = {}
+        source: Optional[str] = None
+        source_date: Optional[str] = None
 
-        # 2. State inheritance from the nearest earlier round that recorded a basis.
-        inherited: Dict[str, float] = {}
-        inherited_source_date: Optional[str] = None
-        for earlier_dir in earlier_dirs:
-            prices, entered_on = self._cost_basis_from_state_lineage(earlier_dir)
-            if prices:
-                inherited = _restrict(prices)
-                inherited_source_date = entered_on or os.path.basename(earlier_dir)
-                break
-
-        combined: Dict[str, float] = dict(inherited)
-        if own_prices:
-            combined.update(own_prices)
-            source = ENTRY_COST_BASIS_SOURCE_OPERATOR_FILL
-            source_date = own_source_date
-        elif combined:
-            source = ENTRY_COST_BASIS_SOURCE_PRIOR_STATE
-            source_date = inherited_source_date
-        else:
-            source = None
-            source_date = None
-
-        # 3. Bounded sidecar backfill -- only for an unusable/absent state chain.
-        if not combined:
-            backfill, backfill_date = self.operator_entry_prices_with_source_for_run_dir(
-                run_dir
+        if not own_cleared:
+            # 2. State inheritance from the nearest earlier round that recorded a basis,
+            #    intersecting EVERY intermediate session's book so a closed-and-reopened
+            #    lot across a multi-day gap never resurrects its closed basis.
+            running_allowed: Optional[Set[str]] = (
+                set(held_now) if held_now is not None else None
             )
-            if backfill:
-                combined = _restrict(backfill)
-                if combined:
-                    source = ENTRY_COST_BASIS_SOURCE_SIDECAR_BACKFILL
-                    source_date = backfill_date
+            inherited: Dict[str, float] = {}
+            inherited_source_date: Optional[str] = None
+            for earlier_dir in earlier_dirs:
+                day_syms = self._session_book_symbols(
+                    earlier_dir, strategy_key, universe_key
+                )
+                if day_syms is not None:
+                    running_allowed = (
+                        set(day_syms)
+                        if running_allowed is None
+                        else (running_allowed & day_syms)
+                    )
+                if self._entry_prices_state_in_session(earlier_dir)[2]:
+                    break
+                prices, entered_on = self._cost_basis_from_state_lineage(earlier_dir)
+                if prices:
+                    inherited = (
+                        dict(prices)
+                        if running_allowed is None
+                        else {
+                            s: p for s, p in prices.items() if s in running_allowed
+                        }
+                    )
+                    inherited_source_date = entered_on or os.path.basename(earlier_dir)
+                    break
+
+            combined = dict(inherited)
+            if own_prices:
+                combined.update(own_prices)
+                source = ENTRY_COST_BASIS_SOURCE_OPERATOR_FILL
+                source_date = own_source_date
+            elif combined:
+                source = ENTRY_COST_BASIS_SOURCE_PRIOR_STATE
+                source_date = inherited_source_date
+
+            # 3. Bounded sidecar backfill -- only for an unusable/absent state chain,
+            #    applying the same intermediate-session intersection and cleared stop.
+            if not combined:
+                backfill_allowed: Optional[Set[str]] = (
+                    set(held_now) if held_now is not None else None
+                )
+                for earlier_dir in earlier_dirs[:ENTRY_PRICES_BACKFILL_MAX_SESSIONS]:
+                    day_syms = self._session_book_symbols(
+                        earlier_dir, strategy_key, universe_key
+                    )
+                    if day_syms is not None:
+                        backfill_allowed = (
+                            set(day_syms)
+                            if backfill_allowed is None
+                            else (backfill_allowed & day_syms)
+                        )
+                    b_prices, b_date, b_cleared = self._entry_prices_state_in_session(
+                        earlier_dir
+                    )
+                    if b_cleared:
+                        break
+                    if b_prices:
+                        candidate_map = (
+                            dict(b_prices)
+                            if backfill_allowed is None
+                            else {
+                                s: p
+                                for s, p in b_prices.items()
+                                if s in backfill_allowed
+                            }
+                        )
+                        if candidate_map:
+                            combined = candidate_map
+                            source = ENTRY_COST_BASIS_SOURCE_SIDECAR_BACKFILL
+                            source_date = b_date or os.path.basename(earlier_dir)
+                        break
 
         # Reference-price fallback for positions with no cost at all (freshly reopened).
         # Scope: symbols held IN THIS SESSION's book (a re-entered lot is held now but was not
         # held before, so it is absent from the inherited map AND from the filter above).
         reference: Dict[str, float] = {}
-        basis_scope = held_now if held_now is not None else (allowed or set())
+        basis_scope = held_now if held_now is not None else (held_prev or set())
         if basis_scope:
             missing = sorted(symbol for symbol in basis_scope if symbol not in combined)
             if missing:
@@ -4112,29 +4301,37 @@ class StorageManager:
         if date_str:
             daily_dir = run_dir or self.get_run_dir(strategy_key, universe_key, date_str, prefer_existing=True)
             os.makedirs(daily_dir, exist_ok=True)
-            self._save_json(os.path.join(daily_dir, "holdings.json"), holdings)
             if run_dir is None:
-                # Sidecar: same dir, same book, plus WHO/WHEN.  `holdings.json` stays
-                # byte-identical (other readers depend on it); this file only ADDS the
-                # "a human reviewed this" fact.  Rewritten on every manual save, so a
-                # later correction (a fuller fill) supersedes the earlier one.
+                # Sidecar FIRST, then `holdings.json` (both atomic): a failed sidecar write
+                # must never leave an older `operator_holdings.json` outranking an updated
+                # `holdings.json`.  `holdings.json` stays byte-identical (other readers depend
+                # on it); this file only ADDS the "a human reviewed this" fact.
                 now_iso = datetime.now().astimezone().isoformat()
                 sidecar: Dict[str, Any] = {
                     "saved_at": now_iso,
                     "source": OPERATOR_MANUAL_CORRECTION_SOURCE,
                     "holdings": holdings,
                 }
-                cleaned_entry_prices = self._entry_prices_from_envelope(
-                    {ENTRY_PRICES_FIELD: entry_prices}
-                ) if entry_prices else None
-                if cleaned_entry_prices:
-                    sidecar[ENTRY_PRICES_FIELD] = cleaned_entry_prices
-                    sidecar[ENTRY_PRICES_SOURCE_FIELD] = ENTRY_PRICES_SOURCE_OPERATOR_FILL
-                    sidecar[ENTRY_PRICES_SEMANTICS_FIELD] = (
-                        ENTRY_PRICES_SEMANTICS_OPERATOR_WEIGHTED_COST
+                if entry_prices is not None:
+                    cleaned_entry_prices = (
+                        self._entry_prices_from_envelope(
+                            {ENTRY_PRICES_FIELD: entry_prices}
+                        )
+                        if entry_prices
+                        else None
                     )
-                    sidecar[ENTRY_PRICES_INPUT_AT_FIELD] = now_iso
+                    if cleaned_entry_prices:
+                        sidecar[ENTRY_PRICES_FIELD] = cleaned_entry_prices
+                        sidecar[ENTRY_PRICES_SOURCE_FIELD] = ENTRY_PRICES_SOURCE_OPERATOR_FILL
+                        sidecar[ENTRY_PRICES_SEMANTICS_FIELD] = (
+                            ENTRY_PRICES_SEMANTICS_OPERATOR_WEIGHTED_COST
+                        )
+                        sidecar[ENTRY_PRICES_INPUT_AT_FIELD] = now_iso
+                    else:
+                        sidecar[ENTRY_PRICES_CLEARED_FIELD] = True
+                        sidecar[ENTRY_PRICES_INPUT_AT_FIELD] = now_iso
                 self._save_json(os.path.join(daily_dir, OPERATOR_HOLDINGS_FILENAME), sidecar)
+            self._save_json(os.path.join(daily_dir, "holdings.json"), holdings)
 
     # --------------------------------------------------------------------------
     # Market clock: single owner of the daily-archive date key (L2.4 / L2.5)

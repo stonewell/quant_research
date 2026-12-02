@@ -2363,9 +2363,17 @@ def resolve_inertia_echo_target(
     -- an 'inertia echo'.
 
     If the previous bar's BUY order was voided by operator or risk veto
-    (`was_voided_buy` and `suppress_voided_echo`), or under general inertia echo
-    suppression (`suppress_general_echo`), this function resolves the target back to
-    the un-inertial pre-inertia target or clamps it to avoid spurious entries.
+    (`was_voided_buy` and `suppress_voided_echo`), Branch 1 restores the
+    un-inertial raw model target (`eff_pre`) -- deliberately NOT clamping at
+    `max(cur_w, eff_pre)` like Branch 2 (`suppress_general_echo`). That
+    asymmetry is intentional: when an add-on BUY on an existing mother holding
+    was voided, the model's virtual book may hold a phantom tenure lock from the
+    unexecuted add-on that must not mask a genuine exit/trim signal (`eff_pre <
+    cur_w`) on the mother position; downstream `step_position_lifecycle` still
+    enforces its own Gate 6 `guard_latency_bars`, Gate 7 inertia band, and Gate 8
+    real-holding tenure lock on the mother holding. Under `suppress_general_echo`
+    (Branch 2, no voided order), clamping at `max(cur_w, eff_pre)` suppresses
+    only upward carry buys without forcing trims on un-voided holdings.
 
     Returns:
         (resolved_target_weight, audit_dict_or_None)
@@ -2385,7 +2393,8 @@ def resolve_inertia_echo_target(
     try:
         pre = float(inertia_meta.get("pre_inertia_weight", 0.0) or 0.0)
         post = float(inertia_meta.get("post_inertia_weight", 0.0) or 0.0)
-        dl_scale = float(inertia_meta.get("deleverage_scale", 1.0) or 1.0)
+        _raw_dl = inertia_meta.get("deleverage_scale", 1.0)
+        dl_scale = 1.0 if _raw_dl is None else float(_raw_dl)
         carry_reason = str(inertia_meta.get("carry_reason") or "INERTIA")
     except (TypeError, ValueError):
         return (orig_raw, None)
@@ -2406,7 +2415,12 @@ def resolve_inertia_echo_target(
     if cur_w >= eff_post - eps:
         return (orig_raw, None)
 
-    # Branch 1: Voided buy echo suppression
+    # Branch 1: Voided buy echo suppression.
+    # Intentional asymmetry vs Branch 2 (`max(cur_w, eff_pre)`): restore the
+    # un-inertial raw model target `eff_pre` directly so a voided add-on's
+    # virtual tenure lock cannot mask a real exit signal on an existing mother
+    # holding (`cur_w > 0`), while `step_position_lifecycle` still applies its
+    # own Gate 6/7/8 lifecycle protections to that mother position.
     if was_voided_buy and suppress_voided_echo:
         resolved = float(eff_pre)
         if resolved < eff_post - eps:

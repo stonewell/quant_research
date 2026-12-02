@@ -250,9 +250,14 @@ class BaseBlendAllocationStrategy(AllocationTemplate):
     pre-inertia/post-inertia weights, tenure lock, and carry reasons so external
     execution/lifecycle engines can suppress spurious inertia-carried BUY echoes
     when real holdings differ from model holdings (e.g. after voided tickets).
+
+    `BASE_VERSION 2.6.1` (2026-12-01) tightens `_last_inertia_meta` `tenure_locked` /
+    `carry_reason` attribution to require sell-candidacy matching `AssetPolicy.inertia_step`
+    (distinguishing sub-band micro-trim `INERTIA` carries during `held_bars < min_holding_bars`
+    from genuine `TENURE_LOCKED` sell suppressions; zero weight change).
     """
 
-    BASE_VERSION: str = "2.6.0"
+    BASE_VERSION: str = "2.6.1"
     version: str = "1.0.0"
 
     def __init__(
@@ -272,7 +277,7 @@ class BaseBlendAllocationStrategy(AllocationTemplate):
             self.config = config
         self.param_prefix = param_prefix
         self.alt_param_prefixes = alt_param_prefixes or []
-        self.base_version: str = base_version or getattr(self.__class__, "BASE_VERSION", "2.6.0")
+        self.base_version: str = base_version or getattr(self.__class__, "BASE_VERSION", "2.6.1")
         strat_version: str = version or getattr(self.__class__, "version", "1.0.0")
         tags = factor_tags or [
             "regime_trend_strength",
@@ -2063,9 +2068,39 @@ class BaseBlendAllocationStrategy(AllocationTemplate):
 
                     carried = bool(abs(post_w - pre_w) > 1e-6 and abs(post_w - prev_w) <= 1e-6)
                     if carried:
+                        raw_thresh = (
+                            float(thresh_t[sym])
+                            if (sym in thresh_t.index and pd.notna(thresh_t[sym]))
+                            else float(min_weight_change)
+                        )
+                        sell_thresh = (
+                            (raw_thresh * float(policy_cfg.asymmetric_sell_ratio))
+                            if policy_cfg.asymmetric_sells
+                            else raw_thresh
+                        )
+                        is_sell_candidate = ((pre_w - prev_w) <= -sell_thresh) or (
+                            (pre_w <= 1e-4) and (prev_w > 1e-4)
+                        )
+                        sym_em = (
+                            bool(asset_emergency_df.loc[date, sym])
+                            if (sym in asset_emergency_df.columns and pd.notna(asset_emergency_df.loc[date, sym]))
+                            else False
+                        )
+                        sym_forced = (
+                            bool(incumbent_forced_exit_df.loc[date, sym])
+                            if (
+                                enable_incumbent_requalification
+                                and sym in incumbent_forced_exit_df.columns
+                                and pd.notna(incumbent_forced_exit_df.loc[date, sym])
+                            )
+                            else False
+                        )
                         new_age = (pre_holding_age[sym] + 1) if prev_w > 1e-4 else 0
                         tenure_locked = bool(
-                            policy_cfg.min_holding_bars > 0
+                            is_sell_candidate
+                            and not sym_em
+                            and not sym_forced
+                            and policy_cfg.min_holding_bars > 0
                             and (post_w > pre_w + 1e-6)
                             and (
                                 new_age < policy_cfg.min_holding_bars

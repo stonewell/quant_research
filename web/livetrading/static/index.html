@@ -4,7 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
     <title>实盘量化交易与风控部署平台 | Live Trading Station</title>
-    <link rel="stylesheet" href="/static/css/style.css?v=20261201a">
+    <link rel="stylesheet" href="/static/css/style.css?v=20261201b">
     <link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>📈</text></svg>">
 </head>
 <body>
@@ -191,7 +191,7 @@
                                for="input-use-operator-cost-basis"
                                title="开启后以你维护的加权成交价作为成本基准（止损/回撤判定更准）。未录入成本的标的自动回落参考价并标记 approx。（默认关闭：该行为尚无 walkforward 消融背书，按 Rule 9 暂不默认启用）">
                             <input type="checkbox" id="input-use-operator-cost-basis">
-                            <span>成本锚使用加权成交价（推荐）</span>
+                            <span>成本锚使用加权成交价</span>
                         </label>
                     </div>
                     <!-- (P1-3, 2026-11-12) WHERE/WHEN the last recorded cash leg was
@@ -609,7 +609,7 @@
     <!-- (LVCASH) MUST precede app.js: `recalcHoldings()` resolves the cash card through
          `window.LiveTradingCash.resolveDisplayedCash`, and the cash precedence lives there
          (authoritative round cash -> operator entry -> derived residual). -->
-    <script src="/static/js/cash_resolve.js?v=20261201a"></script>
-    <script src="/static/js/app.js?v=20261201a"></script>
+    <script src="/static/js/cash_resolve.js?v=20261201b"></script>
+    <script src="/static/js/app.js?v=20261201b"></script>
 </body>
 </html>
