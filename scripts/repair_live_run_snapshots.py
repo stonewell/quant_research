@@ -148,7 +148,14 @@ if str(REPO_ROOT) not in sys.path:
 # (LV2) One owner of the ticket-payload shape; see `load_run_ticket`.
 from common.live_execution_timing import ticket_order_rows  # noqa: E402
 
-SCRIPT_VERSION = "1.2.0"
+SCRIPT_VERSION = "1.3.0"
+
+#: (NV14) `post_holdings.json` + `post_holdings.meta.json` fail-closed sidecar constants
+#: (aligned with `web/livetrading/storage.py::build_post_holdings_meta`, kept standalone
+#: with zero `web/livetrading` import so `pipeline/.venv` remains 100% self-contained).
+POST_HOLDINGS_FILENAME = "post_holdings.json"
+POST_HOLDINGS_META_FILENAME = "post_holdings.meta.json"
+POST_HOLDINGS_SOURCE_REPAIR_RESTATE = "repair_restate"
 
 DEFAULT_RUNS_ROOT = (
     REPO_ROOT / "web" / "livetrading" / "data" / "runs" / "chan_four_state_blend"
@@ -2315,6 +2322,175 @@ def _write_restated_file(
     return entry
 
 
+def _positive_share_count(book: Any) -> int:
+    """Count symbols in `book` carrying a finite positive share quantity."""
+    if not isinstance(book, Mapping):
+        return 0
+    count = 0
+    for val in book.values():
+        raw = val.get("shares") if isinstance(val, Mapping) else val
+        if isinstance(raw, bool) or raw is None:
+            continue
+        try:
+            num = float(raw)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(num) and num > 0:
+            count += 1
+    return count
+
+
+def build_post_holdings_meta(
+    *,
+    as_of: Any,
+    complete: bool,
+    n_symbols: int,
+    source: str = POST_HOLDINGS_SOURCE_REPAIR_RESTATE,
+    note: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Build `post_holdings.meta.json` sidecar payload (schema-aligned with `storage.py`)."""
+    payload: Dict[str, Any] = {
+        "as_of": str(as_of) if as_of is not None else None,
+        "complete": bool(complete),
+        "n_symbols": int(n_symbols),
+        "generated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "source": source,
+    }
+    if note:
+        payload["note"] = note
+    return payload
+
+
+def _is_post_d5_run_dir(run_dir: Path) -> bool:
+    """True iff `run_dir` is a post-D5 archive (has sidecar or `summary.json.post_holdings_written`)."""
+    run_dir = Path(run_dir)
+    if (run_dir / POST_HOLDINGS_META_FILENAME).exists():
+        return True
+    summary_path = run_dir / "summary.json"
+    if summary_path.exists():
+        try:
+            summary_obj = json.loads(summary_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            summary_obj = None
+        if isinstance(summary_obj, dict) and "post_holdings_written" in summary_obj:
+            return True
+    return False
+
+
+def write_restated_post_holdings(
+    run_dir: Path,
+    data: bytes,
+    *,
+    as_of: Any,
+    dry_run: bool,
+    action: str,
+    field_changes: Optional[List[Dict[str, Any]]] = None,
+    write_sidecar: Optional[bool] = None,
+    note: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Restate `post_holdings.json` with fail-closed `post_holdings.meta.json` attestation (NV14).
+
+    * Pre-D5 legacy rounds (`should_attest=False`, e.g. `2026-10-27`): delegates directly to
+      `_write_restated_file` so legacy directories remain byte-identical without inventing a
+      sidecar.
+    * Post-D5 rounds (`should_attest=True`, or explicit `write_sidecar=True`): preserves `.orig`
+      backups and writes in fail-closed 3-step atomic order (`complete: false` -> `post_holdings.json`
+      -> `complete: true`), staying idempotent when both book md5 and sidecar metadata already match.
+    """
+    run_dir = Path(run_dir)
+    target = run_dir / POST_HOLDINGS_FILENAME
+    meta_path = run_dir / POST_HOLDINGS_META_FILENAME
+    should_attest = write_sidecar if write_sidecar is not None else _is_post_d5_run_dir(run_dir)
+
+    if not should_attest:
+        return _write_restated_file(
+            target,
+            data,
+            dry_run=dry_run,
+            action=action,
+            field_changes=field_changes,
+        )
+
+    book = json.loads(data.decode("utf-8"))
+    if not isinstance(book, dict):
+        raise ValueError(f"{_rel(target)} restated payload must be a JSON object")
+    n_symbols = _positive_share_count(book)
+    as_of_str = str(as_of) if as_of is not None else None
+
+    existed = target.exists()
+    after_md5 = md5_bytes(data)
+    live_before = md5_file(target) if existed else None
+    backup = ensure_orig_backup(target, dry_run=dry_run) if existed else None
+    if meta_path.exists():
+        ensure_orig_backup(meta_path, dry_run=dry_run)
+    before_md5 = (backup or {}).get("md5") or live_before
+
+    entry: Dict[str, Any] = {
+        "path": _rel(target),
+        "action": action,
+        "existed_before": existed,
+        "md5_before": before_md5,
+        "md5_live_before": live_before,
+        "md5_after": after_md5,
+        "changed": before_md5 != after_md5,
+        "field_changes": field_changes or [],
+        "post_holdings_meta_source": POST_HOLDINGS_SOURCE_REPAIR_RESTATE,
+        "post_holdings_meta_path": _rel(meta_path),
+        "post_holdings_meta_n_symbols": n_symbols,
+    }
+    if backup:
+        entry["orig_backup"] = backup
+        entry["orig_backup_present"] = orig_path(target).exists()
+
+    if dry_run:
+        entry["written"] = False
+        entry["note"] = "dry-run"
+        entry["post_holdings_written"] = False
+        entry["content_matches_after"] = bool(existed and live_before == after_md5)
+        return entry
+
+    if existed and live_before == after_md5 and meta_path.exists():
+        try:
+            existing_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            existing_meta = None
+        if (
+            isinstance(existing_meta, dict)
+            and existing_meta.get("complete") is True
+            and existing_meta.get("source") == POST_HOLDINGS_SOURCE_REPAIR_RESTATE
+            and existing_meta.get("n_symbols") == n_symbols
+            and existing_meta.get("as_of") == as_of_str
+        ):
+            entry["written"] = False
+            entry["note"] = "content and sidecar already identical; files left untouched (idempotent)"
+            entry["post_holdings_written"] = True
+            entry["content_matches_after"] = True
+            return entry
+
+    pending_meta = build_post_holdings_meta(
+        as_of=as_of,
+        complete=False,
+        n_symbols=0,
+        source=POST_HOLDINGS_SOURCE_REPAIR_RESTATE,
+        note="pending: restating post_holdings.json (fail-closed)",
+    )
+    write_bytes_atomic(meta_path, json_bytes(pending_meta))
+    write_bytes_atomic(target, data)
+    final_meta = build_post_holdings_meta(
+        as_of=as_of,
+        complete=True,
+        n_symbols=n_symbols,
+        source=POST_HOLDINGS_SOURCE_REPAIR_RESTATE,
+        note=note,
+    )
+    write_bytes_atomic(meta_path, json_bytes(final_meta))
+
+    entry["written"] = True
+    entry["post_holdings_written"] = True
+    entry["content_matches_after"] = md5_file(target) == after_md5
+    return entry
+
+
 _EPHEMERAL_FILE_KEYS = ("md5_live_before", "written", "note")
 _ORIG_BACKUP_KEYS = ("original", "backup", "md5", "verified")
 
@@ -2532,9 +2708,10 @@ def repair_2026_10_27_post_holdings(
             f"10-27/post_holdings.json 的幽灵仓股数不是 {PHANTOM_SHARES}: {phantom_seen}"
         )
 
-    entry = _write_restated_file(
-        target,
+    entry = write_restated_post_holdings(
+        run_dir,
         recomputed_raw,
+        as_of="2026-10-27",
         dry_run=dry_run,
         action=(
             "overwrite with audited book (= post_holdings.recomputed.json, byte-identical); "
