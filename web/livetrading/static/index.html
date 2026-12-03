@@ -593,6 +593,37 @@
         </div>
     </div>
 
+    <!-- Modal: Void Single BUY/SELL Order Symbol (VT4) -->
+    <div class="modal" id="modal-void-ticket">
+        <div class="modal-dialog" style="max-width: 520px;">
+            <div class="modal-header">
+                <h3>⛔ 作废单笔调仓指令 (Void Order Symbol)</h3>
+                <button class="btn-close" id="btn-close-void-ticket-modal">&times;</button>
+            </div>
+            <div class="modal-body">
+                <div class="order-detail-card mb-3">
+                    <div class="order-detail-card-title">📋 待作废订单摘要</div>
+                    <div class="order-detail-card-body font-mono" id="void-ticket-summary">--</div>
+                </div>
+                <p class="text-muted" style="font-size: 12px; margin-bottom: 12px;">
+                    作废操作仅原子写入 <code>.voided.json</code> 侧车标记，绝不篡改原始工单与历史归档；次日种子持仓、虚拟状态与防回声追买将仅剔除该标的，同票其余标的照常生效。
+                </p>
+                <div class="form-group mb-3">
+                    <label for="void-ticket-reason">作废理由 <span class="text-danger">*</span></label>
+                    <input type="text" id="void-ticket-reason" class="form-control" placeholder="例如：涨停买不进 / 停牌 / 人工风控否决" />
+                </div>
+                <div class="form-group">
+                    <label for="void-ticket-note">补充备注（可选）</label>
+                    <textarea id="void-ticket-note" class="form-control" rows="2" placeholder="可选：记录券商拒单原因或人工复核备注"></textarea>
+                </div>
+            </div>
+            <div class="modal-footer">
+                <button id="btn-cancel-void-ticket" class="btn btn-secondary">取消</button>
+                <button id="btn-confirm-void-ticket" class="btn btn-danger">确认作废该标的</button>
+            </div>
+        </div>
+    </div>
+
     <!-- Global Loading Overlay -->
     <div id="loading-overlay" class="loading-overlay">
         <div class="loading-card">

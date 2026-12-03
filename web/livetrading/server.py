@@ -29,8 +29,10 @@ try:
         RunHealthRequest,
         RunResponse,
         SettingsModel,
+        VoidTicketSymbolRequest,
     )
     from .storage import (
+        DuplicateVoidError,
         ENTRY_COST_BASIS_SOURCE_FIELD,
         ENTRY_COST_BASIS_SOURCE_OPERATOR_FILL,
         ENTRY_PRICE_APPROX_FIELD,
@@ -39,6 +41,8 @@ try:
         ENTRY_PRICES_SOURCE_DATE_FIELD,
         StorageManager,
         UnconfirmedPlanBookSaveError,
+        is_instance_dir_name,
+        validate_date_str,
     )
 except (ImportError, ValueError):
     from execution_service import ExecutionService, normalize_intraday_publish_after
@@ -52,8 +56,10 @@ except (ImportError, ValueError):
         RunHealthRequest,
         RunResponse,
         SettingsModel,
+        VoidTicketSymbolRequest,
     )
     from storage import (
+        DuplicateVoidError,
         ENTRY_COST_BASIS_SOURCE_FIELD,
         ENTRY_COST_BASIS_SOURCE_OPERATOR_FILL,
         ENTRY_PRICE_APPROX_FIELD,
@@ -62,6 +68,8 @@ except (ImportError, ValueError):
         ENTRY_PRICES_SOURCE_DATE_FIELD,
         StorageManager,
         UnconfirmedPlanBookSaveError,
+        is_instance_dir_name,
+        validate_date_str,
     )
 
 
@@ -739,6 +747,125 @@ def create_app(storage: Optional[StorageManager] = None) -> FastAPI:
             media_type="text/csv",
             headers={"Content-Disposition": f"attachment; filename={filename}"},
         )
+
+    @app.post("/api/tickets/void", summary="Void a single BUY/SELL order symbol in an archived ticket (VT4)")
+    async def void_ticket_symbol_endpoint(req: VoidTicketSymbolRequest) -> Dict[str, Any]:
+        for field_name, raw_val in (
+            ("strategy_key", req.strategy_key),
+            ("universe_key", req.universe_key),
+            ("matrix_id", req.matrix_id),
+            ("date_str", req.date_str),
+            ("instance", req.instance),
+        ):
+            if raw_val is not None and any(tok in str(raw_val) for tok in ("..", "/", "\\")):
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Invalid path characters in '{field_name}'",
+                )
+
+        if req.date_str is not None and str(req.date_str).strip():
+            clean_date = validate_date_str(req.date_str)
+            if not clean_date:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Invalid date_str format (expected YYYY-MM-DD): {req.date_str!r}",
+                )
+        else:
+            clean_date = storage.market_clock_date()
+
+        run_dir: Optional[str] = None
+        ticket_kind: Optional[str] = None
+        if req.matrix_id and str(req.matrix_id).strip():
+            run_dir = storage.get_multi_netting_run_dir(req.matrix_id, clean_date)
+            ticket_kind = "netted_trading_ticket"
+        elif req.strategy_key and req.universe_key:
+            if req.instance and str(req.instance).strip():
+                inst = str(req.instance).strip()
+                if not is_instance_dir_name(inst):
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Invalid instance directory name: {req.instance!r}",
+                    )
+                base_dir = storage.find_existing_run_base_dir(
+                    req.strategy_key, req.universe_key, clean_date
+                )
+                if not base_dir:
+                    raise HTTPException(
+                        status_code=404,
+                        detail=f"No run archive found for '{req.strategy_key}/{req.universe_key}/{clean_date}'",
+                    )
+                run_dir = os.path.join(base_dir, inst)
+            else:
+                run_dir = storage.find_existing_run_dir(
+                    req.strategy_key, req.universe_key, clean_date
+                )
+                if not run_dir:
+                    matching = [
+                        r
+                        for r in storage.list_runs(
+                            strategy_key=req.strategy_key,
+                            universe_key=req.universe_key,
+                        )
+                        if r["date"] == clean_date
+                    ]
+                    if matching:
+                        run_dir = matching[0]["path"]
+            ticket_kind = "live_trading_ticket"
+        elif not req.strategy_key and not req.universe_key:
+            base_dir = os.path.join(storage.archive_dir, clean_date)
+            if req.instance and str(req.instance).strip():
+                inst = str(req.instance).strip()
+                if not is_instance_dir_name(inst):
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Invalid instance directory name: {req.instance!r}",
+                    )
+                run_dir = os.path.join(base_dir, inst)
+            else:
+                run_dir = base_dir
+        else:
+            cand_netted = (
+                storage.get_multi_netting_run_dir(req.strategy_key, clean_date)
+                if req.strategy_key
+                else None
+            )
+            if cand_netted and os.path.isdir(cand_netted):
+                run_dir = cand_netted
+                ticket_kind = "netted_trading_ticket"
+            else:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Both strategy_key and universe_key are required (or provide matrix_id).",
+                )
+
+        if not run_dir or not os.path.isdir(run_dir):
+            raise HTTPException(
+                status_code=404,
+                detail=f"Run directory not found for date '{clean_date}'",
+            )
+
+        try:
+            result = storage.void_ticket_symbol(
+                run_dir=run_dir,
+                symbol=req.symbol,
+                reason=req.reason,
+                note=req.note,
+                voided_by=req.voided_by,
+                ticket_kind=ticket_kind,
+            )
+        except DuplicateVoidError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        return {
+            "status": "success",
+            "voided_ticket": result["voided_ticket"],
+            "post_holdings": result["post_holdings"],
+            "run_dir": run_dir,
+        }
 
     # --------------------------------------------------------------------------
     # Static Assets & Webpage Serving

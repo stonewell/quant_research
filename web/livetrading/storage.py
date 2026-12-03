@@ -906,17 +906,185 @@ def _same_book(left: Optional[Dict[str, Any]], right: Optional[Dict[str, Any]]) 
     return True
 
 
+class DuplicateVoidError(ValueError):
+    """Raised when a ticket or symbol has already been voided (HTTP 409)."""
+
+
+def _read_voided_ticket_info(
+    run_dir: Optional[str],
+    ticket_names: Tuple[str, ...] = ("live_trading_ticket", "netted_trading_ticket"),
+) -> Dict[str, Any]:
+    """Read `<name>.voided.json` marker metadata in `run_dir` (VT1 + VT4 subset extension).
+
+    Returns:
+      {
+        "has_void": bool,
+        "whole_ticket": bool,
+        "voided_symbols": Set[str],
+        "entries": Dict[str, dict],
+        "marker_path": Optional[str],
+        "raw": Optional[dict],
+      }
+
+    Backward compatibility & fail-closed:
+      * A marker file WITHOUT a `voided_symbols` key (legacy VT1 whole-ticket void) or
+        with corrupted/unreadable JSON is treated as `whole_ticket=True`.
+      * A marker file WITH `voided_symbols` (dict or list) is treated as symbol-level
+        partial void (`whole_ticket=False`, `voided_symbols` normalized to uppercase).
+    """
+    result: Dict[str, Any] = {
+        "has_void": False,
+        "whole_ticket": False,
+        "voided_symbols": set(),
+        "entries": {},
+        "marker_path": None,
+        "raw": None,
+    }
+    if not run_dir or not os.path.isdir(run_dir):
+        return result
+
+    for name in ticket_names:
+        marker_path = os.path.join(run_dir, f"{name}.voided.json")
+        if not os.path.exists(marker_path):
+            continue
+        result["has_void"] = True
+        if result["marker_path"] is None:
+            result["marker_path"] = marker_path
+        try:
+            with open(marker_path, "r", encoding="utf-8") as fh:
+                raw = json.load(fh)
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            result["whole_ticket"] = True
+            continue
+        if not isinstance(raw, dict):
+            result["whole_ticket"] = True
+            continue
+        if result["raw"] is None:
+            result["raw"] = raw
+        if "voided_symbols" not in raw:
+            result["whole_ticket"] = True
+            continue
+        vs = raw.get("voided_symbols")
+        if isinstance(vs, dict):
+            for k, v in vs.items():
+                sym = str(k).strip().upper()
+                if not sym:
+                    continue
+                result["voided_symbols"].add(sym)
+                result["entries"][sym] = dict(v) if isinstance(v, dict) else {"symbol": sym}
+        elif isinstance(vs, list):
+            for item in vs:
+                if isinstance(item, dict):
+                    sym = str(item.get("symbol", "")).strip().upper()
+                    if sym:
+                        result["voided_symbols"].add(sym)
+                        result["entries"][sym] = dict(item)
+                else:
+                    sym = str(item).strip().upper()
+                    if sym:
+                        result["voided_symbols"].add(sym)
+                        result["entries"][sym] = {"symbol": sym}
+        else:
+            result["whole_ticket"] = True
+    return result
+
+
+def _extract_numeric_shares(val: Any) -> Optional[float]:
+    if isinstance(val, dict):
+        val = val.get("shares")
+    if isinstance(val, bool) or val is None:
+        return None
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(num):
+        return None
+    return num
+
+
+def _apply_partial_void_to_planned_book(
+    run_dir: str,
+    base_book: Dict[str, Any],
+    ticket_names: Tuple[str, ...],
+    voided_symbols: Set[str],
+) -> Dict[str, Any]:
+    """Revert ONLY `voided_symbols` in `base_book` back to pre-trade shares (in-memory).
+
+    For each symbol in `voided_symbols`:
+      1. Look up pre-trade `current_shares` from the round's ticket row;
+      2. If absent, fall back to `holdings.json` / `current_holdings.json` in `run_dir`;
+      3. If pre-trade shares > 0, restore that share count; if <= 0, remove the symbol.
+    Non-voided symbols keep their post-trade shares from `base_book`.
+    Never modifies `post_holdings.json` on disk.
+    """
+    if not voided_symbols:
+        return dict(base_book)
+
+    voided_upper = {str(s).strip().upper() for s in voided_symbols if str(s).strip()}
+    if not voided_upper:
+        return dict(base_book)
+
+    ticket = _load_ticket_from_run_dir(run_dir, ticket_names)
+    rows = ticket_order_rows(ticket)
+    pre_from_ticket: Dict[str, Tuple[str, float]] = {}
+    for r in rows:
+        if not isinstance(r, dict):
+            continue
+        raw_sym = str(r.get("symbol", "")).strip()
+        if not raw_sym:
+            continue
+        sym_u = raw_sym.upper()
+        cur_sh = _extract_numeric_shares(r.get("current_shares"))
+        if cur_sh is not None:
+            pre_from_ticket[sym_u] = (raw_sym, cur_sh)
+
+    pre_from_snapshot: Dict[str, Tuple[str, float]] = {}
+    for fname in ("holdings.json", "current_holdings.json"):
+        snap_path = os.path.join(run_dir, fname)
+        if os.path.exists(snap_path):
+            try:
+                with open(snap_path, "r", encoding="utf-8") as fh:
+                    snap_data = json.load(fh)
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                snap_data = None
+            if isinstance(snap_data, dict):
+                for k, v in snap_data.items():
+                    raw_sym = str(k).strip()
+                    if not raw_sym:
+                        continue
+                    sh = _extract_numeric_shares(v)
+                    if sh is not None:
+                        pre_from_snapshot[raw_sym.upper()] = (raw_sym, sh)
+                break
+
+    result: Dict[str, Any] = {}
+    existing_casing: Dict[str, str] = {}
+    for k, v in base_book.items():
+        ku = str(k).strip().upper()
+        existing_casing[ku] = k
+        if ku not in voided_upper:
+            result[k] = v
+
+    for sym_u in sorted(voided_upper):
+        canonical_sym = existing_casing.get(sym_u, sym_u)
+        pre_sh: Optional[float] = None
+        if sym_u in pre_from_ticket:
+            canonical_sym, pre_sh = pre_from_ticket[sym_u]
+        elif sym_u in pre_from_snapshot:
+            canonical_sym, pre_sh = pre_from_snapshot[sym_u]
+        if pre_sh is not None and pre_sh > 0:
+            result[canonical_sym] = int(pre_sh) if float(pre_sh).is_integer() else float(pre_sh)
+
+    return result
+
+
 def _run_dir_has_voided_ticket(
     run_dir: Optional[str],
     ticket_names: Tuple[str, ...] = ("live_trading_ticket", "netted_trading_ticket"),
 ) -> bool:
     """True if `run_dir` carries a `<name>.voided.json` marker for any name in `ticket_names`."""
-    if not run_dir or not os.path.isdir(run_dir):
-        return False
-    for name in ticket_names:
-        if os.path.exists(os.path.join(run_dir, f"{name}.voided.json")):
-            return True
-    return False
+    return bool(_read_voided_ticket_info(run_dir, ticket_names)["has_void"])
 
 
 def plan_post_holdings_meta_backfill(
@@ -2771,23 +2939,36 @@ class StorageManager:
         if not run_dir or not os.path.isdir(run_dir):
             return None
 
-        if not _run_dir_has_voided_ticket(run_dir):
+        void_info = _read_voided_ticket_info(run_dir)
+        if not void_info["whole_ticket"]:
+            base_book: Optional[Dict[str, Any]] = None
             # 1. Check if post_holdings.json exists
             # (D5) Through the sidecar, so an EMPTY book (`{}` = all cash) is returned as `{}`
             # while a missing/incomplete one falls through instead of masquerading as "flat".
             post_status = self.post_holdings_meta_status(run_dir)
             if post_status.get("available") and isinstance(post_status.get("book"), dict):
-                return post_status["book"]
+                base_book = post_status["book"]
 
             # 2. Check ticket for target_shares
-            ticket = self._load_json(os.path.join(run_dir, "live_trading_ticket.json"))
-            if not ticket:
-                csv_path = os.path.join(run_dir, "live_trading_ticket.csv")
-                if os.path.exists(csv_path):
-                    ticket = parse_ticket_csv(csv_path)
-            target_holdings = post_holdings_from_ticket(ticket)
-            if target_holdings is not None:
-                return target_holdings
+            if base_book is None:
+                ticket = self._load_json(os.path.join(run_dir, "live_trading_ticket.json"))
+                if not ticket:
+                    csv_path = os.path.join(run_dir, "live_trading_ticket.csv")
+                    if os.path.exists(csv_path):
+                        ticket = parse_ticket_csv(csv_path)
+                target_holdings = post_holdings_from_ticket(ticket)
+                if target_holdings is not None:
+                    base_book = target_holdings
+
+            if base_book is not None:
+                if void_info["has_void"] and void_info["voided_symbols"]:
+                    return _apply_partial_void_to_planned_book(
+                        run_dir,
+                        base_book,
+                        ("live_trading_ticket", "netted_trading_ticket"),
+                        void_info["voided_symbols"],
+                    )
+                return base_book
 
         # 3. Fallback to holdings.json or current_holdings.json in the run dir
         for fname in ("holdings.json", "current_holdings.json"):
@@ -3836,21 +4017,184 @@ class StorageManager:
         """
         if not run_dir or not os.path.isdir(run_dir):
             return None
-        if _run_dir_has_voided_ticket(run_dir, ticket_names):
+        void_info = _read_voided_ticket_info(run_dir, ticket_names)
+        if void_info["whole_ticket"]:
             return None
+        base_book: Optional[Dict[str, Any]] = None
         post_status = self.post_holdings_meta_status(run_dir)
         if post_status.get("available") and isinstance(post_status.get("book"), dict):
-            return post_status["book"]
-        for name in ticket_names:
-            ticket = self._load_json(os.path.join(run_dir, f"{name}.json"), default=None)
-            if not ticket:
-                csv_path = os.path.join(run_dir, f"{name}.csv")
-                if os.path.exists(csv_path):
-                    ticket = parse_ticket_csv(csv_path)
-            plan = post_holdings_from_ticket(ticket)
-            if plan is not None:
-                return plan
-        return None
+            base_book = post_status["book"]
+        if base_book is None:
+            for name in ticket_names:
+                ticket = self._load_json(os.path.join(run_dir, f"{name}.json"), default=None)
+                if not ticket:
+                    csv_path = os.path.join(run_dir, f"{name}.csv")
+                    if os.path.exists(csv_path):
+                        ticket = parse_ticket_csv(csv_path)
+                plan = post_holdings_from_ticket(ticket)
+                if plan is not None:
+                    base_book = plan
+                    break
+        if base_book is None:
+            return None
+        if void_info["has_void"] and void_info["voided_symbols"]:
+            return _apply_partial_void_to_planned_book(
+                run_dir, base_book, ticket_names, void_info["voided_symbols"]
+            )
+        return base_book
+
+    def void_ticket_symbol(
+        self,
+        run_dir: str,
+        symbol: str,
+        reason: str,
+        note: str = "",
+        voided_by: str = "operator",
+        ticket_kind: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Atomically record a symbol-level BUY/SELL void in `<ticket_stem>.voided.json`.
+
+        Immutable-archive contract (VT4):
+          * ONLY writes/merges `<ticket_stem>.voided.json` inside `run_dir`.
+          * NEVER modifies or deletes the original ticket, `post_holdings.json`,
+            `account_state.json`, or `summary.json`.
+          * Rejects non-BUY/SELL rows or zero-share rows (`ValueError` -> HTTP 400).
+          * Rejects duplicate symbol void or whole-ticket voided runs (`DuplicateVoidError` -> HTTP 409).
+        """
+        safe_dir = self._assert_inside_archive(run_dir)
+        if not os.path.isdir(safe_dir):
+            raise FileNotFoundError(f"Run directory not found: {run_dir}")
+
+        sym_upper = str(symbol or "").strip().upper()
+        if not sym_upper:
+            raise ValueError("symbol must be non-empty")
+
+        clean_reason = str(reason or "").strip()
+        if not clean_reason:
+            raise ValueError("reason must be non-empty")
+
+        clean_note = str(note or "").strip()
+        clean_by = str(voided_by or "operator").strip() or "operator"
+
+        if ticket_kind:
+            if ticket_kind not in ("live_trading_ticket", "netted_trading_ticket"):
+                raise ValueError(f"Unsupported ticket_kind: {ticket_kind!r}")
+            candidate_stems: Tuple[str, ...] = (ticket_kind,)
+        else:
+            candidate_stems = ("live_trading_ticket", "netted_trading_ticket")
+
+        ticket_stem: Optional[str] = None
+        ticket_obj: Any = None
+        for stem in candidate_stems:
+            json_path = os.path.join(safe_dir, f"{stem}.json")
+            csv_path = os.path.join(safe_dir, f"{stem}.csv")
+            if os.path.exists(json_path):
+                ticket_stem = stem
+                ticket_obj = self._load_json(json_path, default=None)
+                break
+            if os.path.exists(csv_path):
+                ticket_stem = stem
+                ticket_obj = parse_ticket_csv(csv_path)
+                break
+
+        if ticket_stem is None or ticket_obj is None:
+            raise FileNotFoundError(f"No trading ticket found in {safe_dir}")
+
+        rows = ticket_order_rows(ticket_obj)
+        matched_row: Optional[Dict[str, Any]] = None
+        for r in rows:
+            if not isinstance(r, dict):
+                continue
+            if str(r.get("symbol", "")).strip().upper() == sym_upper:
+                matched_row = r
+                break
+
+        if matched_row is None:
+            raise ValueError(f"Symbol {sym_upper!r} not found in {ticket_stem}")
+
+        action = str(matched_row.get("action", "")).strip().upper()
+        raw_delta = (
+            matched_row.get("delta_shares")
+            if matched_row.get("delta_shares") is not None
+            else matched_row.get("shares")
+        )
+        delta_num = _extract_numeric_shares(raw_delta)
+        if action not in ("BUY", "SELL") or delta_num is None or abs(delta_num) <= 0:
+            raise ValueError(
+                f"Only BUY/SELL orders with non-zero shares can be voided "
+                f"(symbol={sym_upper!r}, action={action!r}, delta_shares={raw_delta!r})"
+            )
+
+        void_info = _read_voided_ticket_info(safe_dir, (ticket_stem,))
+        if void_info["whole_ticket"]:
+            raise DuplicateVoidError(
+                f"Ticket '{ticket_stem}' in {safe_dir} is already whole-ticket voided"
+            )
+        if sym_upper in void_info["voided_symbols"]:
+            raise DuplicateVoidError(
+                f"Symbol '{sym_upper}' is already voided in '{ticket_stem}'"
+            )
+
+        exec_date: Optional[str] = None
+        if isinstance(ticket_obj, dict):
+            exec_date = ticket_obj.get("execution_date") or ticket_obj.get("as_of")
+        if not exec_date:
+            summary_obj = self._load_json(os.path.join(safe_dir, "summary.json"), default={})
+            if isinstance(summary_obj, dict):
+                exec_date = summary_obj.get("execution_date") or summary_obj.get("date")
+        if not exec_date:
+            base = os.path.basename(safe_dir)
+            parent_base = os.path.basename(os.path.dirname(safe_dir))
+            if validate_date_str(base):
+                exec_date = base
+            elif validate_date_str(parent_base):
+                exec_date = parent_base
+
+        now_iso = datetime.now().isoformat(timespec="seconds")
+        delta_val: Any = int(delta_num) if float(delta_num).is_integer() else float(delta_num)
+        cur_sh = _extract_numeric_shares(matched_row.get("current_shares"))
+        tgt_sh = _extract_numeric_shares(matched_row.get("target_shares"))
+        entry: Dict[str, Any] = {
+            "symbol": sym_upper,
+            "action": action,
+            "delta_shares": delta_val,
+            "current_shares": (
+                int(cur_sh) if cur_sh is not None and float(cur_sh).is_integer() else cur_sh
+            ),
+            "target_shares": (
+                int(tgt_sh) if tgt_sh is not None and float(tgt_sh).is_integer() else tgt_sh
+            ),
+            "voided_at": now_iso,
+            "voided_by": clean_by,
+            "reason": clean_reason,
+            "note": clean_note,
+        }
+
+        voided_symbols_map: Dict[str, Any] = dict(void_info["entries"])
+        voided_symbols_map[sym_upper] = entry
+
+        payload: Dict[str, Any] = {
+            "ticket": f"{ticket_stem}.json",
+            "execution_date": exec_date,
+            "voided_at": now_iso,
+            "voided_by": clean_by,
+            "reason": clean_reason,
+            "note": clean_note,
+            "voided_symbols": voided_symbols_map,
+        }
+
+        marker_path = os.path.join(safe_dir, f"{ticket_stem}.voided.json")
+        self._save_json(marker_path, payload)
+
+        adjusted_book = self._planned_book_from_run_dir(safe_dir, (ticket_stem,))
+        if adjusted_book is None:
+            adjusted_book = self.extract_post_run_holdings(safe_dir) or {}
+
+        return {
+            "voided_ticket": payload,
+            "post_holdings": adjusted_book,
+            "marker_path": marker_path,
+        }
 
     def get_previous_post_holdings(
         self,
@@ -5362,6 +5706,7 @@ class StorageManager:
 
         friction_savings = self._load_json(os.path.join(run_dir, "friction_savings_report.json"))
         sub_ledgers = self._load_json(os.path.join(run_dir, "sub_ledgers.json"))
+        void_info = _read_voided_ticket_info(run_dir)
 
         bundle: Dict[str, Any] = {
             "date": date_str,
@@ -5377,6 +5722,7 @@ class StorageManager:
             "health_report": self._load_json(os.path.join(run_dir, "stage1_health_report.json")),
             # (LV2) ROWS, always a list -- the envelope's timing lives in the key below.
             "trading_ticket": ticket_rows,
+            "voided_ticket": void_info["raw"] if void_info["has_void"] else None,
             "friction_savings": friction_savings,
             "sub_ledgers": sub_ledgers,
             "summary": summary_data,
@@ -5562,11 +5908,13 @@ class StorageManager:
         ledgers_json = self._load_json(os.path.join(run_dir, "sub_ledgers.json"), default={})
         summary_json = self._load_json(os.path.join(run_dir, "summary.json"), default={})
 
+        void_info = _read_voided_ticket_info(run_dir, ("netted_trading_ticket",))
         return {
             "date": date_str,
             "matrix_id": matrix_id,
             "path": run_dir,
             "trading_ticket": ticket_json,
+            "voided_ticket": void_info["raw"] if void_info["has_void"] else None,
             "friction_savings": savings_json,
             "sub_ledgers": ledgers_json,
             "summary": summary_json,

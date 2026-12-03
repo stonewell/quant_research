@@ -58,6 +58,10 @@
         // contract explicit so a future `dispatchEvent(new Event("input"))` stays safe.
         isProgrammaticNavWrite: false,
         activeTicket: [],
+        activeVoidedTicket: null,
+        activeRunInstance: null,
+        activeRunMatrixId: null,
+        pendingVoidRow: null,
         activeHealth: null,
         activeFrictionSavings: null,
         activeSubLedgers: null,
@@ -259,6 +263,15 @@
         modalDimensionSignals: document.getElementById("modal-dimension-signals"),
         modalRiskChecks: document.getElementById("modal-risk-checks"),
         modalLotRounding: document.getElementById("modal-lot-rounding"),
+
+        // Void Ticket Symbol Modal Elements (VT4)
+        modalVoidTicket: document.getElementById("modal-void-ticket"),
+        voidTicketSummary: document.getElementById("void-ticket-summary"),
+        voidTicketReason: document.getElementById("void-ticket-reason"),
+        voidTicketNote: document.getElementById("void-ticket-note"),
+        btnCloseVoidTicketModal: document.getElementById("btn-close-void-ticket-modal"),
+        btnCancelVoidTicket: document.getElementById("btn-cancel-void-ticket"),
+        btnConfirmVoidTicket: document.getElementById("btn-confirm-void-ticket"),
 
         // Running overlay & toast
         loadingOverlay: document.getElementById("loading-overlay"),
@@ -556,11 +569,15 @@
 
     function renderRunBundle(bundle) {
         if (!bundle) return;
+        state.activeVoidedTicket = bundle.voided_ticket || null;
+        state.activeRunInstance = bundle.instance || null;
+        state.activeRunMatrixId = bundle.matrix_id || (bundle.summary && bundle.summary.matrix_id) || null;
         if (bundle.health_report) {
             renderHealthReport(bundle.health_report);
         }
         if (bundle.trading_ticket) {
-            renderTradingTicket(bundle.trading_ticket);
+            state.activeTicket = bundle.trading_ticket;
+            renderTradingTicket(bundle.trading_ticket, state.activeVoidedTicket);
             el.btnDownloadCsv.disabled = false;
         }
         if (bundle.friction_savings) {
@@ -1039,6 +1056,12 @@
         if (el.btnCloseOrderDetailModal) el.btnCloseOrderDetailModal.addEventListener("click", () => el.modalOrderDetail && el.modalOrderDetail.classList.remove("active"));
         if (el.btnCloseOrderDetailFooter) el.btnCloseOrderDetailFooter.addEventListener("click", () => el.modalOrderDetail && el.modalOrderDetail.classList.remove("active"));
         if (el.modalOrderDetail) el.modalOrderDetail.addEventListener("click", (e) => { if (e.target === el.modalOrderDetail) el.modalOrderDetail.classList.remove("active"); });
+
+        // Void Ticket Symbol Modal (VT4)
+        if (el.btnCloseVoidTicketModal) el.btnCloseVoidTicketModal.addEventListener("click", closeVoidTicketModal);
+        if (el.btnCancelVoidTicket) el.btnCancelVoidTicket.addEventListener("click", closeVoidTicketModal);
+        if (el.modalVoidTicket) el.modalVoidTicket.addEventListener("click", (e) => { if (e.target === el.modalVoidTicket) closeVoidTicketModal(); });
+        if (el.btnConfirmVoidTicket) el.btnConfirmVoidTicket.addEventListener("click", submitVoidTicketSymbol);
 
         // Strategy, Universe & Data Provider Change
         el.selectStrategy.addEventListener("change", () => {
@@ -2701,11 +2724,14 @@
             }
 
             state.activeTicket = data.trading_ticket || [];
+            state.activeVoidedTicket = data.voided_ticket || null;
+            state.activeRunInstance = data.instance || null;
+            state.activeRunMatrixId = data.matrix_id || state.selectedMatrixId || null;
             state.activeFrictionSavings = data.friction_savings || null;
             state.activeSubLedgers = data.sub_ledgers || null;
 
             if (data.trading_ticket) {
-                renderTradingTicket(data.trading_ticket);
+                renderTradingTicket(data.trading_ticket, state.activeVoidedTicket);
                 if (el.btnDownloadCsv) el.btnDownloadCsv.disabled = false;
             }
             if (data.friction_savings) {
@@ -2807,8 +2833,12 @@
             if (data.health_report) {
                 renderHealthReport(data.health_report);
             }
+            state.activeVoidedTicket = data.voided_ticket || null;
+            state.activeRunInstance = data.instance || null;
+            state.activeRunMatrixId = null;
             if (data.trading_ticket) {
-                renderTradingTicket(data.trading_ticket);
+                state.activeTicket = data.trading_ticket;
+                renderTradingTicket(data.trading_ticket, state.activeVoidedTicket);
                 el.btnDownloadCsv.disabled = false;
             }
             if (data.account_state) {
@@ -2942,10 +2972,13 @@
                     throw new Error(`Stage 2 多策略撮合失败: ${dataDeploy.message}`);
                 }
                 state.activeTicket = dataDeploy.trading_ticket || [];
+                state.activeVoidedTicket = dataDeploy.voided_ticket || null;
+                state.activeRunInstance = dataDeploy.instance || null;
+                state.activeRunMatrixId = dataDeploy.matrix_id || state.selectedMatrixId || null;
                 state.activeFrictionSavings = dataDeploy.friction_savings || null;
                 state.activeSubLedgers = dataDeploy.sub_ledgers || null;
                 if (dataDeploy.trading_ticket) {
-                    renderTradingTicket(dataDeploy.trading_ticket);
+                    renderTradingTicket(dataDeploy.trading_ticket, state.activeVoidedTicket);
                     if (el.btnDownloadCsv) el.btnDownloadCsv.disabled = false;
                 }
                 if (dataDeploy.friction_savings) {
@@ -2972,8 +3005,12 @@
                 if (dataDeploy.status === "error") {
                     throw new Error(`Stage 2 失败: ${dataDeploy.message}`);
                 }
+                state.activeVoidedTicket = dataDeploy.voided_ticket || null;
+                state.activeRunInstance = dataDeploy.instance || null;
+                state.activeRunMatrixId = null;
                 if (dataDeploy.trading_ticket) {
-                    renderTradingTicket(dataDeploy.trading_ticket);
+                    state.activeTicket = dataDeploy.trading_ticket;
+                    renderTradingTicket(dataDeploy.trading_ticket, state.activeVoidedTicket);
                     el.btnDownloadCsv.disabled = false;
                 }
                 if (dataDeploy.account_state) {
@@ -3237,7 +3274,115 @@
         return td;
     }
 
-    function renderTradingTicket(ticketRows) {
+    function _resolveVoidedEntryForSymbol(voidedTicket, symbol) {
+        if (!voidedTicket || typeof voidedTicket !== "object") return null;
+        const symUpper = String(symbol || "").trim().toUpperCase();
+        if (!symUpper) return null;
+        if (!Object.prototype.hasOwnProperty.call(voidedTicket, "voided_symbols")) {
+            return {
+                whole_ticket: true,
+                reason: voidedTicket.reason || "整票已作废",
+                note: voidedTicket.note || "",
+            };
+        }
+        const vs = voidedTicket.voided_symbols;
+        if (vs && !Array.isArray(vs) && typeof vs === "object") {
+            for (const [k, v] of Object.entries(vs)) {
+                if (String(k).trim().toUpperCase() === symUpper) {
+                    return Object.assign({ whole_ticket: false }, (v && typeof v === "object") ? v : { symbol: symUpper });
+                }
+            }
+            return null;
+        }
+        if (Array.isArray(vs)) {
+            for (const item of vs) {
+                const itemSym = (item && typeof item === "object")
+                    ? String(item.symbol || "").trim().toUpperCase()
+                    : String(item || "").trim().toUpperCase();
+                if (itemSym === symUpper) {
+                    return Object.assign({ whole_ticket: false }, (item && typeof item === "object") ? item : { symbol: symUpper });
+                }
+            }
+        }
+        return null;
+    }
+
+    function openVoidTicketModal(row) {
+        if (!el.modalVoidTicket || !row) return;
+        state.pendingVoidRow = row;
+        const sym = String(row.symbol || "").trim().toUpperCase();
+        const name = resolveStockDisplayName(row.symbol, row.name);
+        const verdict = resolveTicketActionBadge(row);
+        const deltaSh = row.delta_shares !== undefined && row.delta_shares !== null ? row.delta_shares : (row.shares || 0);
+        if (el.voidTicketSummary) {
+            el.voidTicketSummary.textContent = `${sym} (${name}) | ${verdict.key} | 股数: ${deltaSh > 0 ? "+" : ""}${Number(deltaSh).toLocaleString()}`;
+        }
+        if (el.voidTicketReason) el.voidTicketReason.value = "";
+        if (el.voidTicketNote) el.voidTicketNote.value = "";
+        el.modalVoidTicket.classList.add("active");
+        if (el.voidTicketReason) el.voidTicketReason.focus();
+    }
+
+    function closeVoidTicketModal() {
+        if (el.modalVoidTicket) el.modalVoidTicket.classList.remove("active");
+        state.pendingVoidRow = null;
+    }
+
+    async function submitVoidTicketSymbol() {
+        const row = state.pendingVoidRow;
+        if (!row) return;
+        const reason = el.voidTicketReason ? el.voidTicketReason.value.trim() : "";
+        const note = el.voidTicketNote ? el.voidTicketNote.value.trim() : "";
+        if (!reason) {
+            showToast("请填写作废理由！", "warning");
+            if (el.voidTicketReason) el.voidTicketReason.focus();
+            return;
+        }
+
+        const keys = getActiveKeys();
+        const dateStr = (el.inputDate && el.inputDate.value) ? el.inputDate.value.trim() : state.currentDate;
+        const payload = {
+            symbol: String(row.symbol || "").trim().toUpperCase(),
+            reason,
+            note,
+            date_str: dateStr,
+            instance: state.activeRunInstance || null,
+            voided_by: "operator",
+        };
+        if (state.activeRunMatrixId || state.mode === "multi") {
+            payload.matrix_id = state.activeRunMatrixId || state.selectedMatrixId || null;
+        } else {
+            payload.strategy_key = keys.stratKey || null;
+            payload.universe_key = keys.univKey || null;
+        }
+
+        if (el.btnConfirmVoidTicket) el.btnConfirmVoidTicket.disabled = true;
+        try {
+            const res = await fetch("/api/tickets/void", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify(payload),
+            });
+            const resp = await res.json();
+            if (!res.ok) {
+                throw new Error((resp && (resp.detail || resp.message)) || `作废失败 (HTTP ${res.status})`);
+            }
+            state.activeVoidedTicket = resp.voided_ticket || null;
+            renderTradingTicket(state.activeTicket, state.activeVoidedTicket);
+            if (resp.post_holdings && typeof resp.post_holdings === "object") {
+                state.holdings = resp.post_holdings;
+                renderHoldingsTable(resp.post_holdings, null, state.entryPrices);
+            }
+            closeVoidTicketModal();
+            showToast(`已作废 ${payload.symbol} 订单（原票据与历史归档保持不可变）`, "success");
+        } catch (err) {
+            showToast(`作废失败: ${err.message || err}`, "error");
+        } finally {
+            if (el.btnConfirmVoidTicket) el.btnConfirmVoidTicket.disabled = false;
+        }
+    }
+
+    function renderTradingTicket(ticketRows, voidedTicket = state.activeVoidedTicket) {
         el.tbodyOrders.innerHTML = "";
         if (!ticketRows || ticketRows.length === 0) {
             el.tbodyOrders.innerHTML = '<tr><td colspan="13" class="text-center text-muted">今日无需执行任何调仓指令</td></tr>';
@@ -3252,6 +3397,10 @@
 
         ticketRows.forEach(r => {
             const tr = document.createElement("tr");
+            const verdict = resolveTicketActionBadge(r);
+            const rawDeltaShares = r.delta_shares !== undefined && r.delta_shares !== null ? r.delta_shares : (r.shares || 0);
+            const isActionableOrder = (verdict.key === "BUY" || verdict.key === "SELL") && Math.abs(Number(rawDeltaShares) || 0) > 0;
+            const voidedEntry = isActionableOrder ? _resolveVoidedEntryForSymbol(voidedTicket, r.symbol) : null;
 
             // Action Badge -- single source of truth for the row verdict
             // (L2.25). Counting only ever counts what will actually trade, and it
@@ -3261,18 +3410,31 @@
             tdAct.setAttribute("data-label", "动作");
             tdAct.classList.add("col-action", "col-header-group");
             const badge = document.createElement("span");
-            const verdict = resolveTicketActionBadge(r);
             badge.className = verdict.cls;
             badge.setAttribute("data-action-state", verdict.key);
             badge.textContent = verdict.text;
-            if (verdict.key === "SELL") {
-                sellsCount++;
-                totalSellVal += Math.abs(r.trade_value || 0);
-            } else if (verdict.key === "BUY") {
-                buysCount++;
-                totalBuyVal += Math.abs(r.trade_value || 0);
+            if (!voidedEntry) {
+                if (verdict.key === "SELL") {
+                    sellsCount++;
+                    totalSellVal += Math.abs(r.trade_value || 0);
+                } else if (verdict.key === "BUY") {
+                    buysCount++;
+                    totalBuyVal += Math.abs(r.trade_value || 0);
+                }
             }
             tdAct.appendChild(badge);
+            if (voidedEntry) {
+                tr.style.opacity = "0.6";
+                tr.classList.add("ticket-row-voided");
+                const voidBadge = document.createElement("span");
+                voidBadge.className = "badge badge-secondary ms-1";
+                voidBadge.textContent = "⛔ VOIDED (已作废)";
+                const tipParts = [];
+                if (voidedEntry.reason) tipParts.push(`理由: ${voidedEntry.reason}`);
+                if (voidedEntry.note) tipParts.push(`备注: ${voidedEntry.note}`);
+                if (tipParts.length > 0) voidBadge.title = tipParts.join(" | ");
+                tdAct.appendChild(voidBadge);
+            }
 
             const tdSym = document.createElement("td");
             tdSym.className = "font-mono";
@@ -3353,6 +3515,28 @@
                 showOrderDetailModal(r);
             });
             tdReason.appendChild(btnDetail);
+
+            if (isActionableOrder) {
+                if (voidedEntry) {
+                    const btnVoided = document.createElement("button");
+                    btnVoided.type = "button";
+                    btnVoided.className = "btn btn-sm btn-outline-secondary ms-2 py-0 px-1 btn-void-ticket";
+                    btnVoided.textContent = "⛔ 已作废";
+                    btnVoided.disabled = true;
+                    if (voidedEntry.reason) btnVoided.title = `作废理由: ${voidedEntry.reason}`;
+                    tdReason.appendChild(btnVoided);
+                } else {
+                    const btnVoid = document.createElement("button");
+                    btnVoid.type = "button";
+                    btnVoid.className = "btn btn-sm btn-outline-danger ms-2 py-0 px-1 btn-void-ticket";
+                    btnVoid.textContent = "🗑️ 作废";
+                    btnVoid.addEventListener("click", (e) => {
+                        e.stopPropagation();
+                        openVoidTicketModal(r);
+                    });
+                    tdReason.appendChild(btnVoid);
+                }
+            }
 
             tr.appendChild(tdAct);
             tr.appendChild(tdSym);

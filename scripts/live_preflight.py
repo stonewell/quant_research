@@ -945,17 +945,58 @@ VOIDED_TICKET_MARKERS: Tuple[str, ...] = (
 )
 
 
+def _read_voided_ticket_info(
+    run_dir: Optional[str],
+    markers: Tuple[str, ...] = VOIDED_TICKET_MARKERS,
+) -> Tuple[bool, bool, Set[str]]:
+    """Read `<name>.voided.json` marker(s) in `run_dir` (VT1/VT2/VT3 + VT4 subset extension).
+
+    Returns `(has_marker, is_whole_ticket, voided_symbols)`:
+      * No marker -> `(False, False, set())`
+      * Marker without `voided_symbols` key, or unreadable/corrupted JSON (fail-closed)
+        -> `(True, True, set())`
+      * Marker with `voided_symbols` (dict or list) -> `(True, False, uppercase_set)`
+    """
+    if not run_dir or not os.path.isdir(run_dir):
+        return (False, False, set())
+    has_marker = False
+    is_whole_ticket = False
+    voided_symbols: Set[str] = set()
+    for marker in markers:
+        marker_path = os.path.join(run_dir, marker)
+        if not os.path.exists(marker_path):
+            continue
+        has_marker = True
+        raw = _load_json_object(marker_path)
+        if not isinstance(raw, dict) or "voided_symbols" not in raw:
+            is_whole_ticket = True
+            continue
+        vs = raw.get("voided_symbols")
+        if isinstance(vs, dict):
+            for k in vs.keys():
+                sym = str(k).strip().upper()
+                if sym:
+                    voided_symbols.add(sym)
+        elif isinstance(vs, list):
+            for item in vs:
+                if isinstance(item, dict):
+                    sym = str(item.get("symbol", "")).strip().upper()
+                else:
+                    sym = str(item).strip().upper()
+                if sym:
+                    voided_symbols.add(sym)
+        else:
+            is_whole_ticket = True
+    return (has_marker, is_whole_ticket, voided_symbols)
+
+
 def _run_dir_has_voided_ticket(
     run_dir: Optional[str],
     markers: Tuple[str, ...] = VOIDED_TICKET_MARKERS,
 ) -> bool:
     """True if `run_dir` carries a `<name>.voided.json` marker for any marker in `markers`."""
-    if not run_dir or not os.path.isdir(run_dir):
-        return False
-    for marker in markers:
-        if os.path.exists(os.path.join(run_dir, marker)):
-            return True
-    return False
+    has_marker, _, _ = _read_voided_ticket_info(run_dir, markers)
+    return has_marker
 
 
 _TICKET_OR_VOID_FILES: Tuple[str, ...] = (
@@ -1070,8 +1111,8 @@ def collect_recent_voided_buy_symbols(
             if not any(os.path.exists(os.path.join(run_dir, f)) for f in _TICKET_OR_VOID_FILES):
                 continue
 
-            is_voided = _run_dir_has_voided_ticket(run_dir)
-            if not is_voided:
+            has_void, is_whole_void, voided_syms = _read_voided_ticket_info(run_dir)
+            if not has_void:
                 status, _ = snapshot_run_status(run_dir)
                 if status is None:
                     summary_obj = _load_json_object(os.path.join(run_dir, "summary.json"))
@@ -1105,7 +1146,7 @@ def collect_recent_voided_buy_symbols(
                                 sym = str(r.get("symbol", "")).strip()
                                 if sym:
                                     resolved_symbols.add(sym)
-            else:
+            elif is_whole_void:
                 date_evaluated = True
                 for ticket_file in ("live_trading_ticket.json", "netted_trading_ticket.json"):
                     ticket_path = os.path.join(run_dir, ticket_file)
@@ -1140,6 +1181,55 @@ def collect_recent_voided_buy_symbols(
                                         "voided_shares": int(shares_int),
                                         "voided_target_weight": float(tgt_w),
                                     }
+            else:
+                # Partial symbol-level void (VT4): only symbols in `voided_syms` are
+                # flagged as voided_buys; non-voided BUY symbols on a SUCCESS/None round
+                # count as resolved.
+                status, _ = snapshot_run_status(run_dir)
+                if status is None:
+                    summary_obj = _load_json_object(os.path.join(run_dir, "summary.json"))
+                    if isinstance(summary_obj, dict) and summary_obj.get("status"):
+                        status = str(summary_obj.get("status")).strip().upper()
+                is_success_round = status is None or status == "SUCCESS"
+                date_evaluated = True
+                for ticket_file in ("live_trading_ticket.json", "netted_trading_ticket.json"):
+                    ticket_path = os.path.join(run_dir, ticket_file)
+                    if not os.path.exists(ticket_path):
+                        continue
+                    try:
+                        with open(ticket_path, "r", encoding="utf-8") as f:
+                            data = json.load(f)
+                    except Exception:
+                        continue
+                    orders = (
+                        data.get("orders", [])
+                        if isinstance(data, dict)
+                        else (data if isinstance(data, list) else [])
+                    )
+                    for r in orders:
+                        if not isinstance(r, dict):
+                            continue
+                        action = str(r.get("action", "")).strip().upper()
+                        if action == "BUY":
+                            has_shares, shares_int = _parse_buy_order_shares(r)
+                            if (not has_shares) or shares_int > 0:
+                                sym = str(r.get("symbol", "")).strip()
+                                if not sym:
+                                    continue
+                                if sym.upper() in voided_syms:
+                                    if sym not in resolved_symbols and sym not in voided_buys:
+                                        try:
+                                            tgt_w = float(r.get("target_weight") or 0.0)
+                                        except (TypeError, ValueError):
+                                            tgt_w = 0.0
+                                        voided_buys[sym] = {
+                                            "voided_date": str(run_date),
+                                            "run_dir": str(run_dir),
+                                            "voided_shares": int(shares_int),
+                                            "voided_target_weight": float(tgt_w),
+                                        }
+                                elif is_success_round:
+                                    resolved_symbols.add(sym)
 
         if date_evaluated:
             counted_sessions += 1
@@ -1365,10 +1455,11 @@ def list_prior_state_candidates(
             status, status_source = snapshot_run_status(run_dir)
             base_version = _normalise_version_value(state.get("base_version"))
             as_of = _normalise_version_value(state.get("as_of_date"))
+            _, is_whole_void, _ = _read_voided_ticket_info(run_dir)
             eligible, reason = True, "eligible"
             if status is not None and status != "SUCCESS":
                 eligible, reason = False, SKIP_STATUS_NOT_SUCCESS
-            elif _run_dir_has_voided_ticket(run_dir):
+            elif is_whole_void:
                 eligible, reason = False, SKIP_TICKET_VOIDED
             elif as_of is None:
                 eligible, reason = False, SKIP_AS_OF_MISSING
@@ -1432,7 +1523,7 @@ def select_prior_state(
         )
     state = _load_json_object(chosen.path)
     skipped = [c.as_skip_record() for c in candidates if not c.eligible]
-    source = {
+    source: Dict[str, Any] = {
         "path": chosen.path,
         "as_of": chosen.as_of,
         "run_date": chosen.run_date,
@@ -1443,6 +1534,45 @@ def select_prior_state(
         "selection_reason": "newest_successful_snapshot_at_or_before_as_of",
         "skipped": skipped,
     }
+    has_void, is_whole_void, voided_syms = _read_voided_ticket_info(os.path.dirname(chosen.path))
+    if has_void and not is_whole_void and voided_syms and isinstance(state, dict):
+        prior_map = state.get("prior_state") if isinstance(state.get("prior_state"), dict) else {}
+        _reverted_fields = (
+            "lifecycle_states",
+            "entry_prices",
+            "holding_bars",
+            "entry_signal_streak",
+            "zero_target_streak",
+            "last_exit_date",
+        )
+        for field_name in _reverted_fields:
+            cur_val = state.get(field_name)
+            prior_val = prior_map.get(field_name)
+            prior_ci = (
+                {str(k).strip().upper(): (k, v) for k, v in prior_val.items()}
+                if isinstance(prior_val, dict)
+                else {}
+            )
+            if isinstance(cur_val, dict):
+                updated = {
+                    k: v
+                    for k, v in cur_val.items()
+                    if str(k).strip().upper() not in voided_syms
+                }
+                for sym_u in sorted(voided_syms):
+                    if sym_u in prior_ci:
+                        orig_k, orig_v = prior_ci[sym_u]
+                        updated[orig_k] = orig_v
+                state[field_name] = updated
+            elif prior_ci:
+                restored = {}
+                for sym_u in sorted(voided_syms):
+                    if sym_u in prior_ci:
+                        orig_k, orig_v = prior_ci[sym_u]
+                        restored[orig_k] = orig_v
+                if restored:
+                    state[field_name] = restored
+        source["voided_symbols_reverted"] = sorted(voided_syms)
     # The console/summary line names the first few rejections; the FULL list (with reasons)
     # is in `prior_state_source["skipped"]` so nothing is silently dropped, while a long
     # carry-forward chain cannot bloat `deploy_stdout` into unreadability.

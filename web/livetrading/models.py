@@ -426,3 +426,17 @@ class MultiStrategyDeployRequest(BaseModel):
         ),
     )
 
+
+class VoidTicketSymbolRequest(BaseModel):
+    """Request payload for symbol-level BUY/SELL ticket voiding (VT4)."""
+
+    strategy_key: Optional[str] = None
+    universe_key: Optional[str] = None
+    matrix_id: Optional[str] = None
+    date_str: Optional[str] = None
+    instance: Optional[str] = None
+    symbol: str = Field(..., description="Order symbol to void (case-insensitive)")
+    reason: str = Field(..., description="Non-empty operator reason for voiding")
+    note: str = Field("", description="Optional additional note")
+    voided_by: str = Field("operator", description="Operator identifier")
+

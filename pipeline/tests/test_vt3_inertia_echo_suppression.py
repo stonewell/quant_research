@@ -881,3 +881,69 @@ def test_blend_base_micro_trim_inside_min_holding_bars_is_inertia_not_tenure_loc
     assert bar1_meta["SYM_EXIT"]["inertia_carried"] is True
     assert bar1_meta["SYM_EXIT"]["tenure_locked"] is True
     assert bar1_meta["SYM_EXIT"]["carry_reason"] == "TENURE_LOCKED"
+
+
+# ==============================================================================
+# 7. VT4 Partial Symbol-Level Void Subset in collect_recent_voided_buy_symbols
+# ==============================================================================
+
+
+def test_vt4_collect_recent_voided_buy_symbols_partial_void_subset(tmp_path):
+    """VT4 subset: `collect_recent_voided_buy_symbols` flags ONLY `voided_symbols` BUY rows,
+    while non-voided BUY rows on a SUCCESS round count as `resolved_symbols` (clearing older voids).
+    """
+    session_root = os.path.join(str(tmp_path), _ARCHIVE, _STRAT, _UNIV)
+
+    # Day 1 (2026-11-25): whole-ticket voided BUY of 600584.SH
+    day1_dir = os.path.join(session_root, "2026-11-25", "150000")
+    _write_json(
+        os.path.join(day1_dir, "summary.json"),
+        {"date": "2026-11-25", "deploy_status": "SUCCESS"},
+    )
+    _write_json(
+        os.path.join(day1_dir, "live_trading_ticket.json"),
+        [{"symbol": "600584.SH", "action": "BUY", "shares": 300, "target_weight": 0.12}],
+    )
+    _write_json(
+        os.path.join(day1_dir, "live_trading_ticket.voided.json"),
+        {"voided_at": "2026-11-25T15:10:00+08:00", "reason": "whole_ticket_void"},
+    )
+
+    # Day 2 (2026-11-26): SUCCESS round with 3 BUY orders; ONLY 601728.SH is voided.
+    # - 601728.SH -> captured in voided_buys
+    # - 600900.SH -> NOT in voided_buys (not voided)
+    # - 600584.SH -> non-voided BUY on SUCCESS round -> resolves Day 1's void!
+    day2_dir = os.path.join(session_root, "2026-11-26", "150000")
+    _write_json(
+        os.path.join(day2_dir, "summary.json"),
+        {"date": "2026-11-26", "deploy_status": "SUCCESS"},
+    )
+    _write_json(
+        os.path.join(day2_dir, "live_trading_ticket.json"),
+        [
+            {"symbol": "601728.SH", "action": "BUY", "shares": 4400, "target_weight": 0.18},
+            {"symbol": "600584.SH", "action": "BUY", "shares": 300, "target_weight": 0.12},
+            {"symbol": "600900.SH", "action": "BUY", "shares": 200, "target_weight": 0.10},
+        ],
+    )
+    _write_json(
+        os.path.join(day2_dir, "live_trading_ticket.voided.json"),
+        {
+            "voided_at": "2026-11-26T15:10:00+08:00",
+            "reason": "limit_up_unfilled",
+            "voided_symbols": {
+                "601728.SH": {"symbol": "601728.SH", "action": "BUY", "delta_shares": 4400}
+            },
+        },
+    )
+
+    voided_buys = collect_recent_voided_buy_symbols(session_root, as_of_date="2026-11-27")
+
+    assert "601728.SH" in voided_buys
+    assert voided_buys["601728.SH"]["voided_date"] == "2026-11-26"
+    assert voided_buys["601728.SH"]["voided_shares"] == 4400
+    assert "600900.SH" not in voided_buys
+    assert "600584.SH" not in voided_buys, (
+        "non-voided BUY of 600584.SH on Day 2 SUCCESS round must resolve Day 1's void"
+    )
+

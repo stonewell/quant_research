@@ -515,3 +515,131 @@ def test_flat_date_directory_netted_voided_marker_is_skipped(tmp_path):
     assert selection.source["as_of"] == "2026-11-05"
     assert selection.source["skipped"][0]["instance"] == "flat"
     assert selection.source["skipped"][0]["reason"] == SKIP_TICKET_VOIDED
+
+
+# ==============================================================================
+# 6. VT4 Partial Symbol-Level Void Subset Semantics
+# ==============================================================================
+
+
+def test_vt4_partial_void_keeps_round_eligible_and_reverts_only_voided_symbols(tmp_path):
+    """VT4 subset: partial `voided_symbols` keeps the round eligible and reverts ONLY voided symbols.
+
+    - `300394.SZ` (newly bought on Day 2, absent from Day 1 `prior_state`) is voided -> deleted
+      from `lifecycle_states`, `entry_prices`, `holding_bars`.
+    - `600362.SH` (liquidated into COOLDOWN on Day 2, present in Day 1 `prior_state`) is voided
+      -> reverted to Day 1 `HELD_ACTIVE`, `entry_price=21.0`, `holding_bars=2`, `last_exit_date` cleared.
+    - `601728.SH` (NOT voided) keeps Day 2's updated state (`held_bars=4`, `holding_bars=4`).
+    - `selection.source["voided_symbols_reverted"]` records the sorted voided symbols.
+    """
+    day1_prior = {
+        "as_of_date": "2026-11-05",
+        "entry_prices": {"601728.SH": 6.91, "600362.SH": 21.0},
+        "holding_bars": {"601728.SH": 3, "600362.SH": 2},
+        "lifecycle_states": {
+            "601728.SH": {"state": "HELD_ACTIVE", "entry_price": 6.91, "held_bars": 3},
+            "600362.SH": {"state": "HELD_ACTIVE", "entry_price": 21.0, "held_bars": 2},
+        },
+        "entry_signal_streak": {"601728.SH": 3, "600362.SH": 2},
+        "zero_target_streak": {},
+        "last_exit_date": {},
+    }
+
+    _snapshot(
+        tmp_path,
+        "2026-11-05",
+        "150000",
+        nav=100000.0,
+        entry_prices=day1_prior["entry_prices"],
+        lifecycle_states=day1_prior["lifecycle_states"],
+        extra_state={"holding_bars": day1_prior["holding_bars"]},
+    )
+
+    day2_dir = _snapshot(
+        tmp_path,
+        "2026-11-06",
+        "150000",
+        nav=105000.0,
+        entry_prices={"601728.SH": 6.91, "300394.SZ": 160.52},
+        lifecycle_states={
+            "601728.SH": {"state": "HELD_ACTIVE", "entry_price": 6.91, "held_bars": 4},
+            "300394.SZ": {"state": "HELD_GESTATION", "entry_price": 160.52, "held_bars": 0},
+            "600362.SH": {"state": "COOLDOWN", "cooldown_remaining": 2},
+        },
+        extra_state={
+            "holding_bars": {"601728.SH": 4, "300394.SZ": 0, "600362.SH": 0},
+            "last_exit_date": {"600362.SH": "2026-11-06"},
+            "prior_state": day1_prior,
+        },
+    )
+
+    # Partial symbol-level void marker (has `voided_symbols` key)
+    _write_json(
+        os.path.join(day2_dir, "live_trading_ticket.voided.json"),
+        {
+            "voided_at": "2026-11-06T15:15:00+08:00",
+            "reason": "partial_cancel",
+            "voided_symbols": {
+                "300394.SZ": {"symbol": "300394.SZ", "action": "BUY", "delta_shares": 100},
+                "600362.SH": {"symbol": "600362.SH", "action": "SELL", "delta_shares": -300},
+            },
+        },
+    )
+
+    session_root = os.path.join(str(tmp_path), _ARCHIVE, _STRAT, _UNIV)
+    candidates = list_prior_state_candidates(session_root, "2026-11-09", expected_base_version="2.0.0")
+    c_day2 = next(c for c in candidates if c.run_date == "2026-11-06")
+    assert c_day2.eligible is True
+    assert c_day2.reason == "eligible"
+
+    selection = select_prior_state(session_root, "2026-11-09", expected_base_version="2.0.0")
+    assert selection.source is not None
+    assert selection.source["as_of"] == "2026-11-06"
+    assert selection.source["skipped"] == []
+    assert selection.source["voided_symbols_reverted"] == ["300394.SZ", "600362.SH"]
+
+    # 300394.SZ (not in prior_state) was deleted
+    assert "300394.SZ" not in selection.state["entry_prices"]
+    assert "300394.SZ" not in selection.state["lifecycle_states"]
+    assert "300394.SZ" not in selection.state["holding_bars"]
+
+    # 600362.SH reverted to Day 1 HELD_ACTIVE, entry_price=21.0, holding_bars=2, exit cleared
+    assert selection.state["entry_prices"]["600362.SH"] == 21.0
+    assert selection.state["lifecycle_states"]["600362.SH"]["state"] == "HELD_ACTIVE"
+    assert selection.state["holding_bars"]["600362.SH"] == 2
+    assert "600362.SH" not in selection.state["last_exit_date"]
+
+    # 601728.SH (unvoided) retained Day 2 state
+    assert selection.state["entry_prices"]["601728.SH"] == 6.91
+    assert selection.state["lifecycle_states"]["601728.SH"]["held_bars"] == 4
+    assert selection.state["holding_bars"]["601728.SH"] == 4
+
+
+def test_vt4_whole_ticket_void_still_triggers_skip_ticket_voided(tmp_path):
+    """Backward compatibility: `.voided.json` without `voided_symbols` still triggers `SKIP_TICKET_VOIDED`."""
+    day1_dir = _snapshot(
+        tmp_path,
+        "2026-11-05",
+        "150000",
+        nav=100000.0,
+        entry_prices={"601728.SH": 6.91},
+    )
+    _snapshot(
+        tmp_path,
+        "2026-11-06",
+        "150000",
+        nav=105000.0,
+        entry_prices={"601728.SH": 6.91, "300394.SZ": 160.52},
+        voided_marker="live_trading_ticket.voided.json",
+    )
+
+    session_root = os.path.join(str(tmp_path), _ARCHIVE, _STRAT, _UNIV)
+    candidates = list_prior_state_candidates(session_root, "2026-11-09", expected_base_version="2.0.0")
+    c_day2 = next(c for c in candidates if c.run_date == "2026-11-06")
+    assert c_day2.eligible is False
+    assert c_day2.reason == SKIP_TICKET_VOIDED
+
+    selection = select_prior_state(session_root, "2026-11-09", expected_base_version="2.0.0")
+    assert selection.source["path"] == os.path.join(day1_dir, "account_state.json")
+    assert "voided_symbols_reverted" not in selection.source
+
