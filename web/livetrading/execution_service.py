@@ -5556,6 +5556,9 @@ class ExecutionService:
             "post_holdings_written": bool(post_holdings_write.get("written")),
             "post_holdings_reason": post_holdings_write.get("reason"),
             "post_holdings_meta_source": post_holdings_write.get("source"),
+            # (AT10) Observation-only provenance capture state (`CAPTURED` / `NOT_CAPTURED` /
+            # `CAPTURE_FAILED`), derived from `effective_params.json` + `.tmp` + summary.
+            "effective_params_status": self.storage.inspect_effective_params(run_dir)["status"],
         }
         # (Phase A) Additive, and ONLY when something actually differs: an agreeing (or
         # absent) basis adds no key, so every pre-Phase-A summary keeps its exact shape.

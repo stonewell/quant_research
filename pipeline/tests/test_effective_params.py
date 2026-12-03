@@ -319,3 +319,161 @@ def test_main_declared_is_frozen_not_mutated(tmp_path, monkeypatch):
     assert entry["source"] == SOURCE_OVERRIDE
     # Atomic write (Fix 3): the temp file must never survive a successful write.
     assert not (out_dir / "effective_params.json.tmp").exists()
+
+
+# ---------------------------------------------------------------------------
+# AT10: single-source latency clamp, orphan .tmp cleanup, 3-state summary status
+# ---------------------------------------------------------------------------
+
+
+def test_at10_normalize_guard_latency_bars_and_cli_override_single_source():
+    """Single-source latency normalization clamps <=0 to 1 and drives provenance override checks."""
+    from common.effective_params import (
+        MIN_GUARD_LATENCY_BARS,
+        normalize_guard_latency_bars,
+        resolve_cli_latency_override,
+    )
+
+    assert MIN_GUARD_LATENCY_BARS == 1
+    assert normalize_guard_latency_bars(0) == 1
+    assert normalize_guard_latency_bars(-5) == 1
+    assert normalize_guard_latency_bars(3) == 3
+
+    # (a) `--min-entry-bars 0` clamps to 1 and matches resolved=1 -> override True
+    cli_val, is_override = resolve_cli_latency_override(
+        {"--min-entry-bars"},
+        min_entry_bars_arg=0,
+        guard_latency_bars_arg=2,
+        resolved_guard_latency_bars=1,
+    )
+    assert (cli_val, is_override) == (1, True)
+
+    # (b) `--min-entry-bars -3` clamps to 1, but dump won with resolved=4 -> override False
+    cli_val, is_override = resolve_cli_latency_override(
+        {"--min-entry-bars"},
+        min_entry_bars_arg=-3,
+        guard_latency_bars_arg=2,
+        resolved_guard_latency_bars=4,
+    )
+    assert (cli_val, is_override) == (1, False)
+
+    # (c) `--guard-latency-bars` explicit flag with None uses default_guard_latency=2
+    cli_val, is_override = resolve_cli_latency_override(
+        {"--guard-latency-bars"},
+        min_entry_bars_arg=None,
+        guard_latency_bars_arg=None,
+        resolved_guard_latency_bars=2,
+    )
+    assert (cli_val, is_override) == (2, True)
+
+    # (d) No explicit CLI flag -> (None, False)
+    assert resolve_cli_latency_override(
+        set(),
+        min_entry_bars_arg=None,
+        guard_latency_bars_arg=2,
+        resolved_guard_latency_bars=2,
+    ) == (None, False)
+
+    # (e) Structural AST check: `resolve_min_entry_bars` and `main()` provenance share the helpers
+    import inspect
+    import scripts.run_live_strategy as runner
+
+    resolve_src = inspect.getsource(runner.resolve_min_entry_bars)
+    assert "normalize_guard_latency_bars(" in resolve_src
+    assert "max(1, int(" not in resolve_src
+
+    main_src = inspect.getsource(runner.main)
+    assert "resolve_cli_latency_override(" in main_src
+
+
+def test_at10_cleanup_orphan_effective_params_tmp_preserves_final_file(tmp_path):
+    """`cleanup_orphan_effective_params_tmp` deletes only `.tmp`, never touches final JSON."""
+    import scripts.run_live_strategy as runner
+
+    final_file = tmp_path / "effective_params.json"
+    tmp_file = tmp_path / "effective_params.json.tmp"
+    final_file.write_text('{"strategy_id": "equal_weight", "params": {}}', encoding="utf-8")
+
+    # No orphan -> False
+    assert runner.cleanup_orphan_effective_params_tmp(str(tmp_path)) is False
+    assert final_file.is_file()
+
+    # Orphan present -> True, removed, final untouched
+    tmp_file.write_text('{"partial": true', encoding="utf-8")
+    assert runner.cleanup_orphan_effective_params_tmp(str(tmp_path)) is True
+    assert not tmp_file.exists()
+    assert final_file.read_text(encoding="utf-8") == '{"strategy_id": "equal_weight", "params": {}}'
+
+
+def _at10_run_args(tmp_path, out_dir):
+    strategy_file = tmp_path / "strategy_at10.json"
+    strategy_file.write_text(
+        json.dumps(
+            {"template_name": "equal_weight", "params": {"min_entry_bars": 2}},
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    return [
+        "--strategy-file",
+        str(strategy_file),
+        "--data-provider",
+        "synthetic",
+        "--as-of-date",
+        "2026-11-06",
+        "--output-dir",
+        str(out_dir),
+    ]
+
+
+def test_at10_summary_effective_params_status_three_states(tmp_path, monkeypatch):
+    """Verify all three `summary.json['effective_params_status']` outcomes offline in `tmp_path`:
+    CAPTURED (plus orphan `.tmp` cleanup), CAPTURE_FAILED (non-blocking), and NOT_CAPTURED (early return).
+    """
+    import pandas as pd
+    import scripts.run_live_strategy as runner
+    from common.allocation_templates import EqualWeightAllocation
+    from common.effective_params import (
+        STATUS_CAPTURED,
+        STATUS_CAPTURE_FAILED,
+        STATUS_NOT_CAPTURED,
+    )
+
+    monkeypatch.delenv("LIVETRADING_PREFER_INSTANCE_STATE", raising=False)
+
+    # 1. CAPTURED: pre-seeded orphan `.tmp` is cleaned and status becomes CAPTURED
+    out_ok = tmp_path / "run_captured"
+    out_ok.mkdir()
+    (out_ok / "effective_params.json.tmp").write_text("stale_orphan", encoding="utf-8")
+    runner.main(_at10_run_args(tmp_path, out_ok))
+
+    assert (out_ok / "effective_params.json").is_file()
+    assert not (out_ok / "effective_params.json.tmp").exists()
+    summary_ok = json.loads((out_ok / "summary.json").read_text(encoding="utf-8"))
+    assert summary_ok["effective_params_status"] == STATUS_CAPTURED
+
+    # 2. CAPTURE_FAILED: `_write_effective_params` returns None -> order path still succeeds
+    out_fail = tmp_path / "run_failed"
+    with monkeypatch.context() as mp:
+        mp.setattr(runner, "_write_effective_params", lambda _out_dir, _payload: None)
+        runner.main(_at10_run_args(tmp_path, out_fail))
+
+    assert not (out_fail / "effective_params.json").exists()
+    assert (out_fail / "live_trading_ticket.json").is_file()
+    summary_fail = json.loads((out_fail / "summary.json").read_text(encoding="utf-8"))
+    assert summary_fail["effective_params_status"] == STATUS_CAPTURE_FAILED
+
+    # 3. NOT_CAPTURED: early return before capture point (`rebalances.empty`)
+    out_early = tmp_path / "run_early"
+    with monkeypatch.context() as mp:
+        def _empty_weights(self, universe, params=None):
+            dates = next(iter(universe.values())).index
+            return pd.DataFrame(index=dates, columns=list(universe.keys()), dtype=float)
+
+        mp.setattr(EqualWeightAllocation, "generate_weights", _empty_weights)
+        runner.main(_at10_run_args(tmp_path, out_early))
+
+    assert not (out_early / "effective_params.json").exists()
+    summary_early = json.loads((out_early / "summary.json").read_text(encoding="utf-8"))
+    assert summary_early["effective_params_status"] == STATUS_NOT_CAPTURED
+

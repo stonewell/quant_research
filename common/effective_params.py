@@ -37,7 +37,7 @@ absent key: `declared` for an absent key stays literal ``None``.
 from __future__ import annotations
 
 import math
-from typing import Any, Dict, Mapping, Optional
+from typing import Any, Dict, Mapping, Optional, Tuple
 
 import numpy as np
 
@@ -48,6 +48,68 @@ SOURCE_OVERRIDE = "override"
 
 #: The closed source vocabulary. Anything else is a programming error.
 VALID_SOURCES = (SOURCE_DEFAULT, SOURCE_CONFIG, SOURCE_DUMP, SOURCE_OVERRIDE)
+
+#: (AT10) Canonical provenance artifact filenames & capture-status vocabulary.
+EFFECTIVE_PARAMS_FILENAME = "effective_params.json"
+EFFECTIVE_PARAMS_TMP_FILENAME = "effective_params.json.tmp"
+STATUS_CAPTURED = "CAPTURED"
+STATUS_NOT_CAPTURED = "NOT_CAPTURED"
+STATUS_CAPTURE_FAILED = "CAPTURE_FAILED"
+VALID_CAPTURE_STATUSES = (
+    STATUS_CAPTURED,
+    STATUS_NOT_CAPTURED,
+    STATUS_CAPTURE_FAILED,
+)
+MIN_GUARD_LATENCY_BARS = 1
+
+_LATENCY_ALIAS_CLI_FLAGS = (
+    "--guard-latency-bars",
+    "--entry-confirm-bars",
+    "--exit-confirm-bars",
+)
+
+
+def normalize_guard_latency_bars(
+    value: Any,
+    *,
+    floor: int = MIN_GUARD_LATENCY_BARS,
+) -> int:
+    """Single-source floor normalization for guard latency / min_entry_bars (AT10)."""
+    return max(int(floor), int(value))
+
+
+def resolve_cli_latency_override(
+    explicit_cli_flags: Any,
+    *,
+    min_entry_bars_arg: Any,
+    guard_latency_bars_arg: Any,
+    resolved_guard_latency_bars: int,
+    default_guard_latency: int = 2,
+) -> Tuple[Optional[int], bool]:
+    """Single-source CLI latency normalization & override provenance predicate (AT10).
+
+    Mirrors the exact floor (`normalize_guard_latency_bars`) used by
+    `resolve_min_entry_bars` so provenance annotation can never drift from the
+    resolver's own lower bound.
+
+    Returns ``(cli_latency, is_cli_override)``.
+    """
+    flags = explicit_cli_flags or ()
+    if "--min-entry-bars" in flags and min_entry_bars_arg is not None:
+        cli_latency: Optional[int] = normalize_guard_latency_bars(min_entry_bars_arg)
+    elif any(f in flags for f in _LATENCY_ALIAS_CLI_FLAGS):
+        raw_val = (
+            default_guard_latency
+            if guard_latency_bars_arg is None
+            else guard_latency_bars_arg
+        )
+        cli_latency = normalize_guard_latency_bars(raw_val)
+    else:
+        cli_latency = None
+    is_override = (
+        cli_latency is not None and int(resolved_guard_latency_bars) == cli_latency
+    )
+    return cli_latency, is_override
 
 
 def _validate_source(source: Any) -> str:

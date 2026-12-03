@@ -92,12 +92,21 @@ from common.advisory_report import (
 )
 from common.data import get_data_provider
 from common.effective_params import (
+    EFFECTIVE_PARAMS_FILENAME,
+    EFFECTIVE_PARAMS_TMP_FILENAME,
+    MIN_GUARD_LATENCY_BARS,
     SOURCE_CONFIG,
     SOURCE_DEFAULT,
     SOURCE_DUMP,
     SOURCE_OVERRIDE,
+    STATUS_CAPTURED,
+    STATUS_CAPTURE_FAILED,
+    STATUS_NOT_CAPTURED,
+    VALID_CAPTURE_STATUSES,
     build_effective_params,
+    normalize_guard_latency_bars,
     param_entry,
+    resolve_cli_latency_override,
 )
 from common.allocation_backtester import CASH_PROXY_SYMBOLS, _get_hk_board_lot
 from common.cli_utils import (
@@ -1063,6 +1072,61 @@ def _effective_params_config_origin(resolved_desc: Optional[str]) -> str:
     return SOURCE_DUMP
 
 
+def cleanup_orphan_effective_params_tmp(output_dir: Optional[str]) -> bool:
+    """Safely remove `<output_dir>/effective_params.json.tmp` if left behind (AT10).
+
+    Never touches `effective_params.json` and never raises into the run.
+    Returns True iff an orphan temp file was found and removed.
+    """
+    if not output_dir:
+        return False
+    try:
+        tmp_path = os.path.join(output_dir, EFFECTIVE_PARAMS_TMP_FILENAME)
+        if os.path.isfile(tmp_path):
+            os.unlink(tmp_path)
+            print(f"[EFFECTIVE PARAMS] cleaned orphan temp file: {tmp_path}")
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _record_effective_params_status(output_dir: Optional[str], status: str) -> None:
+    """Best-effort merge of `{"effective_params_status": status}` into `summary.json` (AT10).
+
+    Observation-only: never raises and never overwrites unrelated summary keys.
+    """
+    if not output_dir or status not in VALID_CAPTURE_STATUSES:
+        return
+    try:
+        os.makedirs(output_dir, exist_ok=True)
+        summary_path = os.path.join(output_dir, "summary.json")
+        existing: Dict[str, Any] = {}
+        if os.path.exists(summary_path):
+            try:
+                with open(summary_path, "r", encoding="utf-8") as fh:
+                    loaded = json.load(fh)
+                if isinstance(loaded, dict):
+                    existing = loaded
+            except Exception:
+                existing = {}
+        existing["effective_params_status"] = status
+        tmp_path = summary_path + ".epstatus.tmp"
+        try:
+            with open(tmp_path, "w", encoding="utf-8") as fh:
+                json.dump(existing, fh, ensure_ascii=False, indent=2, default=str)
+                fh.flush()
+            os.replace(tmp_path, summary_path)
+        except BaseException:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+            raise
+    except Exception:
+        pass
+
+
 def _write_effective_params(
     output_dir: str,
     payload: Dict[str, Any],
@@ -1081,8 +1145,9 @@ def _write_effective_params(
     """
     try:
         os.makedirs(output_dir, exist_ok=True)
-        path = os.path.join(output_dir, "effective_params.json")
-        tmp_path = path + ".tmp"
+        cleanup_orphan_effective_params_tmp(output_dir)
+        path = os.path.join(output_dir, EFFECTIVE_PARAMS_FILENAME)
+        tmp_path = os.path.join(output_dir, EFFECTIVE_PARAMS_TMP_FILENAME)
         try:
             with open(tmp_path, "w", encoding="utf-8") as f:
                 json.dump(payload, f, ensure_ascii=False, indent=2, default=str)
@@ -1259,13 +1324,13 @@ def resolve_min_entry_bars(
     4. Fallback default (2).
     """
     if cli_override is not None:
-        return max(1, int(cli_override))
+        return normalize_guard_latency_bars(cli_override)
     val = resolve_blend_param(params, "min_entry_bars", None, int)
     if val is not None:
-        return max(1, int(val))
+        return normalize_guard_latency_bars(val)
     for k, v in params.items():
         if k.endswith("_min_entry_bars") and v is not None:
-            return max(1, int(v))
+            return normalize_guard_latency_bars(v)
     return int(default)
 
 
@@ -7750,14 +7815,11 @@ def main(cli_args: Optional[List[str]] = None):
     # typed `--guard-latency-bars` / `--entry-confirm-bars` / `--exit-confirm-bars`.
     # Reporting `override` there would assert an override that never applied
     # (declared == resolved). The floor mirrors `resolve_min_entry_bars`'s `max(1, ...)`.
-    if "--min-entry-bars" in _explicit_cli_flags:
-        _cli_latency = max(1, int(args.min_entry_bars))
-    elif _latency_flag_typed:
-        _cli_latency = max(1, int(getattr(args, "guard_latency_bars", 2)))
-    else:
-        _cli_latency = None
-    _latency_cli_override = (
-        _cli_latency is not None and int(guard_latency_bars) == _cli_latency
+    _cli_latency, _latency_cli_override = resolve_cli_latency_override(
+        _explicit_cli_flags,
+        min_entry_bars_arg=args.min_entry_bars,
+        guard_latency_bars_arg=getattr(args, "guard_latency_bars", 2),
+        resolved_guard_latency_bars=guard_latency_bars,
     )
     # `--min-holding-bars` has no sibling spelling and its resolver checks the CLI FIRST,
     # so a typed flag always wins there -- presence is the honest test.
@@ -8079,6 +8141,7 @@ def main(cli_args: Optional[List[str]] = None):
         exclude=(cash_proxy,),
         stage="stage2",
     )
+    cleanup_orphan_effective_params_tmp(args.output_dir)
     persist_run_metadata(
         args.output_dir,
         clock_ctx,
@@ -8088,6 +8151,7 @@ def main(cli_args: Optional[List[str]] = None):
             "date": as_of_date,
             "stage": "stage2",
             "run_mode": run_mode,
+            "effective_params_status": STATUS_NOT_CAPTURED,
             **merge_timing_into_summary(timing),
             # (D8, 2026-11-30) NAV provenance: the MTM number this ticket was sized against
             # (`nav_adopted_source`) and the operator form/old value kept verbatim next to it.
@@ -9059,8 +9123,13 @@ def main(cli_args: Optional[List[str]] = None):
             sub_strategy_classes=_sub_strategy_classes,
             effective_weighting_mode=_effective_weighting_mode,
         )
-        _write_effective_params(args.output_dir, _effective_payload)
+        _written_ep_path = _write_effective_params(args.output_dir, _effective_payload)
+        _record_effective_params_status(
+            args.output_dir,
+            STATUS_CAPTURED if _written_ep_path is not None else STATUS_CAPTURE_FAILED,
+        )
     except Exception as exc:
+        _record_effective_params_status(args.output_dir, STATUS_CAPTURE_FAILED)
         print(
             f"[EFFECTIVE PARAMS] warning: 参数溯源构建失败，运行继续: {exc}",
             file=sys.stderr,

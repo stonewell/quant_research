@@ -1803,6 +1803,125 @@ def is_run_dir(path: Optional[str]) -> bool:
     )
 
 
+#: (AT10) Parameter provenance filenames & capture-status vocabulary (kept standalone
+#: with zero `common` import so `web/livetrading/.venv` remains 100% self-contained).
+EFFECTIVE_PARAMS_FILENAME = "effective_params.json"
+EFFECTIVE_PARAMS_TMP_FILENAME = "effective_params.json.tmp"
+EFFECTIVE_PARAMS_STATUS_CAPTURED = "CAPTURED"
+EFFECTIVE_PARAMS_STATUS_NOT_CAPTURED = "NOT_CAPTURED"
+EFFECTIVE_PARAMS_STATUS_CAPTURE_FAILED = "CAPTURE_FAILED"
+
+
+def inspect_effective_params(run_dir: Optional[str]) -> Dict[str, Any]:
+    """Read-only, never-raising inspection of `effective_params.json` + `.tmp` (AT10).
+
+    Never treats an orphan `effective_params.json.tmp` as valid provenance.
+    """
+    if not run_dir or not os.path.isdir(run_dir):
+        return {
+            "available": False,
+            "status": EFFECTIVE_PARAMS_STATUS_NOT_CAPTURED,
+            "orphan_tmp_present": False,
+            "path": None,
+            "tmp_path": None,
+            "payload": None,
+            "reason": "not_captured",
+        }
+
+    ep_path = os.path.join(run_dir, EFFECTIVE_PARAMS_FILENAME)
+    tmp_path = os.path.join(run_dir, EFFECTIVE_PARAMS_TMP_FILENAME)
+    try:
+        ep_exists = os.path.isfile(ep_path)
+    except OSError:
+        ep_exists = False
+    try:
+        tmp_exists = os.path.isfile(tmp_path)
+    except OSError:
+        tmp_exists = False
+
+    if ep_exists:
+        try:
+            with open(ep_path, "r", encoding="utf-8") as fh:
+                obj = json.load(fh)
+        except Exception:
+            obj = None
+        if isinstance(obj, dict) and "strategy_id" in obj and isinstance(obj.get("params"), dict):
+            return {
+                "available": True,
+                "status": EFFECTIVE_PARAMS_STATUS_CAPTURED,
+                "orphan_tmp_present": tmp_exists,
+                "path": ep_path,
+                "tmp_path": tmp_path if tmp_exists else None,
+                "payload": obj,
+                "reason": "ok",
+            }
+        return {
+            "available": False,
+            "status": EFFECTIVE_PARAMS_STATUS_CAPTURE_FAILED,
+            "orphan_tmp_present": tmp_exists,
+            "path": ep_path,
+            "tmp_path": tmp_path if tmp_exists else None,
+            "payload": None,
+            "reason": "corrupt_effective_params",
+        }
+
+    if tmp_exists:
+        return {
+            "available": False,
+            "status": EFFECTIVE_PARAMS_STATUS_CAPTURE_FAILED,
+            "orphan_tmp_present": True,
+            "path": None,
+            "tmp_path": tmp_path,
+            "payload": None,
+            "reason": "orphan_tmp_without_final",
+        }
+
+    summary_path = os.path.join(run_dir, "summary.json")
+    try:
+        if os.path.isfile(summary_path):
+            with open(summary_path, "r", encoding="utf-8") as fh:
+                summary_obj = json.load(fh)
+            if (
+                isinstance(summary_obj, dict)
+                and summary_obj.get("effective_params_status") == EFFECTIVE_PARAMS_STATUS_CAPTURE_FAILED
+            ):
+                return {
+                    "available": False,
+                    "status": EFFECTIVE_PARAMS_STATUS_CAPTURE_FAILED,
+                    "orphan_tmp_present": False,
+                    "path": None,
+                    "tmp_path": None,
+                    "payload": None,
+                    "reason": "capture_failed_in_summary",
+                }
+    except Exception:
+        pass
+
+    return {
+        "available": False,
+        "status": EFFECTIVE_PARAMS_STATUS_NOT_CAPTURED,
+        "orphan_tmp_present": False,
+        "path": None,
+        "tmp_path": None,
+        "payload": None,
+        "reason": "not_captured",
+    }
+
+
+def cleanup_orphan_effective_params_tmp(run_dir: Optional[str]) -> bool:
+    """Safely remove `<run_dir>/effective_params.json.tmp` without touching the final file (AT10)."""
+    if not run_dir or not os.path.isdir(run_dir):
+        return False
+    try:
+        tmp_path = os.path.join(run_dir, EFFECTIVE_PARAMS_TMP_FILENAME)
+        if os.path.isfile(tmp_path):
+            os.unlink(tmp_path)
+            return True
+    except Exception:
+        pass
+    return False
+
+
 # ---------------------------------------------------------------------------
 # Pytest-only safety net: live production paths must not be resolvable by accident
 # ---------------------------------------------------------------------------
@@ -3990,6 +4109,16 @@ class StorageManager:
     ) -> bool:
         """True if `run_dir` carries a `<name>.voided.json` marker for any name in `ticket_names`."""
         return _run_dir_has_voided_ticket(run_dir, ticket_names)
+
+    @staticmethod
+    def inspect_effective_params(run_dir: Optional[str]) -> Dict[str, Any]:
+        """Read-only inspection of `effective_params.json` + `.tmp` for `run_dir` (AT10)."""
+        return inspect_effective_params(run_dir)
+
+    @staticmethod
+    def cleanup_orphan_effective_params_tmp(run_dir: Optional[str]) -> bool:
+        """Remove an orphan `effective_params.json.tmp` in `run_dir` without touching the final file (AT10)."""
+        return cleanup_orphan_effective_params_tmp(run_dir)
 
     def _planned_book_from_run_dir(
         self,
