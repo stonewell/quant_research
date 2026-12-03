@@ -3809,3 +3809,433 @@ def test_every_deploy_payload_sends_the_confirmed_empty_book():
             "`emptyBookConfirmed === true` token is required, so a first deploy of a "
             f"seedless (strategy, universe) pair can send its all-cash book: {line}"
         )
+
+
+# ---------------------------------------------------------------------------
+# 19. (D10) Matrix / netted deploy seed-book precedence & refusal-before-write
+# ---------------------------------------------------------------------------
+# Behavioral assertions for `ExecutionService.run_multi_strategy_netted_deploy`
+# (`web/livetrading/execution_service.py:5764-5895`):
+#   * Tier 1: `get_previous_multi_netting_post_holdings` (strictly earlier matrix
+#     plan, `{}` confirmed all-cash allowed, `.voided.json` skipped, wins over
+#     same-day flat snapshot);
+#   * Tier 2: keyless `resolve_seed_holdings(val_date)` (picks up same-day flat
+#     `<archive>/<val_date>/` book as `operator_snapshot`, never leaks 3-level
+#     `<archive>/<strat>/<univ>/<val_date>/` single-strategy dirs);
+#   * Tier 3: strict refusal (`LiveSeedBookMissingError` naming `matrix_id`) vs
+#     explicit opt-out (`LIVETRADING_STRICT_SEED_BOOK=0` -> WARNING +
+#     `legacy_get_holdings_fallback`);
+#   * Write ordering: every refusal (`unknown_seed`, `empty_book`, `unedited_plan`)
+#     decides BEFORE `os.makedirs(run_dir)` / `resolved_universe.txt` /
+#     `holdings.json` / `nav_breakdown.json` / `summary.json` or any subprocess.
+
+_D10_MATRIX_ID = "tri_core_blend"
+
+
+def _d10_multi_kwargs(
+    *,
+    matrix_id=_D10_MATRIX_ID,
+    as_of_date="2026-10-30",
+    portfolio_value=100_000.0,
+    **extra,
+):
+    kwargs = dict(
+        matrix_id=matrix_id,
+        strategies=[{"strategy_key": "chan_four_state_shield_blend", "capital_weight": 1.0}],
+        custom_symbols=["600519.SH"],
+        as_of_date=as_of_date,
+        portfolio_value=portfolio_value,
+        current_holdings=None,
+        data_provider="synthetic",
+        allow_intraday=False,
+    )
+    kwargs.update(extra)
+    return kwargs
+
+
+def _d10_seed_matrix_plan(
+    storage,
+    date_str,
+    *,
+    matrix_id=_D10_MATRIX_ID,
+    post_holdings=None,
+    ticket=None,
+    voided=False,
+):
+    run_dir = storage.get_multi_netting_run_dir(matrix_id, date_str)
+    os.makedirs(run_dir, exist_ok=True)
+    if post_holdings is not None:
+        _write_json(os.path.join(run_dir, "post_holdings.json"), post_holdings)
+    if ticket is not None:
+        _write_json(os.path.join(run_dir, "netted_trading_ticket.json"), ticket)
+    if voided:
+        _write_json(
+            os.path.join(run_dir, "netted_trading_ticket.voided.json"),
+            {"voided": True, "reason": "test_voided"},
+        )
+    return run_dir
+
+
+def _d10_child_holdings_book(storage, argv):
+    holdings_file = argv[argv.index("--current-holdings-file") + 1]
+    return storage._load_json(holdings_file, default=None)
+
+
+@pytest.mark.parametrize("plan_kind", ["post_holdings", "netted_ticket"])
+def test_d10_tier1_matrix_deploy_seeds_from_previous_multi_netting_plan(
+    temp_storage, monkeypatch, plan_kind
+):
+    """Tier 1: `current_holdings=None` hits the earlier matrix plan (`previous_multi_netting_post_holdings`).
+
+    Both persistence shapes (`post_holdings.json` and `netted_trading_ticket.json`) must
+    resolve to the same planned book and be handed to the child via `--current-holdings-file`.
+    re-break: comment out the `get_previous_multi_netting_post_holdings` call in
+    `run_multi_strategy_netted_deploy` -- with no flat same-day snapshot, the deploy then
+    raises `LiveSeedBookMissingError` instead of succeeding from Tier 1.
+    """
+    monkeypatch.delenv("LIVETRADING_STRICT_SEED_BOOK", raising=False)
+    calls = _patch_deploy_subprocess(monkeypatch)
+    service = ExecutionService(temp_storage)
+    expected_book = {"600519.SH": 300, "600900.SH": 500}
+
+    if plan_kind == "post_holdings":
+        _d10_seed_matrix_plan(temp_storage, "2026-10-29", post_holdings=expected_book)
+    else:
+        _d10_seed_matrix_plan(
+            temp_storage,
+            "2026-10-29",
+            ticket=[
+                {"symbol": "600519.SH", "action": "BUY", "target_shares": 300},
+                {"symbol": "600900.SH", "action": "HOLD", "target_shares": 500},
+            ],
+        )
+
+    res = service.run_multi_strategy_netted_deploy(
+        **_d10_multi_kwargs(as_of_date="2026-10-30", current_holdings=None)
+    )
+
+    assert res["status"] == "success"
+    assert len(calls) == 1
+    assert res["summary"]["holdings_seed_source"] == "previous_multi_netting_post_holdings"
+    assert (
+        _archived_summary(temp_storage, calls[0])["holdings_seed_source"]
+        == "previous_multi_netting_post_holdings"
+    )
+    assert res["holdings"] == expected_book
+    assert _d10_child_holdings_book(temp_storage, calls[0]) == expected_book
+
+
+def test_d10_tier1_previous_matrix_plan_wins_over_same_day_flat_snapshot(
+    temp_storage, monkeypatch
+):
+    """Tier 1 > Tier 2: an earlier matrix plan beats a same-day flat `<archive>/<val_date>/holdings.json`.
+
+    re-break: swap the order in `run_multi_strategy_netted_deploy` so keyless
+    `resolve_seed_holdings(val_date)` runs before `get_previous_multi_netting_post_holdings`
+    -- `holdings_seed_source` becomes `operator_snapshot` and the child receives the flat book.
+    """
+    monkeypatch.delenv("LIVETRADING_STRICT_SEED_BOOK", raising=False)
+    calls = _patch_deploy_subprocess(monkeypatch)
+    service = ExecutionService(temp_storage)
+
+    matrix_book = {"600519.SH": 200}
+    flat_book = {"600900.SH": 900}
+    _d10_seed_matrix_plan(temp_storage, "2026-10-29", post_holdings=matrix_book)
+
+    flat_dir = os.path.join(temp_storage.archive_dir, "2026-10-30")
+    os.makedirs(flat_dir, exist_ok=True)
+    _write_json(os.path.join(flat_dir, "summary.json"), {"date": "2026-10-30"})
+    _write_json(os.path.join(flat_dir, "holdings.json"), flat_book)
+
+    res = service.run_multi_strategy_netted_deploy(
+        **_d10_multi_kwargs(as_of_date="2026-10-30", current_holdings=None)
+    )
+
+    assert res["status"] == "success"
+    assert len(calls) == 1
+    assert res["summary"]["holdings_seed_source"] == "previous_multi_netting_post_holdings"
+    assert _d10_child_holdings_book(temp_storage, calls[0]) == matrix_book
+
+
+def test_d10_tier1_confirmed_all_cash_matrix_plan_succeeds_with_cash_proxy(
+    temp_storage, monkeypatch
+):
+    """Tier 1 confirmed all-cash `{}` is a valid plan, never refused as missing.
+
+    `res["holdings"]` stays `{}` while the child's `holdings.json` receives `{"BIL": portfolio_value}`.
+    re-break: tighten `if prev_plan is not None:` to `if prev_plan:` in
+    `run_multi_strategy_netted_deploy` -- `{}` becomes falsy and falls through to
+    `LiveSeedBookMissingError`.
+    """
+    monkeypatch.delenv("LIVETRADING_STRICT_SEED_BOOK", raising=False)
+    calls = _patch_deploy_subprocess(monkeypatch)
+    service = ExecutionService(temp_storage)
+
+    _d10_seed_matrix_plan(temp_storage, "2026-10-29", post_holdings={})
+
+    res = service.run_multi_strategy_netted_deploy(
+        **_d10_multi_kwargs(
+            as_of_date="2026-10-30", portfolio_value=150_000.0, current_holdings=None
+        )
+    )
+
+    assert res["status"] == "success"
+    assert len(calls) == 1
+    assert res["summary"]["holdings_seed_source"] == "previous_multi_netting_post_holdings"
+    assert res["holdings"] == {}
+    assert _d10_child_holdings_book(temp_storage, calls[0]) == {"BIL": 150_000.0}
+
+
+def test_d10_tier1_voided_previous_matrix_round_is_skipped(temp_storage, monkeypatch):
+    """Tier 1 voided consistency: a round carrying `netted_trading_ticket.voided.json` is skipped.
+
+    (a) When an even earlier valid matrix round exists, Tier 1 falls back to that valid round;
+    (b) When the only earlier matrix round is voided (and no Tier 2 flat snapshot exists),
+        resolution falls through to Tier 3 refusal (`LiveSeedBookMissingError`).
+    re-break: ignore `netted_trading_ticket.voided.json` in `get_previous_multi_netting_post_holdings`
+    (or `_planned_book_from_run_dir`) -- (a) seeds from the voided `2026-10-29` book and (b)
+    succeeds instead of refusing.
+    """
+    monkeypatch.delenv("LIVETRADING_STRICT_SEED_BOOK", raising=False)
+    calls = _patch_deploy_subprocess(monkeypatch)
+    service = ExecutionService(temp_storage)
+
+    # (a) 2026-10-28 valid, 2026-10-29 voided -> must pick 2026-10-28
+    _d10_seed_matrix_plan(
+        temp_storage,
+        "2026-10-28",
+        matrix_id=_D10_MATRIX_ID,
+        ticket=[{"symbol": "600519.SH", "action": "BUY", "target_shares": 100}],
+    )
+    _d10_seed_matrix_plan(
+        temp_storage,
+        "2026-10-29",
+        matrix_id=_D10_MATRIX_ID,
+        ticket=[{"symbol": "600900.SH", "action": "BUY", "target_shares": 999}],
+        voided=True,
+    )
+
+    res = service.run_multi_strategy_netted_deploy(
+        **_d10_multi_kwargs(
+            matrix_id=_D10_MATRIX_ID, as_of_date="2026-10-30", current_holdings=None
+        )
+    )
+    assert res["status"] == "success"
+    assert len(calls) == 1
+    assert res["summary"]["holdings_seed_source"] == "previous_multi_netting_post_holdings"
+    assert _d10_child_holdings_book(temp_storage, calls[0]) == {"600519.SH": 100}
+
+    # (b) Only earlier matrix round is voided -> falls through to Tier 3 refusal
+    void_only_matrix = "void_only_matrix"
+    _d10_seed_matrix_plan(
+        temp_storage,
+        "2026-10-29",
+        matrix_id=void_only_matrix,
+        ticket=[{"symbol": "600900.SH", "action": "BUY", "target_shares": 999}],
+        voided=True,
+    )
+    with pytest.raises(LiveSeedBookMissingError) as excinfo:
+        service.run_multi_strategy_netted_deploy(
+            **_d10_multi_kwargs(
+                matrix_id=void_only_matrix, as_of_date="2026-10-30", current_holdings=None
+            )
+        )
+    assert void_only_matrix in str(excinfo.value)
+    assert len(calls) == 1, "voided-only matrix refusal must not launch a second child"
+
+
+@pytest.mark.parametrize("flat_kind", ["operator_snapshot", "flat_single_strategy_plan"])
+def test_d10_tier2_flat_same_day_archive_book_seeds_matrix_deploy(
+    temp_storage, monkeypatch, flat_kind
+):
+    """Tier 2a: with no earlier matrix plan, keyless `resolve_seed_holdings(val_date)` hits flat `<archive>/<val_date>/`.
+
+    Pins both a plain same-day snapshot (`summary.json` + `holdings.json`) and a flat
+    `<archive>/<val_date>/` single-strategy archive book (`post_holdings.json` /
+    `live_trading_ticket.json`), documenting the 2026-11-27 review behavior where keyless
+    `resolve_seed_holdings(val_date)` returns that flat-dir book as `operator_snapshot`.
+    re-break: skip `self.storage.resolve_seed_holdings(val_date)` in the `else:` branch of
+    `run_multi_strategy_netted_deploy` (leaving `seed = None`) -- both cases then raise
+    `LiveSeedBookMissingError`.
+    """
+    monkeypatch.delenv("LIVETRADING_STRICT_SEED_BOOK", raising=False)
+    calls = _patch_deploy_subprocess(monkeypatch)
+    service = ExecutionService(temp_storage)
+
+    flat_dir = os.path.join(temp_storage.archive_dir, "2026-10-30")
+    os.makedirs(flat_dir, exist_ok=True)
+    _write_json(os.path.join(flat_dir, "summary.json"), {"date": "2026-10-30"})
+
+    if flat_kind == "operator_snapshot":
+        expected_book = {"600519.SH": 400}
+        _write_json(os.path.join(flat_dir, "holdings.json"), expected_book)
+    else:
+        expected_book = {"601728.SH": 1200}
+        _write_json(os.path.join(flat_dir, "holdings.json"), {"600519.SH": 999})
+        _write_json(os.path.join(flat_dir, "post_holdings.json"), expected_book)
+        _write_json(
+            os.path.join(flat_dir, "live_trading_ticket.json"),
+            [{"symbol": "601728.SH", "action": "BUY", "target_shares": 1200}],
+        )
+
+    res = service.run_multi_strategy_netted_deploy(
+        **_d10_multi_kwargs(as_of_date="2026-10-30", current_holdings=None)
+    )
+
+    assert res["status"] == "success"
+    assert len(calls) == 1
+    assert res["summary"]["holdings_seed_source"] == "operator_snapshot"
+    assert (
+        _archived_summary(temp_storage, calls[0])["holdings_seed_source"]
+        == "operator_snapshot"
+    )
+    assert res["holdings"] == expected_book
+    assert _d10_child_holdings_book(temp_storage, calls[0]) == expected_book
+
+
+def test_d10_tier2_keyless_seed_does_not_leak_three_level_single_strategy_dir(
+    temp_storage, monkeypatch
+):
+    """Tier 2b isolation: keyless `resolve_seed_holdings(val_date)` never leaks 3-level `<strat>/<univ>/<date>/`.
+
+    With no earlier matrix round and no flat `<archive>/<val_date>/` dir, a 3-level
+    single-strategy directory carrying `post_holdings.json` + `holdings.json` must NOT seed
+    the matrix deploy: it must refuse with `LiveSeedBookMissingError`, zero subprocesses,
+    and zero archive mutations.
+    re-break: let keyless `resolve_seed_holdings(val_date)` scan 3-level `<strat>/<univ>/<date>`
+    subdirectories or replace the Tier 3 refusal with a fallback -- the call then succeeds
+    instead of raising `LiveSeedBookMissingError`.
+    """
+    monkeypatch.delenv("LIVETRADING_STRICT_SEED_BOOK", raising=False)
+    calls = _patch_deploy_subprocess(monkeypatch)
+    service = ExecutionService(temp_storage)
+
+    _seed_run_date(
+        temp_storage,
+        "2026-10-30",
+        holdings={"600519.SH": 100},
+        post_holdings={"600519.SH": 200},
+    )
+    tree_before = _archive_tree(temp_storage.archive_dir)
+
+    with pytest.raises(LiveSeedBookMissingError) as excinfo:
+        service.run_multi_strategy_netted_deploy(
+            **_d10_multi_kwargs(as_of_date="2026-10-30", current_holdings=None)
+        )
+
+    assert _D10_MATRIX_ID in str(excinfo.value)
+    assert calls == []
+    assert _archive_tree(temp_storage.archive_dir) == tree_before
+
+
+def test_d10_tier3_empty_archive_refuses_with_matrix_id_in_error(
+    temp_storage, monkeypatch
+):
+    """Tier 3 strict refusal: empty archive + `current_holdings=None` raises `LiveSeedBookMissingError` naming `matrix_id`.
+
+    re-break: remove `raise LiveSeedBookMissingError(...)` in `run_multi_strategy_netted_deploy`
+    and fall back to `{}` -- the call returns `status="success"` instead of raising.
+    """
+    monkeypatch.delenv("LIVETRADING_STRICT_SEED_BOOK", raising=False)
+    calls = _patch_deploy_subprocess(monkeypatch)
+    service = ExecutionService(temp_storage)
+
+    with pytest.raises(LiveSeedBookMissingError) as excinfo:
+        service.run_multi_strategy_netted_deploy(
+            **_d10_multi_kwargs(
+                matrix_id=_D10_MATRIX_ID, as_of_date="2026-10-30", current_holdings=None
+            )
+        )
+
+    assert _D10_MATRIX_ID in str(excinfo.value)
+    assert calls == []
+
+
+def test_d10_tier3_opt_out_falls_back_to_legacy_and_logs_warning(
+    temp_storage, monkeypatch, caplog
+):
+    """Tier 3 opt-out: `LIVETRADING_STRICT_SEED_BOOK=0` succeeds with WARNING and `legacy_get_holdings_fallback`.
+
+    re-break: ignore `strict_seed_book_enabled()` (always raise) or fail to label
+    `holdings_seed_source = "legacy_get_holdings_fallback"` / omit the WARNING log.
+    """
+    monkeypatch.setenv("LIVETRADING_STRICT_SEED_BOOK", "0")
+    calls = _patch_deploy_subprocess(monkeypatch)
+    caplog.set_level(logging.WARNING)
+    service = ExecutionService(temp_storage)
+
+    res = service.run_multi_strategy_netted_deploy(
+        **_d10_multi_kwargs(
+            matrix_id=_D10_MATRIX_ID, as_of_date="2026-10-30", current_holdings=None
+        )
+    )
+
+    assert res["status"] == "success"
+    assert len(calls) == 1
+    assert res["summary"]["holdings_seed_source"] == "legacy_get_holdings_fallback"
+    assert (
+        _archived_summary(temp_storage, calls[0])["holdings_seed_source"]
+        == "legacy_get_holdings_fallback"
+    )
+    assert "LIVETRADING_STRICT_SEED_BOOK=0" in caplog.text
+    assert "legacy_get_holdings_fallback" in caplog.text
+
+
+@pytest.mark.parametrize("refusal_kind", ["unknown_seed", "empty_book", "unedited_plan"])
+def test_d10_matrix_refusals_happen_before_any_disk_writes_or_subprocess(
+    temp_storage, monkeypatch, refusal_kind
+):
+    """Write-ordering invariant: every matrix refusal happens BEFORE any disk write or child launch.
+
+    Mechanically verifies `_archive_tree(archive_dir) == tree_before` and `calls == []` across
+    all three matrix refusal kinds (`unknown_seed`, `empty_book`, `unedited_plan`), proving no
+    `os.makedirs(run_dir)`, `resolved_universe.txt`, `holdings.json`, `nav_breakdown.json`,
+    or `summary.json` is written prior to the refusal.
+    re-break: move `os.makedirs(run_dir, exist_ok=True)` or
+    `self.storage._save_json(holdings_file, ...)` above the refusal checks in
+    `run_multi_strategy_netted_deploy` -- `_archive_tree` diverges from `tree_before`.
+    """
+    monkeypatch.delenv("LIVETRADING_STRICT_SEED_BOOK", raising=False)
+    calls = _patch_deploy_subprocess(monkeypatch)
+    service = ExecutionService(temp_storage)
+
+    if refusal_kind == "unknown_seed":
+        expected_exc = LiveSeedBookMissingError
+        extra = {"current_holdings": None}
+    elif refusal_kind == "empty_book":
+        expected_exc = EmptyBookConfirmationRequiredError
+        extra = {"current_holdings": {}, "confirm_empty_book": False}
+    else:
+        expected_exc = UnconfirmedPlanAsInputError
+        _d10_seed_matrix_plan(
+            temp_storage,
+            "2026-10-30",
+            matrix_id=_D10_MATRIX_ID,
+            ticket=[{"symbol": "600519.SH", "action": "BUY", "target_shares": 200}],
+        )
+        extra = {"current_holdings": {"600519.SH": 200}, "edited": False}
+
+    tree_before = _archive_tree(temp_storage.archive_dir)
+
+    with pytest.raises(expected_exc):
+        service.run_multi_strategy_netted_deploy(
+            **_d10_multi_kwargs(
+                matrix_id=_D10_MATRIX_ID, as_of_date="2026-10-30", **extra
+            )
+        )
+
+    assert calls == [], "a refused matrix deploy must never launch the child process"
+    assert _archive_tree(temp_storage.archive_dir) == tree_before
+    written_files = [
+        name
+        for _root, _dirs, files in os.walk(temp_storage.archive_dir)
+        for name in files
+    ]
+    for forbidden in (
+        "resolved_universe.txt",
+        "holdings.json",
+        "nav_breakdown.json",
+        "summary.json",
+    ):
+        assert forbidden not in written_files, forbidden
+
