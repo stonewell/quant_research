@@ -17,9 +17,13 @@
       "computer_ict",
       "telecom_cpo",
       "auto_parts",
-      "construction"
+      "construction",
+      "pharma",
+      "utilities"
     ]
   },
+  "000999.SZ": "pharma",
+  "600900.SH": "utilities",
   "601225.SH": "coal",
   "601088.SH": "coal",
   "601857.SH": "oil_petrochem",

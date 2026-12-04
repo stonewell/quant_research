@@ -23,7 +23,7 @@ Two further 2026-11-16 additions are pinned here too:
 
 5. `detail_reason["sector_throttle"]["sector_source"]` -- `"map"` / `"code_prefix_fallback"` /
    `"unknown"`: makes the silent `_get_symbol_sector` code-prefix fallback self-declaring
-   (600900.SH / 000999.SZ are missing from `CHINA_EQUITY_SECTORS`, so the sector cap is inert
+   (600900.SH / 000999.SZ were formerly missing from `CHINA_EQUITY_SECTORS`, so the sector cap is inert
    for them), plus the ONE aggregate `[WARN/SECTOR MAP]` line that names those symbols and is
    silent otherwise. The mapping itself is NOT changed here.
 6. the vol-ceiling caption's `…见票面 EQUITY DIRECTION。` pointer and the ticket's literal
@@ -528,20 +528,21 @@ def test_throttle_is_json_native():
 #
 # `blend_base._get_symbol_sector` falls back to a CODE-PREFIX bucket (`sec_60`, `sec_00`)
 # for any name missing from `CHINA_EQUITY_SECTORS`, which makes `max_assets_per_sector`
-# throttling inert for that name (600900.SH was bought on 2026-11-16 that way). The mapping
-# itself is NOT changed here (that is a `BASE_VERSION` bump and a `prior_state` cold start);
-# the block merely DECLARES which branch produced `sector`, and the ticket prints ONE
-# aggregate WARN line naming the affected symbols.
+# throttling inert for that name. 600900.SH (utilities) and 000999.SZ (pharma) were bought on
+# 2026-11-16 that way; both are now mapped as of `BASE_VERSION 2.7.0`. The fallback branch is
+# still covered with genuinely unmapped symbols (`000002.SZ`, `999999.SZ`).
+# The block DECLARES which branch produced `sector`.
 
 
 def test_sector_source_truth_table():
     assert resolve_sector_source("601225.SH") == SECTOR_SOURCE_MAP
     assert resolve_sector_source("601225.SH") == "map"
-    # The two 2026-11-16 names missing from the table: utilities and pharma respectively,
-    # both landing in a meaningless code-prefix bucket today.
-    assert resolve_sector_source("600900.SH") == SECTOR_SOURCE_CODE_PREFIX_FALLBACK
-    assert resolve_sector_source("000999.SZ") == SECTOR_SOURCE_CODE_PREFIX_FALLBACK
-    assert resolve_sector_source("600900.SH") == "code_prefix_fallback"
+    # Mapped in BASE_VERSION 2.7.0 (formerly code-prefix fallback).
+    assert resolve_sector_source("600900.SH") == SECTOR_SOURCE_MAP
+    assert resolve_sector_source("000999.SZ") == SECTOR_SOURCE_MAP
+    # Genuinely unmapped names still fall back.
+    assert resolve_sector_source("000002.SZ") == SECTOR_SOURCE_CODE_PREFIX_FALLBACK
+    assert resolve_sector_source("999999.SZ") == "code_prefix_fallback"
     # Non-string / blank symbols never fabricate a fallback claim.
     assert resolve_sector_source(None) == SECTOR_SOURCE_UNKNOWN
     assert resolve_sector_source("") == SECTOR_SOURCE_UNKNOWN
@@ -551,7 +552,11 @@ def test_sector_source_labels_come_from_the_real_map():
     """The label is only honest if the table is the one `_get_symbol_sector` itself uses."""
     for symbol in CHINA_EQUITY_SECTORS:
         assert resolve_sector_source(symbol) == SECTOR_SOURCE_MAP
+    assert CHINA_EQUITY_SECTORS["600900.SH"] == "utilities"
+    assert CHINA_EQUITY_SECTORS["000999.SZ"] == "pharma"
     for symbol in ("600900.SH", "000999.SZ"):
+        assert resolve_sector_source(symbol) == SECTOR_SOURCE_MAP
+    for symbol in ("000002.SZ", "999999.SZ"):
         assert symbol not in CHINA_EQUITY_SECTORS
         assert resolve_sector_source(symbol) == SECTOR_SOURCE_CODE_PREFIX_FALLBACK
 
@@ -579,12 +584,12 @@ def test_sector_source_survives_a_missing_module_mapping(monkeypatch):
         current_sector_holdings=1,
         max_allowed=3,
         already_held=False,
-        symbol="600900.SH",
+        symbol="000002.SZ",
     )
     assert block["sector_source"] == SECTOR_SOURCE_UNKNOWN
     # And the aggregate warning stays silent: "unknown" is not a PROVEN fallback.
     assert mod.format_sector_map_fallback_warning(
-        [{"symbol": "600900.SH", "detail_reason": {"sector_throttle": block}}]
+        [{"symbol": "000002.SZ", "detail_reason": {"sector_throttle": block}}]
     ) is None
 
 
@@ -601,7 +606,7 @@ def test_throttle_block_carries_sector_source_without_moving_other_keys():
         current_sector_holdings=3,
         max_allowed=3,
         already_held=False,
-        symbol="600900.SH",
+        symbol="000002.SZ",
     )
     assert mapped["sector_source"] == SECTOR_SOURCE_MAP
     assert fallback["sector_source"] == SECTOR_SOURCE_CODE_PREFIX_FALLBACK
@@ -623,7 +628,7 @@ def test_sector_source_is_present_on_every_return_path():
         dict(sector="sec_60", current_sector_holdings=3, max_allowed=3, already_held=False),
         dict(sector="sec_60", current_sector_holdings=1, max_allowed=3, already_held=False),
     ):
-        block = classify_sector_throttle(symbol="600900.SH", **args)
+        block = classify_sector_throttle(symbol="000002.SZ", **args)
         assert block["sector_source"] == SECTOR_SOURCE_CODE_PREFIX_FALLBACK
         assert block["sector"] == "sec_60"
 

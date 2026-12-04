@@ -521,6 +521,8 @@ def test_sector_map_json_bethel_and_valid_sectors():
         "300308.SZ": "telecom_cpo",
         "300502.SZ": "telecom_cpo",
         "002281.SZ": "telecom_cpo",
+        "000999.SZ": "pharma",
+        "600900.SH": "utilities",
     }
     for sym, expected_sector in expected_new_mappings.items():
         assert sector_map.get(sym) == expected_sector, (

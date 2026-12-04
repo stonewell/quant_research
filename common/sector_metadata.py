@@ -35,6 +35,8 @@ VALID_SECTORS = (
     "telecom_cpo",
     "auto_parts",
     "construction",
+    "pharma",
+    "utilities",
 )
 
 VALID_FALLBACKS = ("auto", "prefix", "other")

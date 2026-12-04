@@ -95,6 +95,8 @@ CHINA_EQUITY_SECTORS = {
     "300394.SZ": "telecom_cpo",
     "600660.SH": "auto_parts",
     "601390.SH": "construction",
+    "000999.SZ": "pharma",
+    "600900.SH": "utilities",
 }
 
 
@@ -255,9 +257,13 @@ class BaseBlendAllocationStrategy(AllocationTemplate):
     `carry_reason` attribution to require sell-candidacy matching `AssetPolicy.inertia_step`
     (distinguishing sub-band micro-trim `INERTIA` carries during `held_bars < min_holding_bars`
     from genuine `TENURE_LOCKED` sell suppressions; zero weight change).
+
+    `BASE_VERSION 2.7.0` (2026-12-03) adds `"000999.SZ": "pharma"` and `"600900.SH": "utilities"`
+    to `CHINA_EQUITY_SECTORS` so `max_assets_per_sector` throttling and live `sector_source`
+    provenance cover all 20 symbols in `custom_astock_202609_20_new` without `code_prefix_fallback`.
     """
 
-    BASE_VERSION: str = "2.6.1"
+    BASE_VERSION: str = "2.7.0"
     version: str = "1.0.0"
 
     def __init__(
@@ -277,7 +283,7 @@ class BaseBlendAllocationStrategy(AllocationTemplate):
             self.config = config
         self.param_prefix = param_prefix
         self.alt_param_prefixes = alt_param_prefixes or []
-        self.base_version: str = base_version or getattr(self.__class__, "BASE_VERSION", "2.6.1")
+        self.base_version: str = base_version or getattr(self.__class__, "BASE_VERSION", "2.7.0")
         strat_version: str = version or getattr(self.__class__, "version", "1.0.0")
         tags = factor_tags or [
             "regime_trend_strength",

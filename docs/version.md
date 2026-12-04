@@ -9585,3 +9585,13 @@ buy/sell 都 `floor`，是**既有刻意分歧**（减仓不留零股）。本�
     - `web/livetrading/tests`：**551 passed, 1 skipped, 0 failed**；
     - `pipeline/research_strategy/tests`：**655 passed, 1 xfailed, 0 failed**；
     - `pipeline/tests`：**1,838 passed, 1 skipped, 0 failed**。
+
+## 82. 2026-12-03 补齐 A 股医药与公用事业行业映射（BaseBlend BASE_VERSION 2.6.1 → 2.7.0）
+
+- **修改日期**：2026-12-03
+- **版本轴变更（AGENTS Rule 7）**：`BaseBlendAllocationStrategy.BASE_VERSION` **`2.6.1` → `2.7.0`**（同步 `__init__` 兜底默认值）；各具体策略类 `version` 全部不变（`ChanFourStateBlendStrategy.version = "1.8.0"`）。
+- **修改内容**：在 `pipeline/research/blend/blend_base.py::CHINA_EQUITY_SECTORS`、`common/sector_metadata.py::VALID_SECTORS`、`docs/universe/sector_map.json`（`_meta.allowed_sectors` 与顶层映射）中新增 `000999.SZ -> pharma`、`600900.SH -> utilities`。此前这两只标的落入 `sec_00`/`sec_60` 代码前缀兜底桶，`max_assets_per_sector` 限流失效；现 `custom_astock_202609_20_new` 全部 20 个标的均走 `sector_source="map"`，不再出现 `code_prefix_fallback`。
+- **实盘 `prior_state` 版本过渡说明**：`base_version` 由 2.6.1 变为 2.7.0，已有 `prior_state` 在首次运行时会因版本不一致而冷启动；两只标的的行业桶从前缀桶变为真实行业桶，行业限流将对其生效。
+- **导出核验**：重跑 `--dump-strategies` 刷新 59 份 `strategy_dumps/*.json`；`git diff -- pipeline/research_strategy/strategies_config.json` 为空；`chan_four_state_blend_strategy.json` 为 `"base_version": "2.7.0"`、`"strategy_version": "1.8.0"`、`"blend_weighting_mode": "regime_ic_ir_hybrid"`。
+- **测试更新**：`test_strategy_versioning.py`、`test_blend_strategy_versioning.py`、`test_blend_policy_kernel.py` 版本断言更新至 2.7.0；`test_ticket_audit_fields.py` 将两标的断言为 `map`，`code_prefix_fallback` 覆盖改用未映射标的 `000002.SZ`/`999999.SZ`；`test_sector_metadata.py` 新增两标的映射断言。
+- **离线验证**：`common/tests/test_strategy_versioning.py common/tests/test_sector_metadata.py pipeline/research_strategy/tests/test_blend_strategy_versioning.py pipeline/research_strategy/tests/test_blend_policy_kernel.py pipeline/tests/test_ticket_audit_fields.py pipeline/research_strategy/tests/test_blend_strategies.py` → **159 passed, 0 failed**。
