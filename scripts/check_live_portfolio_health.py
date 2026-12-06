@@ -4371,8 +4371,15 @@ def generate_reports(
         _timing_session = ""
         _timing_price_ref = ""
 
+    _nav_price_basis = (
+        "provisional_intraday"
+        if getattr(clock_ctx, "window_gate", None)
+        in ("intraday_allowed", "downgraded_outside_window")
+        else "official_close"
+    )
     report_dict = {
         "as_of_date": as_of_date,
+        "nav_price_basis": _nav_price_basis,
         # (L2.3, design §9) One clock snapshot + one per-symbol freshness verdict, so
         # every report can answer "which instant, which session, which bars?" without
         # cross-referencing the console log.

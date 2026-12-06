@@ -163,6 +163,7 @@ def _ticket(
             "--data-provider", "synthetic",
             "--portfolio-value", str(int(_PORTFOLIO_VALUE)),
             "--no-cache",
+            "--no-enable-sigma-limit-buffer",
             "--as-of-date", _AS_OF,
         ]
     )
@@ -212,7 +213,11 @@ def test_buy_limit_uses_the_next_session_board(tmp_path, monkeypatch):
     # Fillable and never above the true `T+1` band (anchored on the `T` close).
     assert suggested >= price
     assert suggested <= price * (1.0 + 0.10)
-    assert row["passive_support_limit_price"] == pytest.approx(11.007)
+    # LV26: when intraday_vwap is unavailable, passive_support_limit_price uses downward daily support
+    # strictly clamped to [limit_down_next, suggested_limit_price]
+    limit_down_next = round(price * (1.0 - 0.10), 3)
+    assert limit_down_next <= row["passive_support_limit_price"] <= suggested
+    assert row["passive_support_basis"] in {"daily_support_5d_low_atr", "daily_fallback_pct", "limit_down_floor", "suggested_limit"}
 
 
 # ---------------------------------------------------------------------------
@@ -394,3 +399,65 @@ def test_detail_reason_carries_the_next_session_board_not_the_session_t_board(
     )
     # 51xxxx ETF => `limit_pct == 0.10` (i.e. a real board, not the new-listing sentinel).
     assert board["limit_pct"] == pytest.approx(0.10)
+
+
+def test_lv26_passive_support_price_above_vs_below_vwap_and_limit_down_clamp():
+    """LV26: verify `price > VWAP`, `price <= VWAP` (Rule 10 non-zero delta vs old formula), and `p_limit_down_next` clamp."""
+    import pandas as pd
+    from scripts.run_live_strategy import compute_buy_passive_support_limit_price
+
+    dates = pd.bdate_range("2026-10-01", periods=15)
+    daily_df = pd.DataFrame(
+        {
+            "Open": [10.0] * 15,
+            "High": [10.4] * 15,
+            "Low": [9.6] * 15,
+            "Close": [10.0] * 15,
+            "Volume": [1_000_000.0] * 15,
+        },
+        index=dates,
+    )
+
+    # 1) price > intraday_vwap -> intraday VWAP/ZG anti-chase anchor
+    p_above, basis_above = compute_buy_passive_support_limit_price(
+        price=10.00,
+        suggested_limit_price=10.02,
+        p_limit_down_next=9.00,
+        decimals=2,
+        intraday_vwap=9.80,
+        chan_5m_zg=9.90,
+        daily_df=daily_df,
+        as_of_date="2026-10-21",
+    )
+    assert basis_above == "intraday_vwap_zg"
+    assert p_above == pytest.approx(round(9.90 * 1.005, 2))
+
+    # 2) price <= intraday_vwap -> downward daily support (Rule 10 non-zero delta vs old suggested_limit_price=10.02)
+    p_below, basis_below = compute_buy_passive_support_limit_price(
+        price=10.00,
+        suggested_limit_price=10.02,
+        p_limit_down_next=9.00,
+        decimals=2,
+        intraday_vwap=10.20,
+        chan_5m_zg=0.0,
+        daily_df=daily_df,
+        as_of_date="2026-10-21",
+    )
+    assert basis_below == "daily_support_5d_low_atr"
+    assert p_below < 10.00
+    assert p_below != 10.02
+
+    # 3) Extreme low 5d low below p_limit_down_next -> clamped to p_limit_down_next
+    daily_crash = daily_df.copy()
+    daily_crash.iloc[-2, daily_crash.columns.get_loc("Low")] = 8.00
+    p_clamped, basis_clamped = compute_buy_passive_support_limit_price(
+        price=10.00,
+        suggested_limit_price=10.02,
+        p_limit_down_next=9.00,
+        decimals=2,
+        intraday_vwap=None,
+        daily_df=daily_crash,
+        as_of_date="2026-10-21",
+    )
+    assert basis_clamped == "limit_down_floor"
+    assert p_clamped == pytest.approx(9.00)

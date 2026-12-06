@@ -831,29 +831,44 @@ def run_replay(
     inputs: ReplayInputs,
     *,
     cost_model: str = "none",
+    execution_price: str = "close",
 ) -> ReplayOutcome:
     """Feed the archived books + identical marks through `run_allocation_backtest`."""
     if cost_model not in _COST_MODELS:
         raise ParityConfigError(f"unknown --cost-model {cost_model!r}; use none|engine")
+    if execution_price not in ("close", "next_open"):
+        raise ParityConfigError(
+            f"unsupported --execution-price {execution_price!r}; parity_harness supports 'close' or 'next_open'"
+        )
     symbols = inputs.symbols
     if not symbols:
         raise ParityConfigError("no replayable symbol: every ticket/holding price is missing")
 
-    index = pd.DatetimeIndex([inputs.seed_date, inputs.as_of])
     seed_row = {sym: inputs.seed_weights.get(sym, 0.0) for sym in symbols}
     as_of_row = {sym: inputs.as_of_weights.get(sym, 0.0) for sym in symbols}
-    target_weights = pd.DataFrame([seed_row, as_of_row], index=index, columns=symbols)
+    if execution_price == "next_open":
+        exec_date = inputs.as_of + pd.Timedelta(days=1)
+        index = pd.DatetimeIndex([inputs.seed_date, inputs.as_of, exec_date])
+        nan_row = {sym: float("nan") for sym in symbols}
+        target_weights = pd.DataFrame([seed_row, as_of_row, nan_row], index=index, columns=symbols)
+        eval_date = exec_date
+    else:
+        index = pd.DatetimeIndex([inputs.seed_date, inputs.as_of])
+        target_weights = pd.DataFrame([seed_row, as_of_row], index=index, columns=symbols)
+        eval_date = inputs.as_of
 
     universe: Dict[str, pd.DataFrame] = {}
+    n_bars = len(index)
     for sym in symbols:
         price = float(inputs.prices[sym])
+        vol = float(inputs.volumes[sym])
         frame = pd.DataFrame(
             {
-                "Open": [price, price],
-                "High": [price, price],
-                "Low": [price, price],
-                "Close": [price, price],
-                "Volume": [float(inputs.volumes[sym]), float(inputs.volumes[sym])],
+                "Open": [price] * n_bars,
+                "High": [price] * n_bars,
+                "Low": [price] * n_bars,
+                "Close": [price] * n_bars,
+                "Volume": [vol] * n_bars,
             },
             index=index,
         )
@@ -875,6 +890,7 @@ def run_replay(
         # gated rows it therefore cannot reproduce are reported as
         # `gate_not_modelled`, never counted as aligned.
         enable_position_lifecycle=False,
+        execution_price=execution_price,
     )
     if result.get("equity_curve") is None or result["equity_curve"].empty:
         raise ParityConfigError(
@@ -883,8 +899,8 @@ def run_replay(
         )
 
     equity_curve = result["equity_curve"]
-    equity = float(equity_curve.loc[inputs.as_of, "equity"])
-    asof_w = result["actual_weights"].loc[inputs.as_of]
+    equity = float(equity_curve.loc[eval_date, "equity"])
+    asof_w = result["actual_weights"].loc[eval_date]
 
     weights: Dict[str, float] = {}
     shares: Dict[str, int] = {}
@@ -898,7 +914,7 @@ def run_replay(
     report = result.get("rebalance_report")
     fills: List[Dict[str, Any]] = []
     if isinstance(report, pd.DataFrame) and not report.empty:
-        asof_str = inputs.as_of.strftime("%Y-%m-%d")
+        asof_str = eval_date.strftime("%Y-%m-%d")
         asof_fills = report[report["date"] == asof_str]
         for _, row in asof_fills.iterrows():
             sym = str(row["symbol"])
@@ -1072,6 +1088,7 @@ def compare(
     outcome: ReplayOutcome,
     *,
     cost_model: str = "none",
+    execution_price: str = "close",
 ) -> ParityReport:
     """Per-symbol Delta Shares / Delta w, then the three status buckets."""
     rows: List[RowVerdict] = []
@@ -1240,7 +1257,7 @@ def compare(
             "lot_size": inputs.lot,
             "cost_model": cost_model,
             "cost_model_note": _COST_MODEL_NOTE[cost_model],
-            "execution_price": "close",
+            "execution_price": execution_price,
             "seed_date": inputs.seed_date.strftime("%Y-%m-%d"),
             "as_of": inputs.as_of.strftime("%Y-%m-%d"),
             "portfolio_value": pv,
@@ -1312,6 +1329,7 @@ def run_parity(
     holdings_basis: str = "auto",
     lot: Optional[int] = None,
     cost_model: str = "none",
+    execution_price: str = "close",
     env: Optional[Mapping[str, str]] = None,
 ) -> ParityReport:
     """Load -> replay -> compare. Raises :class:`ParityConfigError` on bad input."""
@@ -1327,8 +1345,12 @@ def run_parity(
     inputs = build_replay_inputs(
         snapshot, market=market, lot=lot, file_bars=file_bars
     )
-    outcome = run_replay(snapshot, inputs, cost_model=cost_model)
-    return compare(snapshot, inputs, outcome, cost_model=cost_model)
+    outcome = run_replay(
+        snapshot, inputs, cost_model=cost_model, execution_price=execution_price
+    )
+    return compare(
+        snapshot, inputs, outcome, cost_model=cost_model, execution_price=execution_price
+    )
 
 
 def format_report(report: ParityReport) -> str:
@@ -1427,6 +1449,12 @@ def _build_arg_parser() -> argparse.ArgumentParser:
                         help="override the lot size (default: 100 asia / 1 us)")
     parser.add_argument("--cost-model", default="none", choices=["none", "engine"],
                         help="none (default, sizing-comparable) or the engine's own costs")
+    parser.add_argument(
+        "--execution-price",
+        default="close",
+        choices=["close", "next_open", "next_vwap", "intraday_twap"],
+        help="execution price mode passed to run_allocation_backtest (default: close)",
+    )
     parser.add_argument("--json", dest="json_out", default=None,
                         help="write the JSON report here ('-' = stdout)")
     parser.add_argument("--quiet", action="store_true", help="suppress the human-readable table")
@@ -1444,6 +1472,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             holdings_basis=args.holdings_basis,
             lot=args.lot_size,
             cost_model=args.cost_model,
+            execution_price=args.execution_price,
         )
     except ParityConfigError as exc:
         print(f"[parity] INVALID INPUT: {exc}", file=sys.stderr)

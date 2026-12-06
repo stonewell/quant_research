@@ -2415,6 +2415,43 @@ def parse_args(args: Optional[List[str]] = None):
         ),
     )
     parser.add_argument(
+        "--enable-sigma-limit-buffer",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "`OG2` Option A (DEFAULT ON, 2026-12-05 owner ruling; opt-out via "
+            "`--no-enable-sigma-limit-buffer`): scale suggested BUY/SELL limit-order buffers by "
+            "each symbol's trailing 20-day return volatility (`clip(k * sigma_20, min, max)`), "
+            "asymmetric cap (`buy_max=1.0%%`, `sell_max=2.0%%`), clamped by "
+            "`limit_up_next`/`limit_down_next` with NO weekend multiplier. When OFF, "
+            "limit prices remain bitwise identical to flat 0.2%%/0.3%%."
+        ),
+    )
+    parser.add_argument(
+        "--sigma-limit-buffer-k",
+        type=float,
+        default=0.5,
+        help="Multiplier k on trailing 20-day return volatility sigma_20 for OG2 limit buffer (default: 0.5).",
+    )
+    parser.add_argument(
+        "--sigma-limit-buffer-min",
+        type=float,
+        default=0.002,
+        help="Floor for OG2 dynamic limit buffer (default: 0.002 = 0.2%%; stop/halt SELL uses >= 0.003).",
+    )
+    parser.add_argument(
+        "--sigma-limit-buffer-buy-max",
+        type=float,
+        default=0.010,
+        help="Cap for OG2 dynamic BUY limit buffer (default: 0.010 = 1.0%%).",
+    )
+    parser.add_argument(
+        "--sigma-limit-buffer-max",
+        type=float,
+        default=0.020,
+        help="Cap for OG2 dynamic SELL/stop limit buffer (default: 0.020 = 2.0%%).",
+    )
+    parser.add_argument(
         "--vol-ceiling-scope",
         choices=VOL_CEILING_SCOPES,
         default=None,
@@ -7484,6 +7521,137 @@ def summarize_intraday_5m_loading(
     return lines
 
 
+def compute_symbol_sigma_20(
+    df: Optional[pd.DataFrame],
+    as_of_date: Any = None,
+    window: int = 20,
+) -> Optional[float]:
+    """Compute trailing `window`-day close-to-close return std strictly <= `as_of_date` (no look-ahead).
+
+    Returns `None` when `df` is missing/empty, has fewer than `window + 1` valid closes,
+    or yields a non-finite std.
+    """
+    if df is None or not isinstance(df, pd.DataFrame) or df.empty or "Close" not in df.columns:
+        return None
+    sub = df
+    if as_of_date is not None and isinstance(df.index, pd.DatetimeIndex):
+        cutoff = pd.Timestamp(as_of_date)
+        idx = df.index
+        if idx.tz is not None and cutoff.tz is None:
+            cutoff = cutoff.tz_localize(idx.tz)
+        sub = df.loc[idx <= cutoff]
+    closes = pd.to_numeric(sub["Close"], errors="coerce").dropna()
+    if len(closes) < window + 1:
+        return None
+    rets = closes.pct_change().dropna()
+    if len(rets) < window:
+        return None
+    val = float(rets.iloc[-window:].std(ddof=1))
+    if not np.isfinite(val) or val < 0.0:
+        return None
+    return val
+
+
+def compute_buy_passive_support_limit_price(
+    *,
+    price: float,
+    suggested_limit_price: float,
+    p_limit_down_next: float,
+    decimals: int,
+    intraday_vwap: Optional[float] = None,
+    chan_5m_zg: float = 0.0,
+    daily_df: Optional[pd.DataFrame] = None,
+    as_of_date: Any = None,
+    buf_px: Optional[float] = None,
+) -> Tuple[float, str]:
+    """Compute BUY passive support limit price and basis label (`LV26`), clamped to `[p_limit_down_next, suggested_limit_price]`."""
+    if intraday_vwap is not None and intraday_vwap > 0 and price > intraday_vwap:
+        support_anchor = max(float(intraday_vwap), float(chan_5m_zg)) if chan_5m_zg > 0 else float(intraday_vwap)
+        basis = "intraday_vwap_zg" if chan_5m_zg > float(intraday_vwap) else "intraday_vwap"
+        upper_cap = round(float(buf_px), decimals) if buf_px is not None else round(price * 1.002, decimals)
+        raw_p = min(upper_cap, round(support_anchor * 1.005, decimals))
+        if raw_p <= p_limit_down_next:
+            return float(p_limit_down_next), "limit_down_floor"
+        if raw_p >= suggested_limit_price:
+            return float(suggested_limit_price), basis
+        return float(round(raw_p, decimals)), basis
+
+    # Downward structural/technical passive support from daily bars strictly <= as_of_date
+    raw_support: Optional[float] = None
+    basis = "daily_fallback_pct"
+    if daily_df is not None and isinstance(daily_df, pd.DataFrame) and not daily_df.empty:
+        sub = daily_df
+        if as_of_date is not None and isinstance(daily_df.index, pd.DatetimeIndex):
+            cutoff = pd.Timestamp(as_of_date)
+            idx = daily_df.index
+            if idx.tz is not None and cutoff.tz is None:
+                cutoff = cutoff.tz_localize(idx.tz)
+            sub = daily_df.loc[idx <= cutoff]
+        if not sub.empty and "Low" in sub.columns:
+            lows = pd.to_numeric(sub["Low"], errors="coerce").dropna()
+            cands: List[float] = []
+            if not lows.empty:
+                cands.append(round(float(lows.iloc[-5:].min()), decimals))
+            if "High" in sub.columns and "Close" in sub.columns and len(sub) >= 2:
+                highs = pd.to_numeric(sub["High"], errors="coerce")
+                low_s = pd.to_numeric(sub["Low"], errors="coerce")
+                closes = pd.to_numeric(sub["Close"], errors="coerce")
+                prev_c = closes.shift(1)
+                tr = pd.concat(
+                    [(highs - low_s), (highs - prev_c).abs(), (low_s - prev_c).abs()],
+                    axis=1,
+                ).max(axis=1).dropna()
+                if not tr.empty:
+                    atr14 = float(tr.iloc[-14:].mean())
+                    if np.isfinite(atr14) and atr14 > 0:
+                        cands.append(round(price - 0.5 * atr14, decimals))
+            if cands:
+                raw_support = min(cands)
+                basis = "daily_support_5d_low_atr"
+
+    if raw_support is None or not np.isfinite(raw_support):
+        raw_support = round(price * 0.995, decimals)
+        basis = "daily_fallback_pct"
+
+    if raw_support <= p_limit_down_next:
+        return float(p_limit_down_next), "limit_down_floor"
+    if raw_support >= suggested_limit_price:
+        return float(suggested_limit_price), "suggested_limit"
+    return float(round(raw_support, decimals)), basis
+
+
+def resolve_dynamic_limit_buffer(
+    action: str,
+    *,
+    enable_sigma_limit_buffer: bool = True,
+    sigma_20: Optional[float] = None,
+    is_stop_or_halt: bool = False,
+    k: float = 0.5,
+    buf_min: float = 0.002,
+    buf_max: float = 0.020,
+    buy_buf_max: Optional[float] = None,
+) -> Tuple[float, str]:
+    """Resolve OG2 Option A limit-order buffer `(buffer_pct, source)` with NO weekend multiplier.
+
+    When `enable_sigma_limit_buffer` is False, returns flat 0.002 (or 0.003 for
+    stop/halt SELL) with source `"default_flat"`.
+    When True, BUY uses `cap = max(floor, buy_buf_max if buy_buf_max is not None else buf_max)`
+    and SELL uses `cap = max(floor, buf_max)`.
+    """
+    flat_default = 0.003 if (action == "SELL" and is_stop_or_halt) else 0.002
+    if not enable_sigma_limit_buffer:
+        return flat_default, "default_flat"
+    if sigma_20 is None or not np.isfinite(float(sigma_20)) or float(sigma_20) < 0.0:
+        return flat_default, "default_flat"
+    safe_k = max(0.0, float(k))
+    safe_min = max(0.0, float(buf_min))
+    floor = max(safe_min, 0.003) if (action == "SELL" and is_stop_or_halt) else safe_min
+    raw_cap = float(buy_buf_max) if (action == "BUY" and buy_buf_max is not None) else float(buf_max)
+    cap = max(floor, raw_cap)
+    buf = min(cap, max(floor, safe_k * float(sigma_20)))
+    return float(buf), "sigma_20"
+
+
 def main(cli_args: Optional[List[str]] = None):
     args = parse_args(cli_args)
     # (`R6`, rule r6.3) The overnight-de-risk budget, already validated inside `parse_args`
@@ -7779,13 +7947,24 @@ def main(cli_args: Optional[List[str]] = None):
     min_trade_thresh = resolve_trade_inertia_threshold(params, default=0.05)
     min_entry_thresh = getattr(args, "min_entry_threshold", None) or resolve_blend_param(params, "entry_threshold", None, float) or min_trade_thresh
     min_holding_bars = resolve_min_holding_bars(params, args.min_holding_bars, default=2)
+    _explicit_cli_flags = getattr(args, "_explicit_cli_flags", frozenset())
     guard_latency_bars = getattr(args, "guard_latency_bars", 2)
-    if args.min_entry_bars is not None:
+    if "--min-entry-bars" in _explicit_cli_flags or args.min_entry_bars is not None:
         guard_latency_bars = resolve_min_entry_bars(params, args.min_entry_bars, default=guard_latency_bars)
+    elif any(
+        flag in _explicit_cli_flags
+        for flag in ("--guard-latency-bars", "--entry-confirm-bars", "--exit-confirm-bars")
+    ):
+        guard_latency_bars = normalize_guard_latency_bars(guard_latency_bars)
     elif "guard_latency_bars" in params:
-        guard_latency_bars = int(params["guard_latency_bars"])
-    elif "min_entry_bars" in params or "cfsb_min_entry_bars" in params or "cfssb_min_entry_bars" in params:
+        guard_latency_bars = normalize_guard_latency_bars(int(params["guard_latency_bars"]))
+    elif (
+        "min_entry_bars" in params
+        or any(isinstance(k, str) and k.endswith("_min_entry_bars") for k in params)
+    ):
         guard_latency_bars = resolve_min_entry_bars(params, default=guard_latency_bars)
+    else:
+        guard_latency_bars = normalize_guard_latency_bars(guard_latency_bars)
 
     entry_confirm_bars = guard_latency_bars
     exit_confirm_bars = guard_latency_bars
@@ -7808,13 +7987,12 @@ def main(cli_args: Optional[List[str]] = None):
             "--min-entry-bars",
         )
     )
-    # A typed latency flag is only an OVERRIDE when its value is the one that survived:
+    # A typed latency flag is an OVERRIDE when its value survived the resolution chain:
     # `parse_args` folds `--entry-confirm-bars`/`--exit-confirm-bars` into
-    # `args.guard_latency_bars`, but the chain just above prefers `args.min_entry_bars` when
-    # it is set, and lets a dump `guard_latency_bars` / `*_min_entry_bars` pin outrank a
-    # typed `--guard-latency-bars` / `--entry-confirm-bars` / `--exit-confirm-bars`.
-    # Reporting `override` there would assert an override that never applied
-    # (declared == resolved). The floor mirrors `resolve_min_entry_bars`'s `max(1, ...)`.
+    # `args.guard_latency_bars`, and `AT11` gives explicit CLI flags (`--min-entry-bars`,
+    # `--guard-latency-bars`, `--entry-confirm-bars`, `--exit-confirm-bars`) precedence
+    # over dump-pinned `guard_latency_bars` / `*_min_entry_bars`.
+    # The floor mirrors `resolve_min_entry_bars`'s `max(1, ...)`.
     _cli_latency, _latency_cli_override = resolve_cli_latency_override(
         _explicit_cli_flags,
         min_entry_bars_arg=args.min_entry_bars,
@@ -10038,28 +10216,71 @@ def main(cli_args: Optional[List[str]] = None):
             actual_trade_val = 0.0
             raw_shares = 0.0
 
-        # Suggested limit prices (R11)
+        # Suggested limit prices (R11 + OG2 opt-in sigma_20 buffer + LV26 passive support)
         # These fill at the `T+1` OPEN, so they are clamped against the `T+1` board
         # (`*_next`, anchored on the `T` close) -- NOT the `T`-session board above.
         suggested_limit_price = price
         passive_support_limit_price = price
+        passive_support_basis = ""
+        _og2_enabled = bool(getattr(args, "enable_sigma_limit_buffer", True))
+        _og2_buf_pct: Optional[float] = None
+        _og2_buf_src: Optional[str] = None
         if sym != cash_proxy and price > 0:
-            if action == "BUY":
-                suggested_limit_price = min(p_limit_up_next, round(price * 1.002, decimals))
-                if intraday_vwap and intraday_vwap > 0:
-                    support_anchor = max(intraday_vwap, chan_5m_zg) if chan_5m_zg > 0 else intraday_vwap
-                    passive_support_limit_price = min(
-                        round(price * 1.002, decimals),
-                        round(support_anchor * 1.005, decimals),
+            if not _og2_enabled:
+                if action == "BUY":
+                    suggested_limit_price = min(p_limit_up_next, round(price * 1.002, decimals))
+                    passive_support_limit_price, passive_support_basis = compute_buy_passive_support_limit_price(
+                        price=price,
+                        suggested_limit_price=suggested_limit_price,
+                        p_limit_down_next=p_limit_down_next,
+                        decimals=decimals,
+                        intraday_vwap=intraday_vwap,
+                        chan_5m_zg=chan_5m_zg,
+                        daily_df=universe.get(sym),
+                        as_of_date=as_of_date,
+                        buf_px=round(price * 1.002, decimals),
+                    )
+                elif action == "SELL":
+                    if "止损" in reason or "HALT" in reason or "EMERGENCY" in reason:
+                        suggested_limit_price = max(p_limit_down_next, round(price * 0.997, decimals))
+                    else:
+                        suggested_limit_price = max(p_limit_down_next, round(price * 0.998, decimals))
+                    passive_support_limit_price = suggested_limit_price
+                    passive_support_basis = "suggested_limit"
+            elif action in ("BUY", "SELL"):
+                _is_stop_or_halt = ("止损" in reason or "HALT" in reason or "EMERGENCY" in reason)
+                _sym_sigma_20 = compute_symbol_sigma_20(universe.get(sym), as_of_date=as_of_date)
+                _og2_buf_pct, _og2_buf_src = resolve_dynamic_limit_buffer(
+                    action,
+                    enable_sigma_limit_buffer=True,
+                    sigma_20=_sym_sigma_20,
+                    is_stop_or_halt=_is_stop_or_halt,
+                    k=float(getattr(args, "sigma_limit_buffer_k", 0.5)),
+                    buf_min=float(getattr(args, "sigma_limit_buffer_min", 0.002)),
+                    buf_max=float(getattr(args, "sigma_limit_buffer_max", 0.020)),
+                    buy_buf_max=float(getattr(args, "sigma_limit_buffer_buy_max", 0.010)),
+                )
+                if action == "BUY":
+                    _buf_px = round(price * (1.0 + _og2_buf_pct), decimals)
+                    suggested_limit_price = min(p_limit_up_next, _buf_px)
+                    passive_support_limit_price, passive_support_basis = compute_buy_passive_support_limit_price(
+                        price=price,
+                        suggested_limit_price=suggested_limit_price,
+                        p_limit_down_next=p_limit_down_next,
+                        decimals=decimals,
+                        intraday_vwap=intraday_vwap,
+                        chan_5m_zg=chan_5m_zg,
+                        daily_df=universe.get(sym),
+                        as_of_date=as_of_date,
+                        buf_px=_buf_px,
                     )
                 else:
+                    suggested_limit_price = max(
+                        p_limit_down_next,
+                        round(price * (1.0 - _og2_buf_pct), decimals),
+                    )
                     passive_support_limit_price = suggested_limit_price
-            elif action == "SELL":
-                if "止损" in reason or "HALT" in reason or "EMERGENCY" in reason:
-                    suggested_limit_price = max(p_limit_down_next, round(price * 0.997, decimals))
-                else:
-                    suggested_limit_price = max(p_limit_down_next, round(price * 0.998, decimals))
-                passive_support_limit_price = suggested_limit_price
+                    passive_support_basis = "suggested_limit"
 
         # Post-calculation lot-rounding zero shares liquidation:
         # When current_shares > 0 and after lot rounding target_shares == 0
@@ -10311,6 +10532,18 @@ def main(cli_args: Optional[List[str]] = None):
                 "limit_down_next": float(p_limit_down_next),
                 "limit_pct": round(float(limit_pct), 4),
             }
+        if _og2_enabled and _og2_buf_pct is not None and _og2_buf_src is not None:
+            detail_reason["limit_buffer_pct"] = round(float(_og2_buf_pct), 6)
+            detail_reason["limit_buffer_source"] = _og2_buf_src
+        _nv9_price_basis = (
+            "provisional_intraday"
+            if getattr(clock_ctx, "window_gate", None)
+            in ("intraday_allowed", "downgraded_outside_window")
+            else "official_close"
+        )
+        detail_reason["price_basis"] = _nv9_price_basis
+        if passive_support_basis:
+            detail_reason["passive_support_basis"] = passive_support_basis
         # (`AT7` P1/P2/P3) Advisory-only audit key: same shape on every symbol, never
         # read back by any gate or sizing function (P2 carries the shadow `r1` /
         # `shadow_buy_scale` line; P3 flips `r1_effective` and adds
@@ -10423,6 +10656,8 @@ def main(cli_args: Optional[List[str]] = None):
             "chan_5m_state": chan_5m_state,
             "suggested_limit_price": suggested_limit_price,
             "passive_support_limit_price": passive_support_limit_price,
+            "passive_support_basis": passive_support_basis,
+            "price_basis": _nv9_price_basis,
             # (L2.24) Appended LAST on purpose: the CSV gains one TRAILING column
             # and the JSON gains one key, so no existing column changes position
             # or meaning and no schema version bump is needed (a reader that does
@@ -10766,8 +11001,16 @@ def main(cli_args: Optional[List[str]] = None):
             sym_col = pad_east_asian(f"{r['symbol']} ({r['name']})", 24)
             warn_tag = " ⚠️ [LIMIT_DOWN_ILLIQUID_RISK / 资金已冻结]" if r.get("execution_warning") == "LIMIT_DOWN_ILLIQUID_RISK" else ""
             limit_p = r.get("suggested_limit_price", r["price"])
+            _dr = r.get("detail_reason") if isinstance(r.get("detail_reason"), dict) else {}
+            _buf_pct = _dr.get("limit_buffer_pct")
+            _buf_src = _dr.get("limit_buffer_source")
+            if _buf_pct is not None:
+                _buf_note = f" (-{float(_buf_pct) * 100:.2f}% {'σ20' if _buf_src == 'sigma_20' else 'flat'})"
+            else:
+                _is_stop = any(tok in str(r.get("reason", "")) for tok in ("止损", "HALT", "EMERGENCY"))
+                _buf_note = f" (-{0.30 if _is_stop else 0.20:.2f}% flat)"
             print_ticket_order_line(
-                f"  🔴 SELL {sym_col} | 现价: {r['price']:>7.2f} (建议限价: {limit_p:.2f}) | "
+                f"  🔴 SELL {sym_col} | 现价: {r['price']:>7.2f} (建议限价: {limit_p:.2f}{_buf_note}) | "
                 f"仓位: {r['current_weight']:>5.1%} -> 目标: {r['target_weight']:>5.1%} "
                 f"({r['delta_weight']:>+5.1%}) | 卖出: {abs(r['delta_shares']):>6} 股 "
                 f"(~¥{abs(r['trade_value']):>9,.2f}){_delivered_weight_note(r)}{warn_tag}",
@@ -10780,9 +11023,19 @@ def main(cli_args: Optional[List[str]] = None):
     else:
         for _, r in buys.iterrows():
             sym_col = pad_east_asian(f"{r['symbol']} ({r['name']})", 24)
-            price_info = f"建议限价: {r.get('suggested_limit_price', r['price']):.2f}"
-            if r.get("passive_support_limit_price") and r.get("passive_support_limit_price") != r.get("suggested_limit_price"):
-                price_info += f" (被动支撑: {r['passive_support_limit_price']:.2f})"
+            _dr = r.get("detail_reason") if isinstance(r.get("detail_reason"), dict) else {}
+            _buf_pct = _dr.get("limit_buffer_pct")
+            _buf_src = _dr.get("limit_buffer_source")
+            if _buf_pct is not None:
+                _buf_note = f" (+{float(_buf_pct) * 100:.2f}% {'σ20' if _buf_src == 'sigma_20' else 'flat'})"
+            else:
+                _buf_note = " (+0.20% flat)"
+            price_info = f"建议限价: {r.get('suggested_limit_price', r['price']):.2f}{_buf_note}"
+            _passive_p = r.get("passive_support_limit_price")
+            if _passive_p is None:
+                _passive_p = r.get("suggested_limit_price", r["price"])
+            _passive_basis = r.get("passive_support_basis") or "suggested_limit"
+            price_info += f" (被动支撑: {_passive_p:.2f} [{_passive_basis}])"
             # (D6) EXACTLY ONE line per BUY row.  The sub-lot warning and the delivered
             # weight annotation are folded into THIS line -- they used to live in a second
             # `print()` of the same order, which is how the duplicated `🟢 BUY` appeared.
@@ -11160,6 +11413,12 @@ def main(cli_args: Optional[List[str]] = None):
     # Both are pure reporting: they are built after every order field is frozen.
     ticket_payload["equity_direction"] = equity_direction_block
     ticket_payload["lot_rounding_drag"] = lot_rounding_drag_block
+    ticket_payload["price_basis"] = (
+        "provisional_intraday"
+        if getattr(clock_ctx, "window_gate", None)
+        in ("intraday_allowed", "downgraded_outside_window")
+        else "official_close"
+    )
     # (defect A/B, 2026-11-12) The 5m gate's three-state verdict, at the ticket's TOP
     # level next to the other book-level verdicts:
     #   * `intraday_gate_status`       -- `not_applicable` / `evaluated` /

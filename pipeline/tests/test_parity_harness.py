@@ -863,3 +863,47 @@ def test_lifecycle_path_parity_multi_day():
     assert aligned["status"] == ph.LIFECYCLE_PARITY_ALIGNED
     assert aligned["parity"] is True
     assert aligned["mismatches"] == []
+
+
+# --------------------------------------------------------------------------- #
+# OG1: execution_price parameter & --execution-price CLI flag
+# --------------------------------------------------------------------------- #
+def test_execution_price_default_close_is_bitwise_identical():
+    """Default execution_price ('close') and explicit execution_price='close'
+    must produce bitwise-identical parity reports."""
+    report_default = ph.run_parity(FIXTURES / ALIGNED, env={})
+    report_close = ph.run_parity(FIXTURES / ALIGNED, execution_price="close", env={})
+
+    assert report_close.meta["replay"]["execution_price"] == "close"
+    assert report_default.to_dict() == report_close.to_dict()
+
+
+def test_execution_price_next_open_reflected_in_meta_and_cli(tmp_path):
+    """execution_price='next_open' via API and --execution-price CLI flag must
+    be reflected in meta['replay']['execution_price'], and invalid modes rejected."""
+    parser = ph._build_arg_parser()
+    assert parser.parse_args([]).execution_price == "close"
+    assert parser.parse_args(["--execution-price", "next_open"]).execution_price == "next_open"
+    with pytest.raises(SystemExit):
+        parser.parse_args(["--execution-price", "bad_mode"])
+
+    with pytest.raises(ph.ParityConfigError, match="unsupported --execution-price"):
+        ph.run_parity(FIXTURES / ALIGNED, execution_price="bad_mode", env={})
+    with pytest.raises(ph.ParityConfigError, match="unsupported --execution-price"):
+        ph.run_parity(FIXTURES / ALIGNED, execution_price="next_vwap", env={})
+
+    report_next = ph.run_parity(FIXTURES / ALIGNED, execution_price="next_open", env={})
+    assert report_next.meta["replay"]["execution_price"] == "next_open"
+    assert report_next.unexplained_rows == []
+    assert report_next.verdict == "ALIGNED"
+
+    json_out = tmp_path / "parity_next_open.json"
+    ph.main([
+        "--archive-dir", str(FIXTURES / ALIGNED),
+        "--execution-price", "next_open",
+        "--json", str(json_out),
+        "--quiet",
+    ])
+    payload = json.loads(json_out.read_text(encoding="utf-8"))
+    assert payload["meta"]["replay"]["execution_price"] == "next_open"
+

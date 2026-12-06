@@ -9595,3 +9595,15 @@ buy/sell 都 `floor`，是**既有刻意分歧**（减仓不留零股）。本�
 - **导出核验**：重跑 `--dump-strategies` 刷新 59 份 `strategy_dumps/*.json`；`git diff -- pipeline/research_strategy/strategies_config.json` 为空；`chan_four_state_blend_strategy.json` 为 `"base_version": "2.7.0"`、`"strategy_version": "1.8.0"`、`"blend_weighting_mode": "regime_ic_ir_hybrid"`。
 - **测试更新**：`test_strategy_versioning.py`、`test_blend_strategy_versioning.py`、`test_blend_policy_kernel.py` 版本断言更新至 2.7.0；`test_ticket_audit_fields.py` 将两标的断言为 `map`，`code_prefix_fallback` 覆盖改用未映射标的 `000002.SZ`/`999999.SZ`；`test_sector_metadata.py` 新增两标的映射断言。
 - **离线验证**：`common/tests/test_strategy_versioning.py common/tests/test_sector_metadata.py pipeline/research_strategy/tests/test_blend_strategy_versioning.py pipeline/research_strategy/tests/test_blend_policy_kernel.py pipeline/tests/test_ticket_audit_fields.py pipeline/research_strategy/tests/test_blend_strategies.py` → **159 passed, 0 failed**。
+
+## 83. 2026-12-05 `CA1` `--cost-anchor`（`reference` vs `fill`）18 折消融裁决（零版本轴变动）
+
+- **实验日期**：2026-12-05
+- **版本轴变更**：**无**（未修改 `BaseBlendAllocationStrategy.BASE_VERSION`、策略类 `version` 及 `strategies_config.json`）。
+- **实验设置**：`chan_four_state_blend`（N=20 `custom_astock_202609_20_new`，`MarketDBDataProvider`，200k RMB，`min_shares=100`，`china_trading=True`，`--execution-price next_open`），18 折严格因果 walkforward（`2017-01-03`–`2026-11-13`），`data/cache.duckdb` MD5 校验前后不变（`6e9ff3ec0c42817595e0158667d63a36`）。
+- **消融结果**：
+  - `reference` 臂：Mean Sharpe `1.0742`，Mean CAGR `15.88%`，Mean MaxDD `10.97%`，Worst MaxDD `28.12%`，Mean Turnover `17.31`，BUY 记录 `1,504`，硬止损次数 `0`。
+  - `fill` 臂：Mean Sharpe `1.0654`，Mean CAGR `15.69%`，Mean MaxDD `11.02%`，Worst MaxDD `27.98%`，Mean Turnover `17.35`，BUY 记录 `1,505`，硬止损次数 `0`。
+  - **四项预注册门槛**：`ΔSharpe = -0.008754`（未达 `≥ 0`）、MaxDD 劣化 `mean +0.04pp / worst -0.14pp`（通过 `≤ 1pp`）、年化换手增幅 `+0.20%`（通过 `≤ 20%`）、`hard_stop_count = 0`（未触发）。
+  - **Rule 10 逐笔锚价探针**：`601899.SH`（Fold 1 `2017-01-06`）`reference=2.744253` vs `fill=2.736134`（`-0.296%`）；`000157.SZ`（Fold 1 `2017-01-10`）`reference=3.014376` vs `fill=3.001241`（`-0.436%`）。
+- **裁决**：按预注册规则判为 **`无结论`**（`hard_stop_count == 0`），双端保持现有默认（回测 `--cost-anchor reference`、实盘 `--use-operator-cost-basis=False`）不变。

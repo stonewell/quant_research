@@ -402,3 +402,116 @@ def test_strategy_config_min_shares_validation():
     with pytest.raises(ValueError, match="StrategyConfig.min_shares must be an integer >= 1"):
         StrategyConfig(min_shares=-5)
 
+
+def test_execution_price_arg_default_and_parsing():
+    parser = rrs.build_arg_parser()
+    args = parser.parse_args([])
+    assert args.execution_price == "close"
+
+    args = parser.parse_args(["--execution-price", "next_open"])
+    assert args.execution_price == "next_open"
+
+    with pytest.raises(SystemExit):
+        parser.parse_args(["--execution-price", "invalid_mode"])
+
+
+def test_execution_price_forwarded_to_backtester(tmp_path, monkeypatch):
+    monkeypatch.setattr(rrs, "RESULTS_DIR", str(tmp_path))
+    captured_calls = []
+    orig_backtest = rrs.run_allocation_backtest
+
+    def _spy_backtest(*args, **kwargs):
+        captured_calls.append(kwargs.get("execution_price"))
+        return orig_backtest(*args, **kwargs)
+
+    monkeypatch.setattr(rrs, "run_allocation_backtest", _spy_backtest)
+    argv = [
+        "run_research_strategy.py",
+        "--strategy", "dual_momentum",
+        "--data-provider", "synthetic",
+        "--seed", "11",
+        "--n-days", "300",
+        "--execution-price", "next_open",
+    ]
+    monkeypatch.setattr(sys, "argv", argv)
+
+    rrs.main()
+
+    assert captured_calls == ["next_open"]
+    report_path = tmp_path / "research_strategy_report.json"
+    assert report_path.exists()
+    with open(report_path) as f:
+        report_data = json.load(f)
+    assert report_data["dual_momentum"]["execution_price"] == "next_open"
+
+
+def test_execution_price_close_bitwise_identical_and_next_open_rule10_delta(tmp_path, monkeypatch):
+    """Rule 10: default (omitted) and explicit --execution-price close must be
+    bitwise identical, while --execution-price next_open must produce a non-zero
+    delta on synthetic OHLCV with overnight gaps."""
+    import numpy as np
+    import pandas as pd
+
+    dates = pd.bdate_range("2022-01-03", periods=300)
+    rng = np.random.default_rng(42)
+
+    def _make_gapped_df(drift: float, gap_amp: float) -> pd.DataFrame:
+        closes = 100.0 * np.exp(np.cumsum(drift + 0.012 * rng.standard_normal(len(dates))))
+        opens = np.empty_like(closes)
+        opens[0] = closes[0]
+        # Systematic alternating overnight gaps relative to prior close so next_open != close
+        gaps = np.where(np.arange(len(dates)) % 2 == 0, 1.0 + gap_amp, 1.0 - gap_amp * 0.5)
+        opens[1:] = closes[:-1] * gaps[1:]
+        highs = np.maximum(opens, closes) * 1.005
+        lows = np.minimum(opens, closes) * 0.995
+        return pd.DataFrame(
+            {
+                "Open": opens,
+                "High": highs,
+                "Low": lows,
+                "Close": closes,
+                "Volume": np.full(len(dates), 1_000_000.0),
+            },
+            index=dates,
+        )
+
+    gapped_universe = {
+        "SPY": _make_gapped_df(0.0005, 0.025),
+        "QQQ": _make_gapped_df(0.0008, 0.030),
+        "TLT": _make_gapped_df(-0.0002, 0.015),
+        "BIL": _make_gapped_df(0.0001, 0.001),
+    }
+
+    monkeypatch.setattr(rrs, "load_universe_with_banner", lambda *a, **kw: gapped_universe)
+
+    def _run_with_args(extra_args, sub_dir):
+        out_dir = tmp_path / sub_dir
+        monkeypatch.setattr(rrs, "RESULTS_DIR", str(out_dir))
+        argv = [
+            "run_research_strategy.py",
+            "--strategy", "dual_momentum",
+            "--data-provider", "synthetic",
+            "--universe", "SPY", "QQQ", "TLT", "BIL",
+            *extra_args,
+        ]
+        monkeypatch.setattr(sys, "argv", argv)
+        rrs.main()
+        with open(out_dir / "research_strategy_report.json") as f:
+            return json.load(f)["dual_momentum"]
+
+    rep_default = _run_with_args([], "default")
+    rep_close = _run_with_args(["--execution-price", "close"], "close")
+    rep_next_open = _run_with_args(["--execution-price", "next_open"], "next_open")
+
+    # Default and explicit --execution-price close must be bitwise identical
+    assert rep_default == rep_close
+    assert rep_close["execution_price"] == "close"
+
+    # Rule 10 discriminating probe: next_open differs from close on gapped OHLCV
+    assert rep_next_open["execution_price"] == "next_open"
+    assert (
+        rep_next_open["sharpe_ratio"] != rep_close["sharpe_ratio"]
+        or rep_next_open["cagr"] != rep_close["cagr"]
+    ), "Rule 10: next_open must produce a non-zero delta vs close on gapped OHLCV"
+
+

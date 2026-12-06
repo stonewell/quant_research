@@ -477,3 +477,167 @@ def test_at10_summary_effective_params_status_three_states(tmp_path, monkeypatch
     summary_early = json.loads((out_early / "summary.json").read_text(encoding="utf-8"))
     assert summary_early["effective_params_status"] == STATUS_NOT_CAPTURED
 
+
+def test_at11_explicit_cli_latency_flags_override_dump_pinned_values(tmp_path, monkeypatch):
+    """AT11: explicit `--guard-latency-bars`, `--entry-confirm-bars`, `--exit-confirm-bars`
+    must override dump-pinned `cfsb_min_entry_bars` / `guard_latency_bars` and record `source='override'`,
+    while omitting them preserves `source='dump'`.
+    """
+    import scripts.run_live_strategy as runner
+
+    monkeypatch.delenv("LIVETRADING_PREFER_INSTANCE_STATE", raising=False)
+    strategy_file = tmp_path / "cfsb_dump.json"
+    strategy_file.write_text(
+        json.dumps(
+            {
+                "template_name": "equal_weight",
+                "params": {"cfsb_min_entry_bars": 2, "guard_latency_bars": 2},
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    def _run_with_flags(sub_dir, extra_flags):
+        out_dir = tmp_path / sub_dir
+        runner.main(
+            [
+                "--strategy-file",
+                str(strategy_file),
+                "--data-provider",
+                "synthetic",
+                "--as-of-date",
+                "2026-11-06",
+                "--output-dir",
+                str(out_dir),
+                *extra_flags,
+            ]
+        )
+        return json.loads((out_dir / "effective_params.json").read_text(encoding="utf-8"))
+
+    # 1. No explicit flag -> dump wins, source="dump"
+    ep_dump = _run_with_flags("dump_only", [])
+    assert ep_dump["params"]["guard_latency_bars"]["declared"] == 2
+    assert ep_dump["params"]["guard_latency_bars"]["resolved"] == 2
+    assert ep_dump["params"]["guard_latency_bars"]["source"] == SOURCE_DUMP
+    assert ep_dump["params"]["min_entry_bars"]["resolved"] == 2
+    assert ep_dump["params"]["min_entry_bars"]["source"] == SOURCE_DUMP
+
+    # 2. Explicit --guard-latency-bars 5 -> overrides dump, source="override"
+    ep_guard = _run_with_flags("override_guard", ["--guard-latency-bars", "5"])
+    assert ep_guard["params"]["guard_latency_bars"]["declared"] == 2
+    assert ep_guard["params"]["guard_latency_bars"]["resolved"] == 5
+    assert ep_guard["params"]["guard_latency_bars"]["source"] == SOURCE_OVERRIDE
+    assert ep_guard["params"]["min_entry_bars"]["resolved"] == 5
+    assert ep_guard["params"]["min_entry_bars"]["source"] == SOURCE_OVERRIDE
+
+    # 3. Explicit --entry-confirm-bars 4 -> overrides dump, source="override"
+    ep_entry = _run_with_flags("override_entry", ["--entry-confirm-bars", "4"])
+    assert ep_entry["params"]["guard_latency_bars"]["resolved"] == 4
+    assert ep_entry["params"]["guard_latency_bars"]["source"] == SOURCE_OVERRIDE
+
+    # 4. Explicit --exit-confirm-bars 3 -> overrides dump, source="override"
+    ep_exit = _run_with_flags("override_exit", ["--exit-confirm-bars", "3"])
+    assert ep_exit["params"]["guard_latency_bars"]["resolved"] == 3
+    assert ep_exit["params"]["guard_latency_bars"]["source"] == SOURCE_OVERRIDE
+
+
+def test_at11_rule10_lifecycle_decision_delta_on_synthetic_fixture(tmp_path, monkeypatch):
+    """AT11 Rule 10 probe: overriding dump `cfsb_min_entry_bars=2` with `--guard-latency-bars 5`
+    produces a real, observable lifecycle/order delta on a 2-bar entry signal.
+    """
+    import pandas as pd
+    import scripts.run_live_strategy as runner
+    from common.allocation_templates import EqualWeightAllocation
+
+    monkeypatch.delenv("LIVETRADING_PREFER_INSTANCE_STATE", raising=False)
+    strategy_file = tmp_path / "cfsb_dump.json"
+    strategy_file.write_text(
+        json.dumps(
+            {
+                "template_name": "equal_weight",
+                "params": {"cfsb_min_entry_bars": 2},
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    # Emit target weight 0.25 on the last 2 bars only (confirms at latency=2, held back at latency=5)
+    def _two_bar_entry_weights(self, universe, params=None):
+        dates = next(iter(universe.values())).index
+        cols = list(universe.keys())
+        df = pd.DataFrame(0.0, index=dates, columns=cols, dtype=float)
+        if len(dates) >= 2 and cols:
+            df.iloc[-2:, 0] = 0.25
+        return df
+
+    monkeypatch.setattr(EqualWeightAllocation, "generate_weights", _two_bar_entry_weights)
+
+    univ_file = tmp_path / "univ.txt"
+    univ_file.write_text("600519.SH\n", encoding="utf-8")
+    holdings_file = tmp_path / "holdings.json"
+    holdings_file.write_text("{}", encoding="utf-8")
+    state_file = tmp_path / "account_state.json"
+    state_file.write_text(
+        json.dumps(
+            {
+                "lifecycle_states": {
+                    "600519.SH": {
+                        "symbol": "600519.SH",
+                        "state": "FLAT",
+                        "entry_streak": 1,
+                        "exit_streak": 0,
+                        "held_bars": 0,
+                        "cooldown_remaining": 0,
+                        "current_weight": 0.0,
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    def _run_case(sub_dir, extra_flags):
+        out_dir = tmp_path / sub_dir
+        runner.main(
+            [
+                "--strategy-file",
+                str(strategy_file),
+                "--universe-file",
+                str(univ_file),
+                "--data-provider",
+                "synthetic",
+                "--as-of-date",
+                "2026-11-06",
+                "--portfolio-value",
+                "200000",
+                "--current-holdings-file",
+                str(holdings_file),
+                "--account-state-file",
+                str(state_file),
+                "--output-dir",
+                str(out_dir),
+                *extra_flags,
+            ]
+        )
+        return (
+            json.loads((out_dir / "effective_params.json").read_text(encoding="utf-8")),
+            json.loads((out_dir / "live_trading_ticket.json").read_text(encoding="utf-8")),
+        )
+
+    ep_dump, ticket_dump = _run_case("dump_case", [])
+    ep_ovr, ticket_ovr = _run_case("override_case", ["--guard-latency-bars", "5"])
+
+    assert ep_dump["params"]["guard_latency_bars"]["resolved"] == 2
+    assert ep_dump["params"]["guard_latency_bars"]["source"] == SOURCE_DUMP
+    assert ep_ovr["params"]["guard_latency_bars"]["resolved"] == 5
+    assert ep_ovr["params"]["guard_latency_bars"]["source"] == SOURCE_OVERRIDE
+
+    buy_dump = [r for r in ticket_dump["orders"] if r["action"] == "BUY"]
+    buy_ovr = [r for r in ticket_ovr["orders"] if r["action"] == "BUY"]
+    # At latency=2, the 2-bar entry confirms into a BUY; at latency=5, it is still confirming (0 BUYs)
+    assert len(buy_dump) >= 1
+    assert len(buy_ovr) == 0
+
+

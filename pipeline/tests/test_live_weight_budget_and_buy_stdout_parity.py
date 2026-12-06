@@ -494,3 +494,14 @@ def test_main_writes_the_delivered_weights_and_the_post_holdings_sidecar(tmp_pat
     with open(os.path.join(out_dir, "post_holdings.json"), "r", encoding="utf-8") as f:
         book = json.load(f)
     assert meta["n_symbols"] == len([s for s, q in book.items() if int(q) > 0])
+
+    # (LV26) Every BUY line in stdout always prints `(被动支撑: <price> [<basis>])` on the SAME single line
+    buy_lines = [ln for ln in stdout.splitlines() if TICKET_BUY_STDOUT_MARKER in ln]
+    assert len(buy_lines) == n_buy_orders
+    for ln in buy_lines:
+        assert "被动支撑:" in ln
+        assert "[" in ln and "]" in ln
+    for o in orders:
+        if o["action"] == "BUY":
+            assert o["passive_support_basis"]
+            assert o["detail_reason"]["passive_support_basis"] == o["passive_support_basis"]

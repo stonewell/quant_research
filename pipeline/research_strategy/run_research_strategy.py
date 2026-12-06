@@ -132,6 +132,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
                         "own default, so the Sharpe/CAGR printed here is measured under the same "
                         "execution constraints as the official backtest. Turn it off only to reproduce "
                         "a pre-lifecycle number.")
+    p.add_argument("--execution-price", type=str, default="close",
+                   choices=["close", "next_open", "next_vwap", "intraday_twap"],
+                   help="Execution price mode passed to run_allocation_backtest (default: close).")
     add_data_provider_cli_args(p, default_provider="synthetic", no_cache_help="Disable local DuckDB caching of fetched data")
     return p
 
@@ -524,6 +527,7 @@ def main():
             # `--no-position-lifecycle` escape hatch preserves the ability to reproduce
             # a pre-lifecycle number.
             enable_position_lifecycle=not args.no_position_lifecycle,
+            execution_price=args.execution_price,
         )
 
         # `run_allocation_backtest` deliberately short-circuits to
@@ -572,6 +576,7 @@ def main():
             "profit_factor": float(backtest_res["profit_factor"]) if np.isfinite(backtest_res["profit_factor"]) else None,
             "total_turnover": float(backtest_res["total_turnover"]),
             "total_rebalances": int(backtest_res["total_rebalances"]),
+            "execution_price": args.execution_price,
         }
         weights_summary[strat_name] = target_weights
 

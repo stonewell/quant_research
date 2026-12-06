@@ -2858,7 +2858,7 @@ def test_wv1_index_html_has_both_attribution_weight_headers_and_full_colspan():
     table = html[start:end]
 
     headers = [re.sub(r'<[^>]+>', '', h) for h in re.findall(r"<th[^>]*>(.*?)</th>", table)]
-    assert len(headers) == 13, f"orders table should be 13 columns, got {len(headers)}: {headers}"
+    assert len(headers) == 14, f"orders table should be 14 columns, got {len(headers)}: {headers}"
     tgt = headers.index("目标仓位")
     assert headers[tgt + 1] == "生命周期后目标(取整前)"
     assert headers[tgt + 2] == "交付权重(取整后)"
@@ -2868,12 +2868,12 @@ def test_wv1_index_html_has_both_attribution_weight_headers_and_full_colspan():
 
     # Every row-count sentinel in this table must span the full width.
     colspans = re.findall(r'colspan="(\d+)"', table)
-    assert colspans == ["13"], f"orders-table empty state must span all 13 columns, got {colspans}"
+    assert colspans == ["14"], f"orders-table empty state must span all 14 columns, got {colspans}"
 
     # The JS-side empty states must agree, or the card collapses to a sliver.
     app_js = _app_js_source()
     js_colspans = set(re.findall(r'colspan="(\d+)"', app_js))
-    assert js_colspans == {"13"}, f"app.js orders-table colspans drifted: {sorted(js_colspans)}"
+    assert js_colspans == {"14"}, f"app.js orders-table colspans drifted: {sorted(js_colspans)}"
 
 
 def test_wv1_app_js_renders_model_and_effective_weight_cells():

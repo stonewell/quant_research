@@ -663,7 +663,7 @@
         state.activeSubLedgers = null;
         if (el.cardFriction) el.cardFriction.style.display = "none";
 
-        el.tbodyOrders.innerHTML = '<tr><td colspan="13" class="text-center text-muted">暂无调仓指令</td></tr>';
+        el.tbodyOrders.innerHTML = '<tr><td colspan="14" class="text-center text-muted">暂无调仓指令</td></tr>';
         el.ticketSummaryText.textContent = reason || (state.mode === "multi" ? "尚未生成多策略净额调仓指令。请点击上方「2. 净额调仓」按最新行情计算。" : "尚未生成调仓指令。请点击上方「2. 生成指令」按最新行情计算。");
         el.btnDownloadCsv.disabled = true;
     }
@@ -3385,7 +3385,7 @@
     function renderTradingTicket(ticketRows, voidedTicket = state.activeVoidedTicket) {
         el.tbodyOrders.innerHTML = "";
         if (!ticketRows || ticketRows.length === 0) {
-            el.tbodyOrders.innerHTML = '<tr><td colspan="13" class="text-center text-muted">今日无需执行任何调仓指令</td></tr>';
+            el.tbodyOrders.innerHTML = '<tr><td colspan="14" class="text-center text-muted">今日无需执行任何调仓指令</td></tr>';
             el.ticketSummaryText.textContent = "今日无需调仓 (No trades required).";
             return;
         }
@@ -3449,6 +3449,39 @@
             tdPrice.className = "text-right font-mono";
             tdPrice.setAttribute("data-label", "现价");
             tdPrice.textContent = r.price ? r.price.toFixed(2) : "--";
+
+            const tdLimitPrice = document.createElement("td");
+            tdLimitPrice.className = "text-right font-mono";
+            tdLimitPrice.setAttribute("data-label", "建议限价 / 被动支撑");
+            const _hasLimit = r.suggested_limit_price !== null && r.suggested_limit_price !== undefined && String(r.suggested_limit_price).trim() !== "" && Number.isFinite(Number(r.suggested_limit_price));
+            if (_hasLimit) {
+                const limitMain = document.createElement("div");
+                let limitText = Number(r.suggested_limit_price).toFixed(2);
+                const dr = (r.detail_reason && typeof r.detail_reason === "object") ? r.detail_reason : {};
+                const bufPct = dr.limit_buffer_pct;
+                const bufSrc = dr.limit_buffer_source;
+                if (bufPct !== null && bufPct !== undefined && String(bufPct).trim() !== "" && Number.isFinite(Number(bufPct))) {
+                    const actUpper = String(r.action || "").toUpperCase();
+                    const sign = actUpper === "SELL" ? "-" : "+";
+                    const srcLabel = bufSrc === "sigma_20" ? "σ20" : "flat";
+                    limitText += ` (${sign}${(Number(bufPct) * 100).toFixed(2)}% ${srcLabel})`;
+                }
+                limitMain.textContent = limitText;
+                tdLimitPrice.appendChild(limitMain);
+                const _hasPassive = r.passive_support_limit_price !== null && r.passive_support_limit_price !== undefined && String(r.passive_support_limit_price).trim() !== "" && Number.isFinite(Number(r.passive_support_limit_price));
+                if (_hasPassive) {
+                    const sub = document.createElement("div");
+                    sub.className = "text-muted";
+                    sub.style.fontSize = "11px";
+                    sub.textContent = `支撑 ${Number(r.passive_support_limit_price).toFixed(2)}`;
+                    if (r.passive_support_basis) {
+                        sub.title = `passive_support_basis: ${r.passive_support_basis}`;
+                    }
+                    tdLimitPrice.appendChild(sub);
+                }
+            } else {
+                tdLimitPrice.textContent = "--";
+            }
 
             const tdCurW = document.createElement("td");
             tdCurW.className = "text-right font-mono";
@@ -3542,6 +3575,7 @@
             tr.appendChild(tdSym);
             tr.appendChild(tdName);
             tr.appendChild(tdPrice);
+            tr.appendChild(tdLimitPrice);
             tr.appendChild(tdCurW);
             tr.appendChild(tdTgtW);
             tr.appendChild(tdTgtModelW);
