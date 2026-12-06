@@ -311,6 +311,12 @@ for k, v in gate.get("checks", {}).items():
 '
 ```
 
+> [!TIP]
+> **100 股 / 1M RMB 实证调参经验（2026-12-06）**：
+> 1. **浅树强正则显著提升多折泛化**：在 `objective="huber"` 下采用 `max_depth=3, num_leaves=7, lambda_l2=10.0, feature_fraction=0.6, min_child_samples=200, early_stopping_rounds=20`（`R1`），可将 3-Fold Rolling WF OOS 夏普从无强正则基线的 `1.178` 提升至 **`1.614`**（CAGR `25.39% → 40.43%`，`DSR=1.0000`，`ERS=1.00/trusted`）。
+> 2. **长周期 `k=20` 配合 `OnlineCausalCJM` 收益显著**：在 `k=20` 下使用 `OnlineCausalCJM` 的 `hard_regime_slice`，可将 2-Fold OOS 夏普从静态基线 `0.970` 提至 **`1.780`**（CAGR **`60.12%`**，年化换手 **`10.39x`**）。
+> 3. **标签模式避坑**：`vol_normalized_sector_excess` 在 100 股实测中出现显著退化（Holdout Sharpe `0.581`、IC `-0.0070`），不建议替代 `raw_return`。
+
 ---
 
 ## 5. CLI 核心参数速查表

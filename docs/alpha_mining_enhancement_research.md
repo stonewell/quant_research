@@ -297,3 +297,65 @@ $$\max_{f \in \mathcal{G}} \mathbb{E}\left[ \text{RankIC}(f(X_t), y_{t \to t+k})
 
 > [!NOTE]  
 > 团队在后续开发推进过程中，必须严格遵循“自底向上、逐级压测、未达门禁坚决不合并”的量化研发铁律。任何生产参数的调整必须附带 offline A/B 探针与消融证据包。
+
+---
+
+## 六、 `2026-12-06` 100 股宽截面 + 100 万 RMB（`ML2`–`ML8` 与 P2 深度实证验证）
+
+> **单一真实信源（Rule 2 SSOT）**：`ML2`–`ML8` 的任务状态与验收闭环台账统一维护于 [`docs/development_plan.md`](development_plan.md) §2.38；本节仅记录离线隔离实证数据与 Rule-9 裁决。
+
+### 6.1 实验设置与缓存只读隔离校验
+
+- **标的池与区间**：`docs/universe/china/core_satellite_200k_stocks.txt`（`100/100` 只 A 股全覆盖），`2021-01-01` 至 `2024-12-31`。
+- **真实交易制度与隔离口径**：`initial_capital=1,000,000.0`（1M RMB）、`china_trading=True`（T+1、印花税、涨跌停）、`min_shares=100`（整手）、`exec_lag=1`；数据严格从 `/tmp/opencode/alpha_mining_100_1m/cache/cache.duckdb` 以 `cache_read_only=True` 加载。
+- **生产库零写入校验（运行前后 `md5sum` 完全一致）**：
+  - `data/cache.duckdb`：`6e9ff3ec0c42817595e0158667d63a36`
+  - `data/cache_research_ms28_200k.duckdb`：`0c82bbb54124553fdf284b494dc90205`
+
+### 6.2 第一阶段：4 组合器对比（`seed=42`, `k=10`, `top_n=15`, `exit_rank_n=30`, `inv_vol`, `max_sector_weight=0.25`）
+
+统一配置：`dimensionless_terminals_only=True`, `sequential_residual=True`, `require_half_sign_consistency=True`, `min_discovery_t=2.0`, `filter_concept_drift=True`, `winsorize_mad=True`, `gp_population=150, gp_generations=15, top_k=10`。所有 4 臂均选出 `10` 条 GP 因子（`fallback_to_seeds=False`），全池等权基准 `equal_weight_universe`（Arm b）Holdout Sharpe = **`+1.4312`**：
+
+| 组合器臂 | Holdout Sharpe | CAGR | MaxDD | 年化换手 | RankIC (`t` / `t_hac`) | Rule-9 门禁 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `arm1_rolling_ic_ir` | `+1.1836` | `+30.81%` | `14.54%` | `18.34x` | `+0.0003` (`+0.02` / `+0.01`) | `False` (`4/9`) |
+| `arm2_ridge_ewm` | `+1.2764` | `+34.01%` | `12.30%` | `19.71x` | `-0.0149` (`-0.91` / `-0.39`) | `False` (`4/9`) |
+| **`arm3_lgbm_huber`** (`esr=20`) | **`+1.7368`** | **`+39.95%`** | `12.10%` | **`11.20x`** | **`+0.0208`** (`+1.96` / `+0.86`) | `False` (`7/9`) |
+| `arm4_hybrid_ridge_lgbm` (`lambdarank`, `esr=20`) | `+1.4988` | `+36.50%` | `10.62%` | `17.06x` | `-0.0196` (`-1.39` / `-0.60`) | `False` (`5/9`) |
+
+- **`arm3_lgbm_huber` 跨种子与 3-Fold Rolling WF 复现**：
+  - `seed=101` Holdout：Sharpe **`+2.0568`**，CAGR **`+43.36%`**，MaxDD **`9.86%`**，AnnTO `16.41x`，IC `+0.0141` (`t=+1.11`, `t_hac=+0.47`)，Gate `False` (`6/9`)。
+  - 3-Fold `run_rolling_walkforward_benchmark`（`n_dates=469`, `47` rebalances, `n_ers_draws=50`）：Sharpe **`+1.1783`**，CAGR **`+25.39%`**，MaxDD `18.88%`，AnnTO **`14.79x`**，OOF IC **`+0.0337`**（`t=+4.05`, `t_hac=+1.68`），**DSR = `1.0000`**，**ERS = `1.00 / trusted=True`**。
+
+### 6.3 第二阶段：P2 Track A 强树正则化、周期、标签与 Löwdin 消融（`seed=42`）
+
+**根因诊断（`arm3` 基线 `monitoring.importance_decay`）**：`arm3` 默认树深下存在 `importance_decay` 告警（`min_spearman = -0.2571`，5 次前 3 特征重要性相对跌幅 `> 50%`），导致 Rule-9 第 9 项 `no_monitoring_alarm` 未过。Track A 统一收紧为浅树强正则（`max_depth=3, num_leaves=7, feature_fraction=0.6, min_child_samples=200, early_stopping_rounds=20`）：
+
+| 消融臂 | Holdout Sharpe | CAGR | MaxDD | 年化换手 | RankIC (`t` / `t_hac`) | `min_spearman` (`drop_top3`) | Rule-9 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`R1_shallow_l2_10`** (`k=10, l2=10`) | **`+1.7655`** | `+34.01%` | **`9.74%`** | `10.71x` | **`+0.0350`** (**`+3.46`** / `+1.51`) | **`+0.1518`** (`4`) | **`8/9`** |
+| `R2_shallow_l2_50_k20` (`k=20, l2=50`) | **`+1.9061`** | **`+50.14%`** | `10.20%` | **`9.58x`** | `+0.0258` (`+1.84` / `+0.60`) | `0.0000` (`3`) | `7/9` |
+| `R3_shallow_l2_10_vol_sector` (`k=10, vol_norm`) | `+0.5812` | `+12.06%` | `20.95%` | `20.28x` | `-0.0070` (`-0.60` / `-0.26`) | `-0.2000` (`3`) | `5/9` |
+| `R4_shallow_l2_10_lowdin` (`k=10, lowdin=True`) | `+1.8211` | `+49.49%` | `12.56%` | `9.56x` | `+0.0194` (`+1.98` / `+0.85`) | `-0.2125` (`4`) | `7/9` |
+
+- **`R1_shallow_l2_10` 复现与 3-Fold Rolling WF**：
+  - `seed=101` Holdout：Sharpe `+1.2697`，CAGR `+23.92%`，MaxDD `9.53%`，AnnTO `14.22x`，IC `+0.0166` (`t=+1.31`, `t_hac=+0.55`)，`4/9`。
+  - **3-Fold Rolling WF**（`n_dates=469`, `47` rebalances）：Sharpe **`+1.6139`**（较 `arm3` 基线 `+1.1783` 提升 `+0.4356`），CAGR **`+40.43%`**（较 `+25.39%` 提升 `+15.04pp`），MaxDD `20.92%`，AnnTO **`16.10x`**，OOF IC **`+0.0354`**（`t=+4.16`, `t_hac=+1.71`），**DSR = `1.0000`**，**ERS = `1.00 / trusted=True`**。
+
+### 6.4 第三阶段：P2 Track B `OnlineCausalCJM` 条件挖掘（`n_states=3, jump_penalty=5.0, n_wf_folds=2, seed=42`）
+
+| 实验组 | 对照臂 | 3-Fold/2-Fold OOS Sharpe | CAGR | MaxDD | 年化换手 | RankIC (`t_hac`) | 拥挤度 (`MS14`) |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`CJM-k10`** | `static_baseline` | `+1.3469` | `+40.69%` | `16.99%` | `15.77x` | `+0.0346` (`+1.54`) | `NORMAL` (`-0.0654`) |
+| | `hard_regime_slice` | `+1.3398` | `+31.30%` | `16.81%` | `15.25x` | `+0.0416` (`+1.93`) | `NORMAL` (`-0.1676`) |
+| | `cjm_soft_interpolation` | `+1.1310` | `+24.61%` | `17.54%` | `15.53x` | **`+0.0422`** (`+1.91`) | `NORMAL` (`-0.0792`) |
+| **`CJM-k20`** | `static_baseline` | `+0.9704` | `+23.00%` | `21.09%` | `8.83x` | **`+0.0574`** (**`+2.12`**) | `NORMAL` (`-0.0745`) |
+| | **`hard_regime_slice`** | **`+1.7799`** | **`+60.12%`** | **`17.86%`** | `10.39x` | `+0.0488` (`+1.76`) | `NORMAL` (`-0.0364`) |
+| | `cjm_soft_interpolation` | `+1.4360` | `+45.74%` | `20.69%` | `10.45x` | `+0.0491` (`+1.77`) | `NORMAL` (`+0.0125`) |
+
+### 6.5 Rule-9 实证裁决与后续方向
+
+1. **暂不修改生产默认参数**：尽管 `R1_shallow_l2_10` 达成 `8/9` 门禁且 3-Fold Rolling WF 达 `SR +1.6139 / DSR 1.0000 / ERS 1.00`，但 `importance_decay` 告警在强正则下仍未完全清零，且 `seed=101` 单期回落至 `4/9`，按 Rule 9 审慎原则暂维持默认配置不变。
+2. **明确的正向/负向实证结论**：
+   - **负向淘汰**：`vol_normalized_sector_excess`（`R3`）导致 Holdout IC 转负（`-0.0070`）、Sharpe 跌至 `+0.5812`，不建议替代 `raw_return`；
+   - **后续聚焦**：`k=20` 长周期 + 浅树 Huber 正则（`max_depth=3, num_leaves=7, lambda_l2=10`）+ `OnlineCausalCJM` `hard_regime_slice`（在 `CJM-k20` 中将 OOS Sharpe 从 `0.9704` 跃升至 **`1.7799`**、CAGR 提至 **`60.12%`**、年化换手仅 **`10.39x`**）。
