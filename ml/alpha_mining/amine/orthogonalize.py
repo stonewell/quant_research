@@ -36,6 +36,7 @@ def lowdin_orthogonalize_matrix(
     matrix: np.ndarray,
     *,
     eig_floor_ratio: float = 1e-6,
+    winsorize_mad: bool = True,
 ) -> Tuple[np.ndarray, bool]:
     """Apply signed Löwdin symmetric orthogonalization to a single date's ``n x m`` block.
 
@@ -68,7 +69,15 @@ def lowdin_orthogonalize_matrix(
     if n_valid == 0:
         return out, True
 
-    sub = arr[valid_mask]
+    sub = arr[valid_mask].copy()
+    if winsorize_mad and n_valid >= 3:
+        for col_idx in range(m_cols):
+            col_vals = sub[:, col_idx]
+            med = float(np.median(col_vals))
+            mad = float(np.median(np.abs(col_vals - med)))
+            if np.isfinite(mad) and mad > 1e-12:
+                limit = 3.0 * 1.4826 * mad
+                sub[:, col_idx] = np.clip(col_vals, med - limit, med + limit)
     means = np.mean(sub, axis=0)
     stds = np.std(sub, axis=0, ddof=1) if n_valid > 1 else np.zeros(m_cols, dtype=float)
 
@@ -114,6 +123,7 @@ def lowdin_orthogonalize_panel(
     factors: Mapping[str, pd.DataFrame],
     *,
     eig_floor_ratio: float = 1e-6,
+    winsorize_mad: bool = True,
 ) -> Tuple[Dict[str, pd.DataFrame], pd.Series]:
     """Apply per-date signed Löwdin orthogonalization across a dict of factor panels.
 
@@ -156,7 +166,7 @@ def lowdin_orthogonalize_panel(
     degen = np.zeros(n_dates, dtype=bool)
     for t in range(n_dates):
         f_star, is_deg = lowdin_orthogonalize_matrix(
-            cube[t], eig_floor_ratio=eig_floor_ratio
+            cube[t], eig_floor_ratio=eig_floor_ratio, winsorize_mad=winsorize_mad
         )
         out_cube[t] = f_star
         degen[t] = is_deg

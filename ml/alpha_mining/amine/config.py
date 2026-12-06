@@ -28,9 +28,11 @@ VALID_LABEL_MODES = (
     "market_residual",
     "specific_residual",
     "cross_sectional_rank",
+    "vol_normalized_sector_excess",
 )
 VALID_TRAIN_SIDES = ("past", "both")
-VALID_OBJECTIVES = ("lambdarank", "regression")
+VALID_OBJECTIVES = ("lambdarank", "regression", "huber")
+VALID_COMBINER_TYPES = ("lgbm", "rolling_ic_ir", "ridge_ewm", "hybrid_ridge_lgbm")
 DEFAULT_GP_WINDOWS: Tuple[int, ...] = (3, 5, 10, 20, 40, 60)
 
 # Single-source adversarial validation thresholds shared by MonitoringConfig & amine.monitoring
@@ -62,6 +64,10 @@ class GPConfig:
     windows: Tuple[int, ...] = DEFAULT_GP_WINDOWS
     include_ms_terminals: bool = False
     ms_lookback: int = 20
+    min_discovery_t: float = 0.0
+    sequential_residual: bool = False
+    require_half_sign_consistency: bool = False
+    dimensionless_terminals_only: bool = False
     seed: int = 42
 
     def __post_init__(self) -> None:
@@ -101,6 +107,10 @@ class GPConfig:
         if int(self.ms_lookback) < 5:
             raise ValueError(f"GPConfig.ms_lookback must be >= 5, got {self.ms_lookback}")
         self.ms_lookback = int(self.ms_lookback)
+        if not math.isfinite(self.min_discovery_t) or self.min_discovery_t < 0.0:
+            raise ValueError(
+                f"GPConfig.min_discovery_t must be finite and >= 0.0, got {self.min_discovery_t}"
+            )
         if self.include_ms_terminals and self.max_depth > 4:
             raise ValueError(
                 "GPConfig.max_depth must be <= 4 when include_ms_terminals=True "
@@ -162,6 +172,14 @@ class CombinerConfig:
     n_relevance_bins: int = 5
     asymmetric_long_only: bool = False
     long_leg_weight_multiplier: float = 2.0
+    combiner_type: str = "lgbm"
+    winsorize_mad: bool = True
+    early_stopping_rounds: Optional[int] = None
+    huber_delta: float = 1.0
+    rolling_window: int = 60
+    ridge_alpha: float = 10.0
+    ridge_halflife: int = 20
+    hybrid_ridge_weight: float = 0.5
     deterministic: bool = True
     num_threads: int = 1
     force_col_wise: bool = True
@@ -203,6 +221,24 @@ class CombinerConfig:
             )
         if self.num_threads < 1:
             raise ValueError(f"CombinerConfig.num_threads must be >= 1, got {self.num_threads}")
+        if self.combiner_type not in VALID_COMBINER_TYPES:
+            raise ValueError(
+                f"CombinerConfig.combiner_type must be one of {VALID_COMBINER_TYPES}, got {self.combiner_type!r}"
+            )
+        if self.early_stopping_rounds is not None and self.early_stopping_rounds < 1:
+            raise ValueError(
+                f"CombinerConfig.early_stopping_rounds must be >= 1, got {self.early_stopping_rounds}"
+            )
+        if self.rolling_window < 5:
+            raise ValueError(f"CombinerConfig.rolling_window must be >= 5, got {self.rolling_window}")
+        if self.ridge_alpha <= 0.0:
+            raise ValueError(f"CombinerConfig.ridge_alpha must be > 0, got {self.ridge_alpha}")
+        if self.ridge_halflife < 1:
+            raise ValueError(f"CombinerConfig.ridge_halflife must be >= 1, got {self.ridge_halflife}")
+        if not (0.0 <= self.hybrid_ridge_weight <= 1.0):
+            raise ValueError(
+                f"CombinerConfig.hybrid_ridge_weight must be in [0, 1], got {self.hybrid_ridge_weight}"
+            )
         self.eval_at = tuple(int(k) for k in self.eval_at)
 
     def to_lgb_params(self) -> Dict[str, Any]:
@@ -226,12 +262,15 @@ class CombinerConfig:
             "data_random_seed": self.seed,
             "verbose": self.verbose,
         }
+        if self.objective == "huber":
+            params["alpha"] = float(self.huber_delta)
         if self.objective == "lambdarank":
             params["eval_at"] = list(self.eval_at)
             if self.asymmetric_long_only:
                 mid = self.n_relevance_bins // 2
+                # Gentle piecewise-linear gain (no exponential 2**b-1 blow-up at 10 bins).
                 params["label_gain"] = [
-                    float((2 ** b - 1) * (self.long_leg_weight_multiplier if b > mid else 1.0))
+                    float(b) * (self.long_leg_weight_multiplier if b > mid else 1.0)
                     for b in range(self.n_relevance_bins)
                 ]
             else:
@@ -312,10 +351,21 @@ class AlphaMiningConfig:
     lowdin_for_gp_library: bool = True
     lowdin_for_combiner: bool = False
     filter_adversarial_drift: bool = False
+    filter_concept_drift: bool = False
     discovery_ratio: float = 0.45
     combiner_ratio: float = 0.35
     holdout_ratio: float = 0.20
     top_n: int = 5
+    rebalance_every: Optional[int] = None
+    exit_rank_n: Optional[int] = None
+    score_ema_span: Optional[int] = None
+    weighting_mode: str = "equal"
+    max_sector_weight: Optional[float] = None
+    china_trading: bool = False
+    min_shares: int = 1
+    initial_capital: float = 100_000.0
+    max_annual_turnover: float = 24.0
+    rolling_wf: bool = False
     seed: int = 42
     gp: GPConfig = field(default_factory=GPConfig)
     cv: PurgedCVConfig = field(default_factory=PurgedCVConfig)
@@ -326,6 +376,11 @@ class AlphaMiningConfig:
     def label_horizon(self) -> int:
         """Total forward dependency span h = holding_period + exec_lag."""
         return self.holding_period + self.exec_lag
+
+    @property
+    def effective_rebalance_every(self) -> int:
+        """Resolved rebalance cadence in bars (defaults to ``holding_period``)."""
+        return self.rebalance_every if self.rebalance_every is not None else self.holding_period
 
     def __post_init__(self) -> None:
         if self.holding_period < 1:
@@ -342,6 +397,36 @@ class AlphaMiningConfig:
             )
         if self.top_n < 1:
             raise ValueError(f"AlphaMiningConfig.top_n must be >= 1, got {self.top_n}")
+        if self.rebalance_every is not None and self.rebalance_every < 1:
+            raise ValueError(
+                f"AlphaMiningConfig.rebalance_every must be >= 1, got {self.rebalance_every}"
+            )
+        if self.exit_rank_n is not None and self.exit_rank_n < self.top_n:
+            raise ValueError(
+                f"AlphaMiningConfig.exit_rank_n ({self.exit_rank_n}) must be >= top_n ({self.top_n})"
+            )
+        if self.score_ema_span is not None and self.score_ema_span < 1:
+            raise ValueError(
+                f"AlphaMiningConfig.score_ema_span must be >= 1, got {self.score_ema_span}"
+            )
+        if self.weighting_mode not in ("equal", "inv_vol"):
+            raise ValueError(
+                f"AlphaMiningConfig.weighting_mode must be 'equal' or 'inv_vol', got {self.weighting_mode!r}"
+            )
+        if self.max_sector_weight is not None and not (0.0 < self.max_sector_weight <= 1.0):
+            raise ValueError(
+                f"AlphaMiningConfig.max_sector_weight must be in (0, 1], got {self.max_sector_weight}"
+            )
+        if self.min_shares < 1:
+            raise ValueError(f"AlphaMiningConfig.min_shares must be >= 1, got {self.min_shares}")
+        if self.initial_capital <= 0.0:
+            raise ValueError(
+                f"AlphaMiningConfig.initial_capital must be > 0, got {self.initial_capital}"
+            )
+        if self.max_annual_turnover <= 0.0:
+            raise ValueError(
+                f"AlphaMiningConfig.max_annual_turnover must be > 0, got {self.max_annual_turnover}"
+            )
         ratios = (self.discovery_ratio, self.combiner_ratio, self.holdout_ratio)
         if any(r <= 0.0 for r in ratios):
             raise ValueError(f"Timeline split ratios must all be > 0, got {ratios}")
@@ -373,3 +458,28 @@ class AlphaMiningConfig:
             ),
             combiner=CombinerConfig.small_data(seed=seed),
         )
+
+    @classmethod
+    def medium_horizon(cls, seed: int = 42, **kwargs: Any) -> "AlphaMiningConfig":
+        """ML8 medium-horizon (20-60d) profile with Rank Hysteresis and causal CJM support."""
+        defaults: Dict[str, Any] = {
+            "holding_period": 20,
+            "exec_lag": 1,
+            "rebalance_every": 20,
+            "exit_rank_n": 10,
+            "top_n": 5,
+            "seed": seed,
+            "gp": GPConfig(
+                windows=(10, 20, 40, 60, 120, 240),
+                dimensionless_terminals_only=True,
+                seed=seed,
+            ),
+            "cv": PurgedCVConfig(
+                n_splits=3,
+                embargo_days=10,
+                min_train_dates=30,
+                min_test_dates=15,
+            ),
+        }
+        defaults.update(kwargs)
+        return cls(**defaults)

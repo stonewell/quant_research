@@ -130,23 +130,58 @@ def fast_rank_ic(
     return pd.Series(corr, index=common_idx, name="rank_ic")
 
 
-def compute_factor_turnover(factor_df: pd.DataFrame) -> float:
+def compute_newey_west_t_stat(series: pd.Series, *, lag: int = 0) -> float:
+    """Compute Newey-West HAC t-statistic using a Bartlett kernel up to ``lag``."""
+    vals = pd.Series(series).dropna().to_numpy(dtype=float)
+    n = len(vals)
+    if n < 2:
+        return 0.0
+    mean_v = float(np.mean(vals))
+    centered = vals - mean_v
+    gamma0 = float(np.dot(centered, centered)) / float(n)
+    nw_var = gamma0
+    max_lag = min(max(0, int(lag)), n - 1)
+    for ell in range(1, max_lag + 1):
+        weight = 1.0 - float(ell) / float(max_lag + 1)
+        cov_ell = float(np.dot(centered[ell:], centered[:-ell])) / float(n)
+        nw_var += 2.0 * weight * cov_ell
+    nw_var = max(nw_var, 1e-15)
+    se = float(np.sqrt(nw_var / float(n)))
+    if not np.isfinite(se) or se <= 1e-15:
+        return 0.0
+    return float(mean_v / se)
+
+
+def compute_factor_turnover(
+    factor_df: pd.DataFrame,
+    *,
+    holding_period: int = 1,
+) -> float:
     """Compute mean daily one-way portfolio turnover of a long-short rank book.
 
     Constructs dollar-neutral unit-gross weights ``w = cs_scale(cs_demean(cs_rank(f)))``
-    on dates with at least one finite observation, then computes the mean of
-    ``0.5 * sum(|w_t - w_{t-1}|)``, bounded in ``[0.0, 1.0]``.
+    on dates with at least one finite observation. When ``holding_period > 1``,
+    evaluates k-day rebalance steps ``w[::holding_period]`` and divides by
+    ``holding_period`` so the daily-equivalent turnover matches the holding cadence.
     """
+    k = max(1, int(holding_period))
     valid_rows = np.isfinite(factor_df.to_numpy(dtype=float)).any(axis=1)
     if int(valid_rows.sum()) < 2:
         return 0.0
 
     f_sub = factor_df.loc[valid_rows]
     weights = cs_scale(cs_demean(cs_rank(f_sub)), a=1.0)
-    daily_to = 0.5 * weights.diff().abs().sum(axis=1).iloc[1:]
-    if daily_to.empty:
-        return 0.0
-    val = float(daily_to.mean())
+    if k > 1 and len(weights) > k:
+        step_w = weights.iloc[::k]
+        step_to = 0.5 * step_w.diff().abs().sum(axis=1).iloc[1:]
+        if step_to.empty:
+            return 0.0
+        val = float(step_to.mean()) / float(k)
+    else:
+        daily_to = 0.5 * weights.diff().abs().sum(axis=1).iloc[1:]
+        if daily_to.empty:
+            return 0.0
+        val = float(daily_to.mean())
     if not np.isfinite(val):
         return 1.0
     return float(np.clip(val, 0.0, 1.0))
@@ -246,6 +281,8 @@ def evaluate_factor_fitness(
     min_assets: int = 3,
     max_nan_fraction: float = 0.5,
     max_zero_std_fraction: float = 0.5,
+    holding_period: int = 1,
+    regime_weights: Optional[pd.Series] = None,
 ) -> FitnessResult:
     """Evaluate multi-objective GP fitness on discovery dates.
 
@@ -294,12 +331,26 @@ def evaluate_factor_fitness(
             reject_reason="insufficient_ic_obs",
         )
 
-    mean_ic = float(ic_series.mean())
-    std_ic = float(ic_series.std(ddof=1))
+    if regime_weights is not None:
+        rw = regime_weights.reindex(ic_series.index).fillna(0.0).to_numpy(dtype=float)
+        rw = np.clip(rw, 0.0, np.inf)
+        w_sum = float(rw.sum())
+        if w_sum > 1e-12:
+            rw_norm = rw / w_sum
+            ic_vals = ic_series.to_numpy(dtype=float)
+            mean_ic = float(np.dot(rw_norm, ic_vals))
+            var_ic = float(np.dot(rw_norm, (ic_vals - mean_ic) ** 2))
+            std_ic = float(np.sqrt(max(var_ic, 0.0)))
+        else:
+            mean_ic = float(ic_series.mean())
+            std_ic = float(ic_series.std(ddof=1))
+    else:
+        mean_ic = float(ic_series.mean())
+        std_ic = float(ic_series.std(ddof=1))
     daily_ir = float(mean_ic / std_ic) if std_ic > 1e-12 else 0.0
     sign = 1.0 if mean_ic >= 0.0 else -1.0
 
-    turnover = compute_factor_turnover(factor_df)
+    turnover = compute_factor_turnover(factor_df, holding_period=holding_period)
     max_corr = compute_max_library_corr(factor_df, library or {}, min_assets=min_assets)
 
     corr_denom = max(1.0 - float(max_abs_corr), 1e-9)
@@ -355,6 +406,34 @@ def build_seed_library(ohlcv: Mapping[str, pd.DataFrame]) -> Dict[str, pd.DataFr
     }
 
 
+def _cross_sectional_residualize(
+    target_df: pd.DataFrame,
+    factor_df: pd.DataFrame,
+    *,
+    min_assets: int = 3,
+) -> pd.DataFrame:
+    """Cross-sectionally regress out ``factor_df`` from ``target_df`` per date."""
+    common_idx = target_df.index.intersection(factor_df.index)
+    common_cols = target_df.columns.intersection(factor_df.columns)
+    y_mat = target_df.loc[common_idx, common_cols].to_numpy(dtype=float, copy=True)
+    x_mat = factor_df.loc[common_idx, common_cols].to_numpy(dtype=float)
+    for t in range(len(common_idx)):
+        yt = y_mat[t]
+        xt = x_mat[t]
+        m = np.isfinite(yt) & np.isfinite(xt)
+        if int(m.sum()) < min_assets:
+            continue
+        xm = xt[m] - float(np.mean(xt[m]))
+        ym = yt[m] - float(np.mean(yt[m]))
+        denom = float(np.dot(xm, xm))
+        if denom > 1e-15:
+            beta = float(np.dot(xm, ym)) / denom
+            y_mat[t, m] = yt[m] - beta * xm
+    out = target_df.copy()
+    out.loc[common_idx, common_cols] = y_mat
+    return out
+
+
 def select_top_k_factors(
     candidates: Sequence[SelectedFactor],
     *,
@@ -363,20 +442,74 @@ def select_top_k_factors(
     seed_library: Optional[Mapping[str, pd.DataFrame]] = None,
     min_assets: int = 3,
     forward_returns_df: Optional[pd.DataFrame] = None,
+    min_discovery_t: float = 0.0,
+    sequential_residual: bool = False,
+    require_half_sign_consistency: bool = False,
 ) -> List[SelectedFactor]:
     """Greedily select up to ``top_k`` non-redundant factors with ``C <= max_abs_corr``.
 
-    Candidates are ranked by ``fitness`` descending. Each accepted factor must
-    have max cross-sectional ``|Spearman rho| <= max_abs_corr`` against all
-    already-accepted factors (and ``seed_library`` if supplied). When
-    ``forward_returns_df`` is provided, each accepted factor's ``ic_summary``
-    is populated via ``common.factor_analyzer.factor_ic_summary``.
+    Supports:
+    - ``min_discovery_t``: minimum discovery ``|t_stat|`` gate.
+    - ``require_half_sign_consistency``: require first-half and second-half discovery
+      mean RankIC to share the same non-zero sign.
+    - ``sequential_residual``: after each accepted factor, cross-sectionally
+      residualize ``forward_returns_df`` against that factor before scoring/picking
+      the next factor, and penalize collinearity against the growing ``active_lib``.
     """
     valid = [c for c in candidates if np.isfinite(c.fitness)]
     ranked = sorted(valid, key=lambda c: (-c.fitness, c.expression))
 
+    if require_half_sign_consistency and forward_returns_df is not None and len(forward_returns_df) >= 4:
+        mid = len(forward_returns_df) // 2
+        d1 = forward_returns_df.iloc[:mid]
+        d2 = forward_returns_df.iloc[mid:]
+        filtered: List[SelectedFactor] = []
+        for cand in ranked:
+            ic1 = fast_rank_ic(cand.panel, d1, min_assets=min_assets).dropna()
+            ic2 = fast_rank_ic(cand.panel, d2, min_assets=min_assets).dropna()
+            m1 = float(ic1.mean()) if not ic1.empty else 0.0
+            m2 = float(ic2.mean()) if not ic2.empty else 0.0
+            if m1 * m2 > 0.0:
+                filtered.append(cand)
+        ranked = filtered
+
     accepted: List[SelectedFactor] = []
     active_lib: Dict[str, pd.DataFrame] = dict(seed_library) if seed_library else {}
+
+    if sequential_residual and forward_returns_df is not None:
+        pool = list(ranked)
+        residual_y = forward_returns_df.copy()
+        while pool and len(accepted) < top_k:
+            best_idx: Optional[int] = None
+            best_score = -np.inf
+            best_ic_sum: Optional[Dict[str, object]] = None
+            for idx, cand in enumerate(pool):
+                c_max = compute_max_library_corr(cand.panel, active_lib, min_assets=min_assets)
+                if c_max > max_abs_corr:
+                    continue
+                ic_s = fast_rank_ic(cand.panel, residual_y, min_assets=min_assets).dropna()
+                if len(ic_s) < 2:
+                    continue
+                m_ic = float(ic_s.mean())
+                sd_ic = float(ic_s.std(ddof=1))
+                ir = abs(m_ic / sd_ic) if sd_ic > 1e-12 else 0.0
+                score = abs(m_ic) * float(np.sqrt(ir))
+                if score > best_score:
+                    best_score = score
+                    best_idx = idx
+            if best_idx is None:
+                break
+            chosen = pool.pop(best_idx)
+            ic_sum = factor_ic_summary(chosen.panel, forward_returns_df, min_assets=min_assets)
+            if min_discovery_t > 0.0 and abs(float(ic_sum.get("t_stat", 0.0))) < float(min_discovery_t):
+                continue
+            chosen.ic_summary = ic_sum
+            accepted.append(chosen)
+            active_lib[chosen.name] = chosen.panel
+            residual_y = _cross_sectional_residualize(
+                residual_y, chosen.panel, min_assets=min_assets
+            )
+        return accepted
 
     for cand in ranked:
         if len(accepted) >= top_k:
@@ -385,10 +518,43 @@ def select_top_k_factors(
         if c_max > max_abs_corr:
             continue
         if forward_returns_df is not None:
-            cand.ic_summary = factor_ic_summary(
+            ic_sum = factor_ic_summary(
                 cand.panel, forward_returns_df, min_assets=min_assets
             )
+            if min_discovery_t > 0.0 and abs(float(ic_sum.get("t_stat", 0.0))) < float(min_discovery_t):
+                continue
+            cand.ic_summary = ic_sum
+        elif min_discovery_t > 0.0 and cand.fitness_result is not None:
+            approx_t = abs(float(cand.fitness_result.daily_ir)) * float(
+                np.sqrt(max(cand.fitness_result.n_obs, 1))
+            )
+            if approx_t < float(min_discovery_t):
+                continue
         accepted.append(cand)
         active_lib[cand.name] = cand.panel
 
     return accepted
+
+
+def check_episode_sign_consistency(
+    factor_df: pd.DataFrame,
+    forward_returns_df: pd.DataFrame,
+    *,
+    n_episodes: int = 3,
+    min_consistent: int = 2,
+    min_assets: int = 3,
+) -> bool:
+    """Verify factor RankIC maintains consistent sign across >= ``min_consistent`` episodes (ML8)."""
+    ic_s = fast_rank_ic(factor_df, forward_returns_df, min_assets=min_assets).dropna()
+    if len(ic_s) < max(4, n_episodes * 2):
+        return False
+    overall_mean = float(ic_s.mean())
+    if abs(overall_mean) <= 1e-12:
+        return False
+    overall_sign = 1.0 if overall_mean > 0.0 else -1.0
+    chunks = np.array_split(ic_s.to_numpy(dtype=float), max(1, int(n_episodes)))
+    consistent = sum(
+        1 for ch in chunks
+        if len(ch) > 0 and (float(np.mean(ch)) * overall_sign > 0.0)
+    )
+    return consistent >= int(min_consistent)

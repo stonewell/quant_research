@@ -43,6 +43,17 @@ class AdversarialValidationResult:
     n_recent: int
     top_features_by_gain: List[Tuple[str, float]] = field(default_factory=list)
     drifted_features: List[str] = field(default_factory=list)
+    high_gain_share_features: List[str] = field(default_factory=list)
+
+
+@dataclass
+class ConceptDriftResult:
+    """Output of strictly leak-free P(Y|X) concept-drift check (discovery vs combiner)."""
+
+    alarm: bool
+    flipped_features: List[str]
+    surviving_features: List[str]
+    per_feature: Dict[str, Dict[str, float | bool]]
 
 
 @dataclass
@@ -258,22 +269,33 @@ def filter_adversarial_drifted_features(
 
     while (
         np.isfinite(adv.auc)
-        and adv.auc > float(drop_auc_threshold)
         and len(kept) > min_keep
+        and (
+            adv.auc > float(drop_auc_threshold)
+            or (
+                adv.auc > 0.55
+                and bool(adv.top_features_by_gain)
+                and float(adv.top_features_by_gain[0][1]) > float(max_feature_gain_share)
+            )
+        )
     ):
         if max_drops is not None and len(dropped) >= int(max_drops):
             break
         if not adv.top_features_by_gain:
             break
+        over_share = [
+            f for f, s in adv.top_features_by_gain
+            if float(s) > float(max_feature_gain_share)
+        ]
         top_feat, top_share = adv.top_features_by_gain[0]
         if float(top_share) <= 0.0:
             break
-        # Prefer dropping top feature above max_feature_gain_share; under diffuse
-        # multi-feature drift (all shares < max_feature_gain_share), still drop
-        # the #1 top-gain feature so high-AUC shift is never left unmitigated.
-        _ = float(max_feature_gain_share)
-        kept.remove(top_feat)
-        dropped.append(top_feat)
+        # Prefer dropping the highest-gain feature exceeding max_feature_gain_share;
+        # under diffuse multi-feature drift (all shares <= max_feature_gain_share),
+        # fall back to the #1 top-gain feature so high-AUC shift is never left unmitigated.
+        drop_feat = over_share[0] if over_share else top_feat
+        kept.remove(drop_feat)
+        dropped.append(drop_feat)
         adv = adversarial_validation(
             reference_df,
             recent_df,
@@ -284,6 +306,10 @@ def filter_adversarial_drifted_features(
         )
 
     adv.drifted_features = list(dropped)
+    adv.high_gain_share_features = [
+        f for f, s in adv.top_features_by_gain
+        if float(s) > float(max_feature_gain_share)
+    ]
     return kept, dropped, adv
 
 
@@ -386,13 +412,17 @@ def check_turnover_breaker(
     top_n: int = 5,
     window: int = 20,
     threshold: float = 0.30,
+    rebalance_every: int = 1,
 ) -> TurnoverBreakerResult:
     """Evaluate rolling one-way turnover of the top-N book (report-only).
 
     Triggers an alarm if the rolling ``window``-day mean one-way turnover
     exceeds ``threshold`` (default 0.30/day), recording the report-only
-    recommendation ``"freeze holdings"``.
+    recommendation ``"freeze holdings"``. When ``rebalance_every > 1``,
+    holdings are updated every ``rebalance_every`` bars and held constant
+    between rebalances.
     """
+    step = max(1, int(rebalance_every))
     if scores_df.empty or len(scores_df) < 2:
         return TurnoverBreakerResult(
             alarm=False,
@@ -403,17 +433,20 @@ def check_turnover_breaker(
             recommended_action="none",
         )
 
-    weights = pd.DataFrame(0.0, index=scores_df.index, columns=scores_df.columns, dtype=float)
-    for dt in scores_df.index:
-        row = scores_df.loc[dt]
+    weights = pd.DataFrame(np.nan, index=scores_df.index, columns=scores_df.columns, dtype=float)
+    for pos in range(0, len(scores_df), step):
+        row = scores_df.iloc[pos]
         valid = row[np.isfinite(row.to_numpy(dtype=float))]
-        if valid.empty:
-            continue
-        k = min(int(top_n), len(valid))
-        # Deterministic tie-break by symbol name
-        ranked_syms = sorted(valid.index, key=lambda s: (-float(valid[s]), str(s)))[:k]
-        w = 1.0 / float(k)
-        weights.loc[dt, ranked_syms] = w
+        row_w = np.zeros(len(scores_df.columns), dtype=float)
+        if not valid.empty:
+            k = min(int(top_n), len(valid))
+            # Deterministic tie-break by symbol name
+            ranked_syms = sorted(valid.index, key=lambda s: (-float(valid[s]), str(s)))[:k]
+            w = 1.0 / float(k)
+            for sym in ranked_syms:
+                row_w[scores_df.columns.get_loc(sym)] = w
+        weights.iloc[pos] = row_w
+    weights = weights.ffill().fillna(0.0)
 
     daily_to = 0.5 * weights.diff().abs().sum(axis=1).iloc[1:]
     if daily_to.empty:
@@ -439,4 +472,63 @@ def check_turnover_breaker(
         threshold=float(threshold),
         window=int(window),
         recommended_action="freeze holdings" if alarm else "none",
+    )
+
+
+def check_concept_drift(
+    feature_panels: Mapping[str, pd.DataFrame],
+    labels: pd.DataFrame,
+    discovery_dates: pd.Index,
+    combiner_dates: pd.Index,
+    *,
+    min_assets: int = 3,
+    min_abs_ic: float = 0.01,
+) -> ConceptDriftResult:
+    """Detect P(Y|X) concept drift (IC sign flips and decay) strictly on discovery vs combiner dates.
+
+    Never touches holdout dates.
+    """
+    from amine.fitness import fast_rank_ic
+
+    disc_labels = labels.loc[labels.index.intersection(discovery_dates)]
+    comb_labels = labels.loc[labels.index.intersection(combiner_dates)]
+
+    flipped: List[str] = []
+    surviving: List[str] = []
+    per_feature: Dict[str, Dict[str, float | bool]] = {}
+
+    for name, panel in feature_panels.items():
+        ic_d_s = fast_rank_ic(
+            panel.loc[panel.index.intersection(discovery_dates)],
+            disc_labels,
+            min_assets=min_assets,
+        ).dropna()
+        ic_c_s = fast_rank_ic(
+            panel.loc[panel.index.intersection(combiner_dates)],
+            comb_labels,
+            min_assets=min_assets,
+        ).dropna()
+        disc_ic = float(ic_d_s.mean()) if not ic_d_s.empty else 0.0
+        comb_ic = float(ic_c_s.mean()) if not ic_c_s.empty else 0.0
+        sign_flipped = bool(
+            (disc_ic * comb_ic < 0.0)
+            and (abs(disc_ic) >= float(min_abs_ic) or abs(comb_ic) >= float(min_abs_ic))
+        )
+        decay_ratio = float(comb_ic / disc_ic) if abs(disc_ic) > 1e-9 else 1.0
+        per_feature[name] = {
+            "discovery_ic": disc_ic,
+            "combiner_ic": comb_ic,
+            "decay_ratio": decay_ratio,
+            "sign_flipped": sign_flipped,
+        }
+        if sign_flipped:
+            flipped.append(name)
+        else:
+            surviving.append(name)
+
+    return ConceptDriftResult(
+        alarm=bool(len(flipped) > 0),
+        flipped_features=flipped,
+        surviving_features=surviving,
+        per_feature=per_feature,
     )

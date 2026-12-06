@@ -9607,3 +9607,18 @@ buy/sell 都 `floor`，是**既有刻意分歧**（减仓不留零股）。本�
   - **四项预注册门槛**：`ΔSharpe = -0.008754`（未达 `≥ 0`）、MaxDD 劣化 `mean +0.04pp / worst -0.14pp`（通过 `≤ 1pp`）、年化换手增幅 `+0.20%`（通过 `≤ 20%`）、`hard_stop_count = 0`（未触发）。
   - **Rule 10 逐笔锚价探针**：`601899.SH`（Fold 1 `2017-01-06`）`reference=2.744253` vs `fill=2.736134`（`-0.296%`）；`000157.SZ`（Fold 1 `2017-01-10`）`reference=3.014376` vs `fill=3.001241`（`-0.436%`）。
 - **裁决**：按预注册规则判为 **`无结论`**（`hard_stop_count == 0`），双端保持现有默认（回测 `--cost-anchor reference`、实盘 `--use-operator-cost-basis=False`）不变。
+
+## 84. 2026-12-06 `ML2`–`ML8` Alpha Mining 体系升级与 `AlphaMiningStrategy` 1.1.0 → 1.2.0
+
+- **修改日期**：2026-12-06
+- **版本轴变更（AGENTS Rule 7）**：`AlphaMiningStrategy.version`（`ml/alpha_mining/amine/strategy.py`）**`1.1.0` → `1.2.0`**；`BaseBlendAllocationStrategy.BASE_VERSION` 与 `pipeline/research_strategy` 策略类 `version` **零变更**（无需重跑 `--dump-strategies`）。
+- **核心交付（`ML2`–`ML8`，100% 离线验证）**：
+  1. **`ML2`（压换手与降集中）**：`AlphaMiningStrategy` 新增 Rank Hysteresis（`exit_rank_n >= top_n`）、严格因果 Score EMA（`score_ema_span`）、20 日反波动率加权（`weighting_mode="inv_vol"`）及单行业权重上限（`max_sector_weight`），严守稀疏 `NaN` / 显式 `0.0` 契约与零 `lightgbm` 依赖隔离；`fitness.py` 按 `holding_period` 缩放 $k$-日换手惩罚；`monitoring.py::check_turnover_breaker` 对齐 `rebalance_every` 步长；CLI 暴露 `--rebalance-every`、`--exit-rank-n`、`--score-ema-span`、`--weighting-mode`、`--max-sector-weight`。
+  2. **`ML3`（`MS8` 5m 守卫与 `lambdarank` 去重加权）**：新增 `--cache-read-only`（默认 `True`）与 `intraday_5m_universe` 透传；无有效 5m 数据时显式从 GP 终端与采样池剔除 `ofi_norm_5m`；`CombinerConfig.to_lgb_params()` 用温和分段线性 `label_gain` 替代指数 `2**b - 1` 并移除 `lambdarank` 重复 `sample_weight` 叠乘。
+  3. **`ML4` & `ML5`（正则化、因果线性组合器与概念漂移）**：GP 禁止 `ts_corr`/`ts_cov`/`sub`/`div` 同子树退化公式并支持 `--min-discovery-t`；`benchmark.py` 通过 `_resolve_sector_groups` 透传行业映射并在 `evaluate_rule9_gate` 强制 `beats_ew_universe_sharpe`；`_cs_zscore_preserve_nan` 与 `orthogonalize.py` 新增 `3*1.4826*MAD` 缩尾；`CombinerConfig` 新增 `"huber"` 目标、`early_stopping_rounds`（纯训练期尾部切分）及 `combiner_type ∈ {"lgbm", "rolling_ic_ir", "ridge_ewm", "hybrid_ridge_lgbm"}` 严格因果组合器（保持 `NaN` 未评分标的隔离）；`monitoring.py` 新增 `check_concept_drift`（严格 `discovery` vs `combiner`）并修复 `max_feature_gain_share` 门控。
+  4. **`ML6` & `ML7`（边际残差 GP、A 股交易制度、HAC 与 Rolling WF）**：GP 支持 `--sequential-residual`、`--require-half-sign-consistency` 及 6 个无量纲终端（`--dimensionless-terminals-only`）；`benchmark.py` 暴露 `china_trading`/`min_shares`/`initial_capital`、`annual_turnover_le_24x` 门禁、`compute_newey_west_t_stat` HAC 修正、以及 `generate_rolling_walkforward_splits` + `run_rolling_walkforward_benchmark`（单次 `run_ers_validation` 与 `deflated_sharpe_ratio`）。
+  5. **`ML8`（在线因果 CJM 条件化中期挖掘）**：新增纯 numpy `OnlineCausalCJM`（`ml/alpha_mining/amine/regime_cjm.py`，严格单向滤波 `< 1e-12` 未来篡改零泄漏）、中期结构原语（`info_discreteness`、`dist_52w_high`、`vcp_contraction`）、`vol_normalized_sector_excess` 因果标签、状态加权 GP 专精池与 `run_conditional_cjm_benchmark` 3 臂软概率插值基准。
+- **离线验证**：
+  - `ml/alpha_mining/.venv/bin/python -m pytest ml/alpha_mining/tests -q`：**67 passed, 0 failed**。
+  - `pipeline/.venv/bin/python -c "import sys; sys.path.insert(0, 'ml/alpha_mining'); from amine.strategy import AlphaMiningStrategy; assert 'lightgbm' not in sys.modules; print('OK:', AlphaMiningStrategy.version)"`：输出 `OK: 1.2.0`。
+  - `pipeline/.venv/bin/python -m pytest common/tests/test_strategy_versioning.py -q`：全绿通过。

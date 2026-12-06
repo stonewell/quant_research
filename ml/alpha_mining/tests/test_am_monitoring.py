@@ -108,6 +108,13 @@ def test_turnover_breaker_alarm_and_calm_case():
     assert np.isclose(res_calm.max_rolling_turnover, 0.0, atol=1e-12)
     assert res_calm.recommended_action == "none"
 
+    # ML2: rebalance_every=5 holds positions between rebalances -> ~5x lower daily turnover
+    res_k5 = check_turnover_breaker(
+        scores_churn, top_n=2, window=20, threshold=0.30, rebalance_every=5
+    )
+    assert res_k5.mean_daily_turnover < res_churn.mean_daily_turnover * 0.35
+    assert res_k5.alarm is False
+
 
 def test_ms8_adversarial_drift_feature_filtering_single_source_threshold():
     """MS8: iterative drifted-feature drop uses single-source thresholds from amine.config."""
@@ -162,3 +169,52 @@ def test_ms8_adversarial_drift_feature_filtering_single_source_threshold():
     assert len(kept_m) == 2
     assert len(dropped_m) == 2
     assert adv_m.drifted_features == dropped_m
+
+
+def test_ml5_concept_drift_detects_sign_flip():
+    from amine.monitoring import check_concept_drift
+
+    dates = pd.bdate_range("2022-01-03", periods=80)
+    cols = [f"S{i}" for i in range(8)]
+    rng = np.random.default_rng(99)
+    labels = pd.DataFrame(rng.normal(size=(80, 8)), index=dates, columns=cols)
+
+    disc_d = dates[:40]
+    comb_d = dates[40:]
+    f_stable = labels.copy()
+    f_flipped = labels.copy()
+    f_flipped.loc[comb_d] = -labels.loc[comb_d]
+
+    res = check_concept_drift(
+        {"f_stable": f_stable, "f_flipped": f_flipped},
+        labels,
+        disc_d,
+        comb_d,
+        min_assets=4,
+    )
+    assert res.alarm is True
+    assert res.flipped_features == ["f_flipped"]
+    assert res.surviving_features == ["f_stable"]
+    assert res.per_feature["f_flipped"]["sign_flipped"] is True
+    assert res.per_feature["f_stable"]["sign_flipped"] is False
+
+
+def test_ml5_max_feature_gain_share_discriminating_power():
+    """Rule 10 probe: two max_feature_gain_share thresholds yield distinct drop outcomes."""
+    from amine.monitoring import filter_adversarial_drifted_features
+
+    rng = np.random.default_rng(404)
+    cols = ["f1", "f2", "f3", "f_mod"]
+    ref = pd.DataFrame(rng.normal(0.0, 1.0, size=(240, 4)), columns=cols)
+    rec = pd.DataFrame(rng.normal(0.0, 1.0, size=(240, 4)), columns=cols)
+    # Mild shift on f_mod: AUC > 0.55 and <= 0.70, with f_mod dominating gain share
+    rec["f_mod"] = rng.normal(0.75, 1.0, size=240)
+
+    _, dropped_strict, _ = filter_adversarial_drifted_features(
+        ref, rec, cols, n_splits=3, drop_auc_threshold=0.80, max_feature_gain_share=0.35, seed=42
+    )
+    _, dropped_loose, _ = filter_adversarial_drifted_features(
+        ref, rec, cols, n_splits=3, drop_auc_threshold=0.80, max_feature_gain_share=0.95, seed=42
+    )
+    assert "f_mod" in dropped_strict
+    assert dropped_loose == []

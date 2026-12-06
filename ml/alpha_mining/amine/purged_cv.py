@@ -395,3 +395,46 @@ def split_timeline_three_way(
         combiner_slice=(c_start, c_end),
         holdout_slice=(h_start, h_end),
     )
+
+
+def generate_rolling_walkforward_splits(
+    all_dates: Union[pd.Index, pd.Series, Sequence],
+    *,
+    n_folds: int = 3,
+    train_ratio: float = 0.5,
+    h: int = 6,
+    embargo: int = 5,
+    min_test_dates: int = 10,
+) -> List[Tuple[pd.Index, pd.Index]]:
+    """Generate expanding-train / disjoint-OOS-test rolling walk-forward splits (ML7).
+
+    Every fold enforces a ``h + embargo`` purge gap between ``train_dates`` and
+    ``test_dates`` via ``assert_no_leakage``.
+    """
+    unique_dates = _normalize_unique_dates(all_dates)
+    total = len(unique_dates)
+    gap = max(0, int(h)) + max(0, int(embargo))
+    if n_folds < 1:
+        raise ValueError(f"n_folds must be >= 1, got {n_folds}")
+    if not (0.1 <= train_ratio < 0.95):
+        raise ValueError(f"train_ratio must be in [0.1, 0.95), got {train_ratio}")
+
+    init_train_end = max(20, int(round(total * float(train_ratio))))
+    oos_start = init_train_end + gap
+    rem = total - oos_start
+    if rem < n_folds * min_test_dates:
+        raise ValueError(
+            f"Insufficient dates ({total}) for {n_folds} rolling WF folds with gap={gap} and min_test_dates={min_test_dates}."
+        )
+
+    fold_len = rem // n_folds
+    splits: List[Tuple[pd.Index, pd.Index]] = []
+    for f in range(n_folds):
+        t_start = oos_start + f * fold_len
+        t_end = total if f == n_folds - 1 else (t_start + fold_len)
+        tr_end = t_start - gap
+        train_d = unique_dates[:tr_end]
+        test_d = unique_dates[t_start:t_end]
+        assert_no_leakage(train_d, test_d, h=h, embargo=embargo, all_dates=unique_dates)
+        splits.append((train_d, test_d))
+    return splits

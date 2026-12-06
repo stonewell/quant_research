@@ -255,17 +255,36 @@ def test_ms8_gp_microstructure_terminals_and_depth_cap():
     terminals, avail = build_terminals(
         ohlcv, include_ms_terminals=True, ms_lookback=15
     )
-    for name in BASE_TERMINAL_NAMES + MS_TERMINAL_NAMES:
+    # ML3: without intraday_5m_universe, ofi_norm_5m must be excluded from GP terminals
+    assert "ofi_norm_5m" not in terminals
+    active_ms = [n for n in MS_TERMINAL_NAMES if n != "ofi_norm_5m"]
+    for name in BASE_TERMINAL_NAMES + tuple(active_ms):
         assert name in terminals
         assert terminals[name].shape == ohlcv["close"].shape
         assert np.isnan(terminals[name].iloc[30, 0])
         assert not np.isinf(terminals[name].to_numpy(dtype=float)).any()
 
-    # After warmup, all 4 MS terminals must produce finite non-empty values
-    for name in MS_TERMINAL_NAMES:
+    # After warmup, active MS terminals must produce finite non-empty values
+    for name in active_ms:
         tail = terminals[name].iloc[25:]
         assert np.isfinite(tail.to_numpy(dtype=float)).sum() > 0
         assert GPNode(op="term", value=name).max_window() == 20
+
+    # When intraday_5m_universe IS supplied, ofi_norm_5m is included and finite
+    intraday_5m = {}
+    for sym in ohlcv["close"].columns:
+        bars = []
+        for dt in ohlcv["close"].index:
+            c0 = float(ohlcv["close"].loc[dt, sym]) if np.isfinite(ohlcv["close"].loc[dt, sym]) else 100.0
+            for hh, mm in [(9, 35), (10, 0), (14, 55)]:
+                ts = pd.Timestamp(dt) + pd.Timedelta(hours=hh, minutes=mm)
+                bars.append({"Date": ts, "Open": c0 * 0.999, "High": c0 * 1.002, "Low": c0 * 0.998, "Close": c0 * 1.001, "Volume": 1000.0})
+        intraday_5m[sym] = pd.DataFrame(bars).set_index("Date")
+    terminals_5m, _ = build_terminals(
+        ohlcv, include_ms_terminals=True, ms_lookback=15, intraday_5m_universe=intraday_5m
+    )
+    assert "ofi_norm_5m" in terminals_5m
+    assert np.isfinite(terminals_5m["ofi_norm_5m"].iloc[25:].to_numpy(dtype=float)).sum() > 0
 
     # Causal prefix-invariance of MS terminals when future rows are perturbed
     cutoff = 45
@@ -275,7 +294,7 @@ def test_ms8_gp_microstructure_terminals_and_depth_cap():
     t_pert, _ = build_terminals(
         ohlcv_pert, include_ms_terminals=True, ms_lookback=15
     )
-    for name in MS_TERMINAL_NAMES:
+    for name in active_ms:
         pd.testing.assert_frame_equal(
             terminals[name].iloc[:cutoff],
             t_pert[name].iloc[:cutoff],
@@ -291,3 +310,63 @@ def test_ms8_gp_microstructure_terminals_and_depth_cap():
         assert f.node.depth() <= 4
         eval_panel = miner.evaluate_expression_on_panel(f.node, ohlcv, sign=f.sign)
         assert eval_panel.shape == ohlcv["close"].shape
+
+
+def test_ml4_forbids_identical_binary_subtrees_and_min_discovery_t():
+    from amine.fitness import SelectedFactor, select_top_k_factors
+    from amine.gp import _has_degenerate_identical_binary_subtree
+
+    x = GPNode(op="term", value="close")
+    w = GPNode(op="win", value=10)
+    assert _has_degenerate_identical_binary_subtree(GPNode(op="ts_corr", children=(x, x, w))) is True
+    assert _has_degenerate_identical_binary_subtree(GPNode(op="ts_cov", children=(x, x, w))) is True
+    assert _has_degenerate_identical_binary_subtree(GPNode(op="sub", children=(x, x))) is True
+    assert _has_degenerate_identical_binary_subtree(GPNode(op="div", children=(x, x))) is True
+
+    y = GPNode(op="term", value="volume")
+    assert _has_degenerate_identical_binary_subtree(GPNode(op="ts_corr", children=(x, y, w))) is False
+
+    # min_discovery_t gate allows < top_k factors instead of stuffing noise
+    dates = pd.bdate_range("2022-01-03", periods=40)
+    cols = ["A", "B", "C", "D"]
+    rng = np.random.default_rng(11)
+    labels = pd.DataFrame(rng.normal(size=(40, 4)), index=dates, columns=cols)
+    strong = labels + pd.DataFrame(rng.normal(scale=0.3, size=(40, 4)), index=dates, columns=cols)
+    weak = pd.DataFrame(rng.normal(size=(40, 4)), index=dates, columns=cols)
+    cands = [
+        SelectedFactor("f_strong", "strong", 1.0, 2.0, 3, 1, strong, None),
+        SelectedFactor("f_weak", "weak", 1.0, 0.1, 3, 1, weak, None),
+    ]
+    kept = select_top_k_factors(
+        cands, top_k=2, forward_returns_df=labels, min_discovery_t=3.0
+    )
+    assert [f.name for f in kept] == ["f_strong"]
+
+
+def test_ml6_dimensionless_terminals_only():
+    from amine.gp import DIMENSIONLESS_TERMINAL_NAMES, RAW_LEVEL_TERMINAL_NAMES
+
+    ohlcv = _make_synthetic_ohlcv(n_dates=50, n_syms=5, seed=88)
+    terms, _ = build_terminals(ohlcv, dimensionless_terminals_only=True)
+    for name in DIMENSIONLESS_TERMINAL_NAMES:
+        assert name in terms
+        assert np.isfinite(terms[name].iloc[25:].to_numpy(dtype=float)).sum() > 0
+    for raw_name in RAW_LEVEL_TERMINAL_NAMES:
+        assert raw_name not in terms
+
+    cfg = GPConfig(
+        population_size=12,
+        n_generations=2,
+        tournament_size=3,
+        top_k=2,
+        dimensionless_terminals_only=True,
+        seed=88,
+    )
+    miner = GPFactorMiner(cfg)
+    assert set(miner.terminal_names) == set(DIMENSIONLESS_TERMINAL_NAMES)
+    labels = build_forward_labels(ohlcv["close"], holding_period=5, exec_lag=1)
+    selected = miner.mine(ohlcv, labels)
+    import re
+    for f in selected:
+        for raw_name in RAW_LEVEL_TERMINAL_NAMES:
+            assert not re.search(rf"\b{re.escape(raw_name)}\b", f.expression)

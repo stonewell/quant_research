@@ -33,7 +33,11 @@ import numpy as np
 import pandas as pd
 
 from common.allocation_backtester import run_allocation_backtest
+from common.allocation_search import run_ers_validation
 from common.factor_analyzer import asymmetric_long_only_factor_summary, factor_ic_summary
+from common.factor_crowding import compute_factor_crowding_metrics
+from common.metrics import deflated_sharpe_ratio
+from common.sector_metadata import load_sector_map, resolve_sector
 
 from amine.combiner import (
     _cs_zscore_preserve_nan,
@@ -42,17 +46,19 @@ from amine.combiner import (
     run_purged_cv_oof,
 )
 from amine.config import AlphaMiningConfig
-from amine.fitness import build_seed_library, fast_rank_ic
+from amine.fitness import build_seed_library, compute_newey_west_t_stat, fast_rank_ic
 from amine.gp import GPFactorMiner
 from amine.labels import build_forward_labels
 from amine.monitoring import (
     adversarial_validation,
+    check_concept_drift,
     check_importance_decay,
     check_turnover_breaker,
     filter_adversarial_drifted_features,
 )
 from amine.orthogonalize import lowdin_orthogonalize_panel
-from amine.purged_cv import split_timeline_three_way
+from amine.purged_cv import generate_rolling_walkforward_splits, split_timeline_three_way
+from amine.regime_cjm import filter_regime_probs
 from amine.strategy import AlphaMiningStrategy
 
 
@@ -121,13 +127,41 @@ def _slice_universe(
     return {sym: df.loc[df.index.intersection(dates)] for sym, df in universe.items()}
 
 
-def _clean_ic_summary(summary: Mapping[str, Any]) -> Dict[str, Any]:
-    """Strip non-JSON-serializable ``ic_series`` from ``factor_ic_summary``."""
+def _resolve_sector_groups(
+    symbols: pd.Index,
+    cfg: AlphaMiningConfig,
+    sector_groups: Optional[Mapping[str, str]],
+) -> Optional[Dict[str, str]]:
+    """Resolve symbol -> sector mapping from explicit dict or ``cfg.sector_map_path`` / ``sector_fallback``."""
+    if sector_groups is not None:
+        return dict(sector_groups)
+    raw_map = load_sector_map(cfg.sector_map_path)
+    if raw_map or cfg.sector_fallback is not None:
+        return {
+            str(sym): resolve_sector(str(sym), raw_map, fallback=cfg.sector_fallback)
+            for sym in symbols
+        }
+    return None
+
+
+def _clean_ic_summary(
+    summary: Mapping[str, Any],
+    *,
+    holding_period: int = 1,
+) -> Dict[str, Any]:
+    """Strip non-JSON-serializable ``ic_series`` from ``factor_ic_summary`` and compute HAC t-stat."""
+    t_stat = float(summary.get("t_stat", 0.0))
+    ic_series = summary.get("ic_series")
+    if ic_series is not None and int(holding_period) > 1:
+        t_stat_hac = compute_newey_west_t_stat(ic_series, lag=int(holding_period) - 1)
+    else:
+        t_stat_hac = t_stat
     return {
         "mean_ic": float(summary.get("mean_ic", 0.0)),
         "std_ic": float(summary.get("std_ic", 0.0)),
         "ic_ir": float(summary.get("ic_ir", 0.0)),
-        "t_stat": float(summary.get("t_stat", 0.0)),
+        "t_stat": t_stat,
+        "t_stat_hac": float(t_stat_hac),
         "p_value": float(summary.get("p_value", 1.0)),
         "n_obs": int(summary.get("n_obs", 0)),
         "is_significant": bool(summary.get("is_significant", False)),
@@ -148,7 +182,15 @@ def _evaluate_arm(
     commission_pct: float,
     slippage_pct: float,
     min_shares: int,
+    china_trading: bool = False,
+    initial_capital: float = 100_000.0,
+    holding_period: int = 1,
     compute_ic: bool = True,
+    exit_rank_n: Optional[int] = None,
+    score_ema_span: Optional[int] = None,
+    weighting_mode: str = "equal",
+    max_sector_weight: Optional[float] = None,
+    sector_groups: Optional[Mapping[str, str]] = None,
 ) -> Dict[str, Any]:
     """Run ``AlphaMiningStrategy`` + ``run_allocation_backtest`` + ``factor_ic_summary``.
 
@@ -166,25 +208,36 @@ def _evaluate_arm(
         score_panel=score_panel,
         top_n=top_n,
         rebalance_every=rebalance_every,
+        exit_rank_n=exit_rank_n,
+        score_ema_span=score_ema_span,
+        weighting_mode=weighting_mode,
+        max_sector_weight=max_sector_weight,
+        sector_groups=sector_groups,
         name=arm_name,
     )
     weights = strategy.generate_weights(holdout_universe)
     bt = run_allocation_backtest(
         holdout_universe,
         weights,
+        initial_capital=initial_capital,
         commission_pct=commission_pct,
         slippage_pct=slippage_pct,
         min_shares=min_shares,
+        china_trading=china_trading,
     )
     rebal_report = bt.get("rebalance_report", pd.DataFrame())
     n_trades = int(len(rebal_report)) if isinstance(rebal_report, pd.DataFrame) else 0
     ic_sum = (
         _clean_ic_summary(
-            factor_ic_summary(score_panel, holdout_labels, min_assets=min_assets)
+            factor_ic_summary(score_panel, holdout_labels, min_assets=min_assets),
+            holding_period=holding_period,
         )
         if compute_ic
         else None
     )
+    n_bars = max(len(holdout_labels), 1)
+    total_to = float(bt.get("total_turnover", 0.0))
+    annual_to = total_to * (252.0 / float(n_bars))
     return {
         "arm": arm_name,
         "ic_summary": ic_sum,
@@ -192,7 +245,8 @@ def _evaluate_arm(
         "cagr": float(bt.get("cagr", 0.0)),
         "total_return": float(bt.get("total_return", 0.0)),
         "max_drawdown": float(bt.get("max_drawdown", 0.0)),
-        "total_turnover": float(bt.get("total_turnover", 0.0)),
+        "total_turnover": total_to,
+        "annual_turnover": float(annual_to),
         "total_rebalances": int(bt.get("total_rebalances", 0)),
         "total_trades": n_trades,
     }
@@ -201,9 +255,13 @@ def _evaluate_arm(
 def evaluate_rule9_gate(
     arms: Mapping[str, Mapping[str, Any]],
     monitoring_report: Mapping[str, Any],
+    *,
+    require_beat_ew: bool = True,
+    max_annual_turnover: float = 24.0,
 ) -> Dict[str, Any]:
     """Evaluate the Rule-9 empirical positive-value gate on holdout results."""
     arm_a = arms["lgbm_top_n"]
+    arm_b = arms.get("equal_weight_universe")
     arm_c = arms["best_single_seed"]
     arm_d = arms["equal_weight_gp_combo"]
 
@@ -212,8 +270,10 @@ def evaluate_rule9_gate(
     ic_c = float(arm_c["ic_summary"]["mean_ic"])
     ic_d = float(arm_d["ic_summary"]["mean_ic"])
     sr_a = float(arm_a["sharpe_ratio"])
+    sr_b = float(arm_b["sharpe_ratio"]) if arm_b is not None else -np.inf
     sr_c = float(arm_c["sharpe_ratio"])
     sr_d = float(arm_d["sharpe_ratio"])
+    ann_to_a = float(arm_a.get("annual_turnover", 0.0))
 
     checks = {
         "holdout_t_stat_ge_2": bool(t_stat >= 2.0),
@@ -221,6 +281,8 @@ def evaluate_rule9_gate(
         "beats_seed_sharpe": bool(sr_a >= sr_c),
         "beats_eq_gp_ic": bool(ic_a >= ic_d),
         "beats_eq_gp_sharpe": bool(sr_a >= sr_d),
+        "beats_ew_universe_sharpe": bool(sr_a >= sr_b),
+        "annual_turnover_le_24x": bool(ann_to_a <= float(max_annual_turnover)),
         "non_starvation": bool(
             int(arm_a["total_rebalances"]) > 0 and int(arm_a["total_trades"]) > 0
         ),
@@ -230,8 +292,13 @@ def evaluate_rule9_gate(
             and not monitoring_report["turnover_breaker"]["alarm"]
         ),
     }
+    required_keys = [
+        k for k in checks.keys()
+        if require_beat_ew or k != "beats_ew_universe_sharpe"
+    ]
     return {
-        "passed": bool(all(checks.values())),
+        "passed": bool(all(checks[k] for k in required_keys)),
+        "require_beat_ew": bool(require_beat_ew),
         "checks": checks,
     }
 
@@ -243,11 +310,14 @@ def run_alpha_mining_benchmark(
     commission_pct: float = 0.0005,
     slippage_pct: float = 0.0005,
     min_shares: int = 1,
+    intraday_5m_universe: Optional[Mapping[str, pd.DataFrame]] = None,
+    sector_groups: Optional[Mapping[str, str]] = None,
 ) -> Tuple[Dict[str, Any], pd.DataFrame]:
     """Execute the full 3-segment ML1 pipeline and return ``(report_dict, oof_scores_df)``."""
     cfg = config if config is not None else AlphaMiningConfig()
     ohlcv = ohlcv_dict_from_universe(universe)
     close = ohlcv["close"]
+    resolved_sector_groups = _resolve_sector_groups(close.columns, cfg, sector_groups)
 
     labels = build_forward_labels(
         close,
@@ -283,12 +353,17 @@ def run_alpha_mining_benchmark(
     seed_lib = build_seed_library(ohlcv)
 
     # Stage 1: GP discovery strictly on discovery_dates
-    miner = GPFactorMiner(cfg.gp)
+    miner = GPFactorMiner(
+        cfg.gp,
+        sector_groups=resolved_sector_groups,
+    )
     selected_factors = miner.mine(
         ohlcv,
         labels,
         discovery_dates=split.discovery_dates,
         seed_library=seed_lib,
+        intraday_5m_universe=intraday_5m_universe,
+        holding_period=cfg.holding_period,
     )
 
     gp_fallback_used = False
@@ -299,7 +374,10 @@ def run_alpha_mining_benchmark(
         for f in selected_factors:
             if f.node is not None:
                 gp_panels[f.name] = miner.evaluate_expression_on_panel(
-                    f.node, ohlcv, sign=f.sign
+                    f.node,
+                    ohlcv,
+                    sign=f.sign,
+                    intraday_5m_universe=intraday_5m_universe,
                 )
             else:
                 gp_panels[f.name] = f.panel.reindex(index=all_dates, columns=close.columns)
@@ -356,12 +434,36 @@ def run_alpha_mining_benchmark(
         if (cfg.filter_adversarial_drift and kept_feats)
         else gp_panels
     )
+    concept_res = check_concept_drift(
+        active_gp_panels,
+        labels,
+        split.discovery_dates,
+        split.combiner_dates,
+        min_assets=cfg.gp.min_assets,
+    )
+    if cfg.filter_concept_drift and concept_res.surviving_features:
+        active_gp_panels = {
+            k: active_gp_panels[k]
+            for k in concept_res.surviving_features
+            if k in active_gp_panels
+        }
     adversarial_feature_filter_report = {
         "enabled": bool(cfg.filter_adversarial_drift),
         "drop_auc_threshold": float(cfg.monitoring.adv_drop_auc_threshold),
         "final_auc": drift_final_auc,
         "flagged_features": list(flagged_feats),
         "dropped_features": list(flagged_feats) if cfg.filter_adversarial_drift else [],
+        "surviving_features": list(active_gp_panels.keys()),
+    }
+    concept_drift_filter_report = {
+        "enabled": bool(cfg.filter_concept_drift),
+        "alarm": bool(concept_res.alarm),
+        "flipped_features": list(concept_res.flipped_features),
+        "dropped_features": (
+            list(concept_res.flipped_features)
+            if (cfg.filter_concept_drift and concept_res.surviving_features)
+            else []
+        ),
         "surviving_features": list(active_gp_panels.keys()),
     }
 
@@ -491,15 +593,26 @@ def run_alpha_mining_benchmark(
     common_bt_kwargs = dict(
         holdout_universe=holdout_universe,
         holdout_labels=holdout_labels,
-        rebalance_every=cfg.holding_period,
+        rebalance_every=cfg.effective_rebalance_every,
         min_assets=cfg.gp.min_assets,
         commission_pct=commission_pct,
         slippage_pct=slippage_pct,
-        min_shares=min_shares,
+        min_shares=cfg.min_shares if cfg.min_shares != 1 else min_shares,
+        china_trading=cfg.china_trading,
+        initial_capital=cfg.initial_capital,
+        holding_period=cfg.holding_period,
+    )
+    strategy_bt_kwargs = dict(
+        **common_bt_kwargs,
+        exit_rank_n=cfg.exit_rank_n,
+        score_ema_span=cfg.score_ema_span,
+        weighting_mode=cfg.weighting_mode,
+        max_sector_weight=cfg.max_sector_weight,
+        sector_groups=resolved_sector_groups,
     )
     arms = {
         "lgbm_top_n": _evaluate_arm(
-            "lgbm_top_n", holdout_a.holdout_scores, top_n=cfg.top_n, **common_bt_kwargs
+            "lgbm_top_n", holdout_a.holdout_scores, top_n=cfg.top_n, **strategy_bt_kwargs
         ),
         "equal_weight_universe": _evaluate_arm(
             "equal_weight_universe",
@@ -512,13 +625,13 @@ def run_alpha_mining_benchmark(
             f"best_single_seed:{best_seed_name}",
             scores_c,
             top_n=cfg.top_n,
-            **common_bt_kwargs,
+            **strategy_bt_kwargs,
         ),
         "equal_weight_gp_combo": _evaluate_arm(
-            "equal_weight_gp_combo", scores_d, top_n=cfg.top_n, **common_bt_kwargs
+            "equal_weight_gp_combo", scores_d, top_n=cfg.top_n, **strategy_bt_kwargs
         ),
         "lgbm_lowdin_on": _evaluate_arm(
-            "lgbm_lowdin_on", scores_e, top_n=cfg.top_n, **common_bt_kwargs
+            "lgbm_lowdin_on", scores_e, top_n=cfg.top_n, **strategy_bt_kwargs
         ),
     }
 
@@ -555,6 +668,7 @@ def run_alpha_mining_benchmark(
         top_n=cfg.top_n,
         window=cfg.monitoring.turnover_window,
         threshold=cfg.monitoring.turnover_threshold,
+        rebalance_every=cfg.effective_rebalance_every,
     )
 
     monitoring_report = {
@@ -584,9 +698,19 @@ def run_alpha_mining_benchmark(
             "window": int(to_res.window),
             "recommended_action": to_res.recommended_action,
         },
+        "concept_drift": {
+            "alarm": bool(concept_res.alarm),
+            "flipped_features": list(concept_res.flipped_features),
+            "surviving_features": list(concept_res.surviving_features),
+            "per_feature": concept_res.per_feature,
+        },
     }
 
-    gate = evaluate_rule9_gate(arms, monitoring_report)
+    gate = evaluate_rule9_gate(
+        arms,
+        monitoring_report,
+        max_annual_turnover=cfg.max_annual_turnover,
+    )
 
     report = {
         "strategy_version": AlphaMiningStrategy.version,
@@ -621,7 +745,353 @@ def run_alpha_mining_benchmark(
         "window_alignment": window_alignment,
         "ms_terminals_enabled": bool(cfg.gp.include_ms_terminals),
         "adversarial_feature_filter": adversarial_feature_filter_report,
+        "concept_drift_filter": concept_drift_filter_report,
         "monitoring": monitoring_report,
         "rule9_gate": gate,
     }
     return report, cv_res.oof_scores
+
+
+def run_rolling_walkforward_benchmark(
+    universe: Mapping[str, pd.DataFrame],
+    config: Optional[AlphaMiningConfig] = None,
+    *,
+    commission_pct: float = 0.0005,
+    slippage_pct: float = 0.0005,
+    intraday_5m_universe: Optional[Mapping[str, pd.DataFrame]] = None,
+    sector_groups: Optional[Mapping[str, str]] = None,
+    n_wf_folds: int = 3,
+    n_ers_draws: int = 50,
+) -> Tuple[Dict[str, Any], pd.DataFrame]:
+    """Multi-fold expanding-train Rolling Walk-Forward OOS benchmark with single ERS & DSR (ML7)."""
+    cfg = config if config is not None else AlphaMiningConfig()
+    ohlcv = ohlcv_dict_from_universe(universe)
+    close = ohlcv["close"]
+    resolved_sector_groups = _resolve_sector_groups(close.columns, cfg, sector_groups)
+    labels = build_forward_labels(
+        close,
+        holding_period=cfg.holding_period,
+        exec_lag=cfg.exec_lag,
+        mode=cfg.label_mode,
+        min_obs=cfg.residual_min_obs,
+        sector_neutral=cfg.sector_neutral,
+        sector_map_path=cfg.sector_map_path,
+        sector_fallback=cfg.sector_fallback,
+        drop_trailing_nan=False,
+    )
+    h = cfg.label_horizon
+    embargo = cfg.cv.embargo_days
+    all_dates = close.index
+    splits = generate_rolling_walkforward_splits(
+        all_dates, n_folds=n_wf_folds, h=h, embargo=embargo
+    )
+    seed_lib = build_seed_library(ohlcv)
+
+    oos_parts: List[pd.DataFrame] = []
+    fold_summaries: List[Dict[str, Any]] = []
+    for f_idx, (tr_dates, te_dates) in enumerate(splits):
+        miner = GPFactorMiner(
+            cfg.gp,
+            sector_groups=resolved_sector_groups,
+        )
+        selected = miner.mine(
+            ohlcv,
+            labels,
+            discovery_dates=tr_dates,
+            seed_library=seed_lib,
+            intraday_5m_universe=intraday_5m_universe,
+            holding_period=cfg.holding_period,
+        )
+        if selected:
+            gp_panels = {
+                f.name: (
+                    miner.evaluate_expression_on_panel(
+                        f.node, ohlcv, sign=f.sign, intraday_5m_universe=intraday_5m_universe
+                    )
+                    if f.node is not None
+                    else f.panel.reindex(index=all_dates, columns=close.columns)
+                )
+                for f in selected
+            }
+        else:
+            gp_panels = dict(seed_lib)
+
+        hold = fit_predict_holdout(
+            gp_panels,
+            labels,
+            train_dates=tr_dates,
+            holdout_dates=te_dates,
+            combiner_config=cfg.combiner,
+            h=h,
+            embargo=embargo,
+            all_dates=all_dates,
+            apply_lowdin=cfg.lowdin_for_combiner,
+        )
+        oos_parts.append(hold.holdout_scores)
+        fold_summaries.append(
+            {
+                "fold_id": f_idx,
+                "n_train_dates": int(len(tr_dates)),
+                "n_test_dates": int(len(te_dates)),
+                "n_factors": len(gp_panels),
+            }
+        )
+
+    stitched_oos = pd.concat(oos_parts, axis=0).sort_index()
+    oos_universe = _slice_universe(universe, stitched_oos.index)
+    strat = AlphaMiningStrategy(
+        score_panel=stitched_oos,
+        top_n=cfg.top_n,
+        rebalance_every=cfg.effective_rebalance_every,
+        exit_rank_n=cfg.exit_rank_n,
+        score_ema_span=cfg.score_ema_span,
+        weighting_mode=cfg.weighting_mode,
+        max_sector_weight=cfg.max_sector_weight,
+        sector_groups=resolved_sector_groups,
+        name="alpha_mining_rolling_wf",
+    )
+    weights = strat.generate_weights(oos_universe)
+    bt = run_allocation_backtest(
+        oos_universe,
+        weights,
+        initial_capital=cfg.initial_capital,
+        commission_pct=commission_pct,
+        slippage_pct=slippage_pct,
+        min_shares=cfg.min_shares,
+        china_trading=cfg.china_trading,
+    )
+    oos_sharpe = float(bt.get("sharpe_ratio", 0.0))
+
+    # Rule 4: single ERS run on the stitched OOS backtest
+    def _ers_score_fn(tmpl: Any, _p: dict) -> dict:
+        rw = tmpl.generate_weights(oos_universe, _p)
+        rbt = run_allocation_backtest(
+            oos_universe,
+            rw,
+            initial_capital=cfg.initial_capital,
+            commission_pct=commission_pct,
+            slippage_pct=slippage_pct,
+            min_shares=cfg.min_shares,
+            china_trading=cfg.china_trading,
+        )
+        return {
+            "sharpe_ratio": float(rbt.get("sharpe_ratio", 0.0)),
+            "total_rebalances": int(rbt.get("total_rebalances", 0)),
+        }
+
+    ers_res = run_ers_validation(
+        {"rebalance_freq_days": cfg.effective_rebalance_every},
+        best_score=oos_sharpe,
+        best_result={"total_rebalances": int(bt.get("total_rebalances", 0))},
+        score_fn=_ers_score_fn,
+        n_random_search=max(10, int(n_ers_draws)),
+        seed=cfg.seed,
+    )
+
+    eq = bt.get("equity_curve")
+    if isinstance(eq, pd.DataFrame) and not eq.empty:
+        eq_series = eq["equity"] if "equity" in eq.columns else eq.iloc[:, 0]
+    elif eq is not None and len(eq) >= 5:
+        eq_series = pd.Series(eq)
+    else:
+        eq_series = None
+
+    if eq_series is not None and len(eq_series) >= 5:
+        eq_rets = eq_series.pct_change().dropna()
+        skew = float(eq_rets.skew()) if len(eq_rets) >= 3 else 0.0
+        kurt = float(eq_rets.kurt()) + 3.0 if len(eq_rets) >= 4 else 3.0
+        dsr = float(
+            deflated_sharpe_ratio(
+                observed_sharpe=oos_sharpe,
+                n_trials=max(1, cfg.gp.population_size),
+                n_obs=len(eq_rets),
+                skewness=skew if np.isfinite(skew) else 0.0,
+                kurtosis=kurt if np.isfinite(kurt) else 3.0,
+            )
+        )
+    else:
+        dsr = 0.0
+
+    ic_sum = _clean_ic_summary(
+        factor_ic_summary(
+            stitched_oos,
+            labels.loc[stitched_oos.index],
+            min_assets=cfg.gp.min_assets,
+        ),
+        holding_period=cfg.holding_period,
+    )
+    report = {
+        "mode": "rolling_walkforward",
+        "strategy_version": AlphaMiningStrategy.version,
+        "n_folds": len(fold_summaries),
+        "folds": fold_summaries,
+        "stitched_oos": {
+            "n_dates": int(len(stitched_oos)),
+            "sharpe_ratio": oos_sharpe,
+            "cagr": float(bt.get("cagr", 0.0)),
+            "max_drawdown": float(bt.get("max_drawdown", 0.0)),
+            "total_turnover": float(bt.get("total_turnover", 0.0)),
+            "total_rebalances": int(bt.get("total_rebalances", 0)),
+            "ic_summary": ic_sum,
+            "dsr": dsr,
+            "ers": ers_res,
+        },
+    }
+    return report, stitched_oos
+
+
+def run_conditional_cjm_benchmark(
+    universe: Mapping[str, pd.DataFrame],
+    config: Optional[AlphaMiningConfig] = None,
+    *,
+    n_states: int = 3,
+    jump_penalty: float = 5.0,
+    n_wf_folds: int = 2,
+    commission_pct: float = 0.0005,
+    slippage_pct: float = 0.0005,
+    sector_groups: Optional[Mapping[str, str]] = None,
+) -> Dict[str, Any]:
+    """3-arm conditional CJM Rolling WF benchmark: static vs hard-regime vs soft-interpolation (ML8)."""
+    cfg = config if config is not None else AlphaMiningConfig.medium_horizon()
+    ohlcv = ohlcv_dict_from_universe(universe)
+    close = ohlcv["close"]
+    resolved_sector_groups = _resolve_sector_groups(close.columns, cfg, sector_groups)
+    labels = build_forward_labels(
+        close,
+        holding_period=cfg.holding_period,
+        exec_lag=cfg.exec_lag,
+        mode=cfg.label_mode,
+        min_obs=cfg.residual_min_obs,
+        sector_neutral=cfg.sector_neutral,
+        sector_map_path=cfg.sector_map_path,
+        sector_fallback=cfg.sector_fallback,
+        drop_trailing_nan=False,
+    )
+    h = cfg.label_horizon
+    embargo = cfg.cv.embargo_days
+    all_dates = close.index
+    splits = generate_rolling_walkforward_splits(
+        all_dates, n_folds=n_wf_folds, h=h, embargo=embargo
+    )
+    seed_lib = build_seed_library(ohlcv)
+
+    arm_parts: Dict[str, List[pd.DataFrame]] = {
+        "static_baseline": [],
+        "hard_regime_slice": [],
+        "cjm_soft_interpolation": [],
+    }
+    episode_results: List[Dict[str, Any]] = []
+
+    for f_idx, (tr_dates, te_dates) in enumerate(splits):
+        # Strictly causal CJM fitted on tr_dates, filtered up to te_dates[-1]
+        sub_close = close.loc[: te_dates[-1]]
+        probs = filter_regime_probs(
+            sub_close, n_states=n_states, jump_penalty=jump_penalty, fit_dates=tr_dates
+        ).loc[all_dates.intersection(pd.Index(sorted(set(tr_dates).union(set(te_dates)))))]
+
+        miner = GPFactorMiner(cfg.gp, sector_groups=resolved_sector_groups)
+
+        def _mine_and_predict(r_weights: Optional[pd.Series]) -> pd.DataFrame:
+            sel = miner.mine(
+                ohlcv,
+                labels,
+                discovery_dates=tr_dates,
+                seed_library=seed_lib,
+                holding_period=cfg.holding_period,
+                regime_weights=r_weights,
+            )
+            panels = (
+                {
+                    f.name: (
+                        miner.evaluate_expression_on_panel(f.node, ohlcv, sign=f.sign)
+                        if f.node is not None
+                        else f.panel.reindex(index=all_dates, columns=close.columns)
+                    )
+                    for f in sel
+                }
+                if sel
+                else dict(seed_lib)
+            )
+            res_h = fit_predict_holdout(
+                panels,
+                labels,
+                train_dates=tr_dates,
+                holdout_dates=te_dates,
+                combiner_config=cfg.combiner,
+                h=h,
+                embargo=embargo,
+                all_dates=all_dates,
+                apply_lowdin=cfg.lowdin_for_combiner,
+            )
+            return _cs_zscore_preserve_nan(res_h.holdout_scores, winsorize_mad=False)
+
+        static_te = _mine_and_predict(None)
+        arm_parts["static_baseline"].append(static_te)
+
+        regime_scores: List[pd.DataFrame] = []
+        for r in range(int(n_states)):
+            rw = probs[f"state_{r}"].loc[probs.index.intersection(tr_dates)]
+            regime_scores.append(_mine_and_predict(rw))
+
+        te_probs = probs.loc[te_dates]
+        hard_te = pd.DataFrame(np.nan, index=te_dates, columns=close.columns, dtype=float)
+        soft_te = pd.DataFrame(0.0, index=te_dates, columns=close.columns, dtype=float)
+        for dt in te_dates:
+            p_row = te_probs.loc[dt].to_numpy(dtype=float)
+            best_r = int(np.argmax(p_row))
+            hard_te.loc[dt] = regime_scores[best_r].loc[dt]
+            for r in range(int(n_states)):
+                soft_te.loc[dt] += float(p_row[r]) * regime_scores[r].loc[dt]
+
+        arm_parts["hard_regime_slice"].append(hard_te)
+        arm_parts["cjm_soft_interpolation"].append(soft_te)
+        episode_results.append(
+            {
+                "fold_id": f_idx,
+                "n_train_dates": int(len(tr_dates)),
+                "n_test_dates": int(len(te_dates)),
+            }
+        )
+
+    arms_out: Dict[str, Any] = {}
+    daily_rets = close.pct_change()
+    for arm_name, parts in arm_parts.items():
+        stitched = pd.concat(parts, axis=0).sort_index()
+        oos_u = _slice_universe(universe, stitched.index)
+        arm_metrics = _evaluate_arm(
+            arm_name,
+            stitched,
+            oos_u,
+            labels.loc[stitched.index],
+            top_n=cfg.top_n,
+            rebalance_every=cfg.effective_rebalance_every,
+            min_assets=cfg.gp.min_assets,
+            commission_pct=commission_pct,
+            slippage_pct=slippage_pct,
+            min_shares=cfg.min_shares,
+            china_trading=cfg.china_trading,
+            initial_capital=cfg.initial_capital,
+            holding_period=cfg.holding_period,
+            exit_rank_n=cfg.exit_rank_n,
+            score_ema_span=cfg.score_ema_span,
+            weighting_mode=cfg.weighting_mode,
+            max_sector_weight=cfg.max_sector_weight,
+            sector_groups=resolved_sector_groups,
+        )
+        crowding = compute_factor_crowding_metrics(
+            stitched, daily_rets.loc[stitched.index]
+        )
+        arm_metrics["crowding"] = {
+            k: v
+            for k, v in crowding.items()
+            if isinstance(v, (int, float, bool, str)) or v is None
+        }
+        arms_out[arm_name] = arm_metrics
+
+    return {
+        "mode": "conditional_cjm",
+        "n_states": int(n_states),
+        "jump_penalty": float(jump_penalty),
+        "episodes": episode_results,
+        "arms": arms_out,
+    }

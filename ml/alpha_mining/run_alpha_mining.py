@@ -40,12 +40,13 @@ from common.universe import add_universe_cli_args, resolve_universe_from_args
 
 bootstrap_project_paths(_REPO_ROOT, __file__)
 
-from amine.benchmark import run_alpha_mining_benchmark
+from amine.benchmark import run_alpha_mining_benchmark, run_rolling_walkforward_benchmark
 from amine.config import (
     AlphaMiningConfig,
     CombinerConfig,
     GPConfig,
     PurgedCVConfig,
+    VALID_COMBINER_TYPES,
     VALID_LABEL_MODES,
     VALID_OBJECTIVES,
 )
@@ -84,6 +85,30 @@ def build_arg_parser() -> argparse.ArgumentParser:
                    help="Cross-sectionally demean labels within sectors via cs_indneutralize")
     p.add_argument("--objective", choices=list(VALID_OBJECTIVES), default="lambdarank",
                    help="LightGBM combiner objective (default: lambdarank)")
+    p.add_argument("--combiner-type", choices=list(VALID_COMBINER_TYPES), default="lgbm",
+                   help="Stage-2 combiner type (default: lgbm)")
+    p.add_argument("--early-stopping-rounds", type=int, default=None,
+                   help="Optional time-isolated LightGBM early stopping rounds (default: None)")
+    p.add_argument("--winsorize-mad", action=argparse.BooleanOptionalAction, default=True,
+                   help="Apply cross-sectional 3*1.4826*MAD winsorization before z-scoring (default: True)")
+    p.add_argument("--min-discovery-t", type=float, default=0.0,
+                   help="Minimum discovery RankIC |t_stat| gate for GP factor selection (default: 0.0)")
+    p.add_argument("--sequential-residual", action="store_true", default=False,
+                   help="Enable sequential marginal-residual GP factor selection (ML6)")
+    p.add_argument("--require-half-sign-consistency", action="store_true", default=False,
+                   help="Require discovery first-half vs second-half RankIC sign consistency (ML6)")
+    p.add_argument("--dimensionless-terminals-only", action="store_true", default=False,
+                   help="Use only dimensionless scale-invariant GP terminals (ML6)")
+    p.add_argument("--china-trading", action="store_true", default=False,
+                   help="Enable China A-share trading rules (T+1, stamp tax, lot rounding, price limits) (ML7)")
+    p.add_argument("--min-shares", type=int, default=1,
+                   help="Minimum share lot size in backtest (default: 1; set 100 for A-share lot rounding)")
+    p.add_argument("--initial-capital", type=float, default=100_000.0,
+                   help="Initial portfolio capital in backtest (default: 100000.0)")
+    p.add_argument("--rolling-wf", action="store_true", default=False,
+                   help="Run multi-fold Rolling Walk-Forward OOS benchmark with single ERS & DSR (ML7)")
+    p.add_argument("--filter-concept-drift", action="store_true", default=False,
+                   help="Drop GP factors whose RankIC sign flips between discovery and combiner before Stage-2 fitting")
     p.add_argument("--gp-population", type=int, default=None,
                    help="GP population size (default: 200, or 30 with --small-data)")
     p.add_argument("--gp-generations", type=int, default=None,
@@ -93,7 +118,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--n-splits", type=int, default=None,
                    help="Number of Purged WF CV splits (default: 5, or 3 with --small-data)")
     p.add_argument("--top-n", type=int, default=5,
-                   help="Top-N assets held equal-weight in backtest book (default: 5)")
+                   help="Top-N assets held in backtest book (default: 5)")
+    p.add_argument("--rebalance-every", type=int, default=None,
+                   help="Rebalance cadence in trading bars (default: holding_period)")
+    p.add_argument("--exit-rank-n", type=int, default=None,
+                   help="Rank hysteresis exit threshold >= top_n (default: None, disabled)")
+    p.add_argument("--score-ema-span", type=int, default=None,
+                   help="Optional causal EMA span on score panel (default: None, disabled)")
+    p.add_argument("--weighting-mode", choices=["equal", "inv_vol"], default="equal",
+                   help="Portfolio weighting mode across selected top-N assets (default: equal)")
+    p.add_argument("--max-sector-weight", type=float, default=None,
+                   help="Optional single-sector weight cap in (0, 1] (default: None)")
+    p.add_argument("--cache-read-only", action=argparse.BooleanOptionalAction, default=True,
+                   help="Open DuckDB cache in read-only mode so production DB is never written (default: True)")
     p.add_argument("--lowdin-combiner", action="store_true",
                    help="Enable signed Löwdin orthogonalization before LightGBM combiner")
     p.add_argument("--include-ms-terminals", action=argparse.BooleanOptionalAction, default=False,
@@ -133,6 +170,10 @@ def build_config_from_args(args: argparse.Namespace) -> AlphaMiningConfig:
         top_k=args.top_k_factors if args.top_k_factors is not None else base.gp.top_k,
         include_ms_terminals=include_ms,
         ms_lookback=int(getattr(args, "ms_lookback", base.gp.ms_lookback)),
+        min_discovery_t=float(getattr(args, "min_discovery_t", base.gp.min_discovery_t)),
+        sequential_residual=bool(getattr(args, "sequential_residual", False)),
+        require_half_sign_consistency=bool(getattr(args, "require_half_sign_consistency", False)),
+        dimensionless_terminals_only=bool(getattr(args, "dimensionless_terminals_only", False)),
         seed=args.seed,
     )
     cv_cfg = PurgedCVConfig(
@@ -153,6 +194,9 @@ def build_config_from_args(args: argparse.Namespace) -> AlphaMiningConfig:
         long_leg_weight_multiplier=float(
             getattr(args, "long_leg_weight_multiplier", base.combiner.long_leg_weight_multiplier)
         ),
+        combiner_type=str(getattr(args, "combiner_type", base.combiner.combiner_type)),
+        winsorize_mad=bool(getattr(args, "winsorize_mad", base.combiner.winsorize_mad)),
+        early_stopping_rounds=getattr(args, "early_stopping_rounds", base.combiner.early_stopping_rounds),
         seed=args.seed,
     )
     return AlphaMiningConfig(
@@ -164,7 +208,17 @@ def build_config_from_args(args: argparse.Namespace) -> AlphaMiningConfig:
         lowdin_for_gp_library=base.lowdin_for_gp_library,
         lowdin_for_combiner=bool(args.lowdin_combiner),
         filter_adversarial_drift=bool(getattr(args, "filter_adversarial_drift", False)),
+        filter_concept_drift=bool(getattr(args, "filter_concept_drift", False)),
         top_n=args.top_n,
+        rebalance_every=getattr(args, "rebalance_every", None),
+        exit_rank_n=getattr(args, "exit_rank_n", None),
+        score_ema_span=getattr(args, "score_ema_span", None),
+        weighting_mode=getattr(args, "weighting_mode", "equal"),
+        max_sector_weight=getattr(args, "max_sector_weight", None),
+        china_trading=bool(getattr(args, "china_trading", False)),
+        min_shares=int(getattr(args, "min_shares", 1)),
+        initial_capital=float(getattr(args, "initial_capital", 100_000.0)),
+        rolling_wf=bool(getattr(args, "rolling_wf", False)),
         seed=args.seed,
         gp=gp_cfg,
         cv=cv_cfg,
@@ -181,6 +235,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.data_provider == "synthetic":
         data_kwargs["seed"] = args.seed
 
+    cache_ro = bool(getattr(args, "cache_read_only", True))
     price_universe = load_universe_with_banner(
         universe_symbols,
         args.start,
@@ -188,6 +243,7 @@ def main(argv: list[str] | None = None) -> int:
         args.interval,
         use_cache=not args.no_cache,
         cache_dir=DATA_DIR,
+        cache_read_only=cache_ro,
         data_kwargs=data_kwargs,
         require_nonempty=True,
         loading_msg=(
@@ -196,7 +252,41 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
 
-    report, oof_scores = run_alpha_mining_benchmark(price_universe, cfg)
+    intraday_5m_universe = None
+    if cfg.gp.include_ms_terminals and args.data_provider != "synthetic":
+        try:
+            intraday_5m_universe = load_universe_with_banner(
+                universe_symbols,
+                args.start,
+                args.end,
+                "5m",
+                use_cache=not args.no_cache,
+                cache_dir=DATA_DIR,
+                cache_read_only=cache_ro,
+                data_kwargs=data_kwargs,
+                require_nonempty=False,
+                loading_msg=(
+                    f"Loading 5m intraday bars for {len(universe_symbols)} symbols "
+                    f"(cache_read_only={cache_ro}) ..."
+                ),
+            )
+            if not intraday_5m_universe:
+                intraday_5m_universe = None
+        except Exception:
+            intraday_5m_universe = None
+
+    if cfg.rolling_wf:
+        report, oof_scores = run_rolling_walkforward_benchmark(
+            price_universe,
+            cfg,
+            intraday_5m_universe=intraday_5m_universe,
+        )
+    else:
+        report, oof_scores = run_alpha_mining_benchmark(
+            price_universe,
+            cfg,
+            intraday_5m_universe=intraday_5m_universe,
+        )
     report["run_context"] = {
         "data_provider": args.data_provider,
         "start": args.start,

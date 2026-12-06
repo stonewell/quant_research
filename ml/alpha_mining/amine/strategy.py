@@ -26,7 +26,7 @@ Warmup Semantics (deliberately asymmetric -- do not "fix"):
 
 from __future__ import annotations
 
-from typing import Dict, Optional
+from typing import Dict, Mapping, Optional
 
 import numpy as np
 import pandas as pd
@@ -37,7 +37,7 @@ from common.allocation_templates import AllocationTemplate, _get_master_index
 class AlphaMiningStrategy(AllocationTemplate):
     """Equal-weight top-N cross-sectional allocation driven by a precomputed ML1 score panel."""
 
-    version: str = "1.1.0"
+    version: str = "1.2.0"
 
     def __init__(
         self,
@@ -45,6 +45,11 @@ class AlphaMiningStrategy(AllocationTemplate):
         *,
         top_n: int = 5,
         rebalance_every: int = 5,
+        exit_rank_n: Optional[int] = None,
+        score_ema_span: Optional[int] = None,
+        weighting_mode: str = "equal",
+        max_sector_weight: Optional[float] = None,
+        sector_groups: Optional[Mapping[str, str]] = None,
         warmup: int = 0,
         name: str = "alpha_mining",
     ) -> None:
@@ -52,12 +57,33 @@ class AlphaMiningStrategy(AllocationTemplate):
             raise ValueError(f"top_n must be >= 1, got {top_n}")
         if int(rebalance_every) < 1:
             raise ValueError(f"rebalance_every must be >= 1, got {rebalance_every}")
+        if exit_rank_n is not None and int(exit_rank_n) < int(top_n):
+            raise ValueError(
+                f"exit_rank_n ({exit_rank_n}) must be >= top_n ({top_n})"
+            )
+        if score_ema_span is not None and int(score_ema_span) < 1:
+            raise ValueError(f"score_ema_span must be >= 1, got {score_ema_span}")
+        if weighting_mode not in ("equal", "inv_vol"):
+            raise ValueError(
+                f"weighting_mode must be 'equal' or 'inv_vol', got {weighting_mode!r}"
+            )
+        if max_sector_weight is not None and not (0.0 < float(max_sector_weight) <= 1.0):
+            raise ValueError(
+                f"max_sector_weight must be in (0, 1], got {max_sector_weight}"
+            )
         if int(warmup) < 0:
             raise ValueError(f"warmup must be >= 0, got {warmup}")
 
         self.score_panel = score_panel
         self.top_n = int(top_n)
         self.rebalance_every = int(rebalance_every)
+        self.exit_rank_n = int(exit_rank_n) if exit_rank_n is not None else None
+        self.score_ema_span = int(score_ema_span) if score_ema_span is not None else None
+        self.weighting_mode = str(weighting_mode)
+        self.max_sector_weight = (
+            float(max_sector_weight) if max_sector_weight is not None else None
+        )
+        self.sector_groups = dict(sector_groups) if sector_groups is not None else None
         self._warmup_bars = int(warmup)
         super().__init__(
             name=name,
@@ -105,10 +131,33 @@ class AlphaMiningStrategy(AllocationTemplate):
         rebalance_every = int(
             p.get("rebalance_every", p.get("holding_period", self.rebalance_every))
         )
+        exit_rank_n_raw = p.get("exit_rank_n", self.exit_rank_n)
+        exit_rank_n = int(exit_rank_n_raw) if exit_rank_n_raw is not None else None
+        score_ema_span_raw = p.get("score_ema_span", self.score_ema_span)
+        score_ema_span = int(score_ema_span_raw) if score_ema_span_raw is not None else None
+        weighting_mode = str(p.get("weighting_mode", self.weighting_mode))
+        max_sector_weight_raw = p.get("max_sector_weight", self.max_sector_weight)
+        max_sector_weight = (
+            float(max_sector_weight_raw) if max_sector_weight_raw is not None else None
+        )
+        sector_groups = p.get("sector_groups", self.sector_groups)
+
         if top_n < 1:
             raise ValueError(f"top_n must be >= 1, got {top_n}")
         if rebalance_every < 1:
             raise ValueError(f"rebalance_every must be >= 1, got {rebalance_every}")
+        if exit_rank_n is not None and exit_rank_n < top_n:
+            raise ValueError(f"exit_rank_n ({exit_rank_n}) must be >= top_n ({top_n})")
+        if score_ema_span is not None and score_ema_span < 1:
+            raise ValueError(f"score_ema_span must be >= 1, got {score_ema_span}")
+        if weighting_mode not in ("equal", "inv_vol"):
+            raise ValueError(
+                f"weighting_mode must be 'equal' or 'inv_vol', got {weighting_mode!r}"
+            )
+        if max_sector_weight is not None and not (0.0 < max_sector_weight <= 1.0):
+            raise ValueError(
+                f"max_sector_weight must be in (0, 1], got {max_sector_weight}"
+            )
 
         symbols = list(universe.keys())
         if not symbols:
@@ -122,7 +171,17 @@ class AlphaMiningStrategy(AllocationTemplate):
         if score_panel is None or score_panel.empty:
             return weights
 
-        aligned_scores = score_panel.reindex(index=master_index, columns=symbols)
+        raw_aligned = score_panel.reindex(index=master_index, columns=symbols)
+        if score_ema_span is not None and score_ema_span > 1:
+            # Causal EMA: only uses scores <= t, and preserves NaNs where no score exists on day t.
+            aligned_scores = (
+                raw_aligned.ewm(span=score_ema_span, adjust=False, min_periods=1)
+                .mean()
+                .where(raw_aligned.notna())
+            )
+        else:
+            aligned_scores = raw_aligned
+
         closes = pd.DataFrame(
             {
                 sym: universe[sym]["Close"].reindex(master_index)
@@ -134,6 +193,7 @@ class AlphaMiningStrategy(AllocationTemplate):
 
         score_arr = aligned_scores.to_numpy(dtype=float)
         close_arr = closes.to_numpy(dtype=float)
+        daily_rets = closes.pct_change().to_numpy(dtype=float) if weighting_mode == "inv_vol" else None
         tradable_scored = np.isfinite(score_arr) & np.isfinite(close_arr) & (close_arr > 0.0)
 
         # Start rebalancing on the first bar that has at least one tradable scored asset.
@@ -146,6 +206,7 @@ class AlphaMiningStrategy(AllocationTemplate):
             return weights
 
         first_pos = int(valid_bar_positions[0])
+        held_cols: set[int] = set()
         for pos in range(first_pos, len(master_index), rebalance_every):
             valid_cols = np.flatnonzero(tradable_scored[pos])
             if len(valid_cols) == 0:
@@ -159,10 +220,90 @@ class AlphaMiningStrategy(AllocationTemplate):
                 valid_cols,
                 key=lambda c: (-float(score_arr[pos, c]), str(symbols[c])),
             )
-            chosen = ranked[: min(top_n, len(ranked))]
-            alloc = 1.0 / float(len(chosen))
-            for c in chosen:
-                row_w[c] = alloc
+            if exit_rank_n is not None and held_cols:
+                rank_of = {c: idx + 1 for idx, c in enumerate(ranked)}
+                incumbents = [
+                    c for c in ranked if c in held_cols and rank_of[c] <= exit_rank_n
+                ]
+                chosen = incumbents[:top_n]
+                if len(chosen) < top_n:
+                    chosen_set = set(chosen)
+                    for c in ranked:
+                        if c not in chosen_set:
+                            chosen.append(c)
+                            chosen_set.add(c)
+                            if len(chosen) >= top_n:
+                                break
+            else:
+                chosen = ranked[: min(top_n, len(ranked))]
+
+            held_cols = set(chosen)
+
+            if weighting_mode == "inv_vol" and daily_rets is not None:
+                raw_inv_vols: Dict[int, float] = {}
+                start_idx = max(1, pos - 19)
+                for c in chosen:
+                    window = daily_rets[start_idx : pos + 1, c]
+                    finite = window[np.isfinite(window)]
+                    if len(finite) >= 2:
+                        vol = float(np.std(finite, ddof=1))
+                        if vol > 1e-12:
+                            raw_inv_vols[c] = 1.0 / vol
+                fallback_iv = (
+                    float(np.median(list(raw_inv_vols.values())))
+                    if raw_inv_vols
+                    else 1.0
+                )
+                iv_vals = {c: raw_inv_vols.get(c, fallback_iv) for c in chosen}
+                iv_sum = float(sum(iv_vals.values()))
+                if iv_sum > 0.0:
+                    for c in chosen:
+                        row_w[c] = iv_vals[c] / iv_sum
+                else:
+                    alloc = 1.0 / float(len(chosen))
+                    for c in chosen:
+                        row_w[c] = alloc
+            else:
+                alloc = 1.0 / float(len(chosen))
+                for c in chosen:
+                    row_w[c] = alloc
+
+            if max_sector_weight is not None and len(chosen) > 0:
+                sec_map = {
+                    c: (
+                        str(sector_groups.get(symbols[c], symbols[c]))
+                        if sector_groups is not None
+                        else str(symbols[c])
+                    )
+                    for c in chosen
+                }
+                capped_secs: set[str] = set()
+                for _ in range(len(chosen) + 1):
+                    sec_totals: Dict[str, float] = {}
+                    for c in chosen:
+                        sec_totals[sec_map[c]] = sec_totals.get(sec_map[c], 0.0) + float(row_w[c])
+                    over = [
+                        s for s, tot in sec_totals.items()
+                        if tot > max_sector_weight + 1e-12 and s not in capped_secs
+                    ]
+                    if not over:
+                        break
+                    excess = 0.0
+                    for s in over:
+                        tot = sec_totals[s]
+                        scale = max_sector_weight / tot
+                        for c in chosen:
+                            if sec_map[c] == s:
+                                row_w[c] *= scale
+                        excess += tot - max_sector_weight
+                        capped_secs.add(s)
+                    uncapped_cols = [c for c in chosen if sec_map[c] not in capped_secs]
+                    uncapped_sum = float(sum(row_w[c] for c in uncapped_cols))
+                    if uncapped_cols and uncapped_sum > 0.0 and excess > 0.0:
+                        for c in uncapped_cols:
+                            row_w[c] += excess * (row_w[c] / uncapped_sum)
+                    else:
+                        break
 
             weights.iloc[pos] = row_w
 
@@ -174,11 +315,23 @@ class AlphaMiningStrategy(AllocationTemplate):
         rebalance_every = int(
             p.get("rebalance_every", p.get("holding_period", self.rebalance_every))
         )
+        weighting_mode = str(p.get("weighting_mode", self.weighting_mode))
+        exit_rank_n = p.get("exit_rank_n", self.exit_rank_n)
+        score_ema_span = p.get("score_ema_span", self.score_ema_span)
+        max_sector_weight = p.get("max_sector_weight", self.max_sector_weight)
+        extras = []
+        if exit_rank_n is not None:
+            extras.append(f"exit_rank_n={exit_rank_n}")
+        if score_ema_span is not None:
+            extras.append(f"score_ema_span={score_ema_span}")
+        if max_sector_weight is not None:
+            extras.append(f"max_sector_weight={max_sector_weight}")
+        extra_str = f" ({', '.join(extras)})" if extras else ""
         return (
             f"AlphaMiningStrategy v{self.version}: consumes a precomputed ML1 "
             f"(GP + LightGBM) cross-sectional score panel without in-backtest training. "
-            f"Every {rebalance_every} trading bars, allocates equal weight (1/M, sum <= 1.0) "
-            f"to the top {top_n} highest-scoring tradable symbols, writes explicit 0.0 for "
+            f"Every {rebalance_every} trading bars, allocates {weighting_mode} weight (sum <= 1.0) "
+            f"to the top {top_n} highest-scoring tradable symbols{extra_str}, writes explicit 0.0 for "
             f"all excluded symbols, and leaves non-rebalance rows NaN (strict sparse weights)."
         )
 

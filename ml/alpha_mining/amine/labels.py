@@ -42,6 +42,7 @@ VALID_LABEL_MODES = (
     "market_residual",
     "specific_residual",
     "cross_sectional_rank",
+    "vol_normalized_sector_excess",
 )
 
 
@@ -134,6 +135,22 @@ def build_forward_labels(
         entry = close_f.shift(-lag) if lag > 0 else close_f
         exit_px = close_f.shift(-h)
         labels = exit_px / entry.where(entry != 0.0) - 1.0
+    elif mode == "vol_normalized_sector_excess":
+        entry = close_f.shift(-lag) if lag > 0 else close_f
+        exit_px = close_f.shift(-h)
+        raw_fwd = exit_px / entry.where(entry != 0.0) - 1.0
+        resolved_map = sector_map if sector_map is not None else load_sector_map(sector_map_path)
+        if sector_fallback is None:
+            groups = {str(s): str(resolved_map[s]) for s in raw_fwd.columns if s in resolved_map}
+        else:
+            groups = {
+                str(s): resolve_sector(str(s), resolved_map, fallback=sector_fallback)
+                for s in raw_fwd.columns
+            }
+        excess = cs_indneutralize(raw_fwd, groups)
+        # Strictly causal trailing 20d realized volatility <= t
+        trailing_vol = close_f.pct_change().rolling(20, min_periods=5).std(ddof=1).clip(lower=1e-6)
+        labels = excess / trailing_vol
     else:
         daily_ret = close_f.pct_change()
         if mode == "market_residual":

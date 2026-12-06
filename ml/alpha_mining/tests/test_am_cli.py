@@ -86,7 +86,7 @@ def test_cli_end_to_end_synthetic_writes_report_and_oof(tmp_path):
     with open(report_path, "r", encoding="utf-8") as fh:
         report = json.load(fh)
 
-    assert report["strategy_version"] == "1.1.0"
+    assert report["strategy_version"] == "1.2.0"
     assert set(report["holdout_arms"].keys()) == {
         "lgbm_top_n",
         "equal_weight_universe",
@@ -265,10 +265,14 @@ def test_rule9_gate_ignores_equal_weight_arm_ic_summary():
             **eq_bt,
         },
     }
-    gate_null = evaluate_rule9_gate(arms_null, mon_clean)
-    gate_degenerate = evaluate_rule9_gate(arms_degenerate, mon_clean)
+    gate_null = evaluate_rule9_gate(arms_null, mon_clean, require_beat_ew=False)
+    gate_degenerate = evaluate_rule9_gate(arms_degenerate, mon_clean, require_beat_ew=False)
     assert gate_null == gate_degenerate
     assert gate_null["passed"] is True
+    assert gate_null["checks"]["beats_ew_universe_sharpe"] is False
+    # With require_beat_ew=True (default), failing beats_ew_universe_sharpe fails the gate
+    gate_strict = evaluate_rule9_gate(arms_null, mon_clean, require_beat_ew=True)
+    assert gate_strict["passed"] is False
 
 
 def test_w21_ms8_cli_flags_and_leak_free_adversarial_drift_filter():
@@ -328,3 +332,129 @@ def test_w21_ms8_cli_flags_and_leak_free_adversarial_drift_filter():
     assert set(report["stage2_combiner_oof"]["feature_names"]).issubset(
         set(aff["surviving_features"])
     )
+
+
+def test_ml2_ml3_cli_flags_and_defaults():
+    """Verify ML2 portfolio-construction flags and ML3 --cache-read-only default True."""
+    parser = run_alpha_mining.build_arg_parser()
+    defaults = parser.parse_args([])
+    assert defaults.cache_read_only is True
+    assert defaults.rebalance_every is None
+    assert defaults.exit_rank_n is None
+    assert defaults.score_ema_span is None
+    assert defaults.weighting_mode == "equal"
+    assert defaults.max_sector_weight is None
+
+    args = parser.parse_args([
+        "--holding-period", "10",
+        "--top-n", "15",
+        "--rebalance-every", "20",
+        "--exit-rank-n", "25",
+        "--score-ema-span", "5",
+        "--weighting-mode", "inv_vol",
+        "--max-sector-weight", "0.35",
+        "--no-cache-read-only",
+    ])
+    assert args.cache_read_only is False
+    cfg = run_alpha_mining.build_config_from_args(args)
+    assert cfg.holding_period == 10
+    assert cfg.top_n == 15
+    assert cfg.rebalance_every == 20
+    assert cfg.effective_rebalance_every == 20
+    assert cfg.exit_rank_n == 25
+    assert cfg.score_ema_span == 5
+    assert cfg.weighting_mode == "inv_vol"
+    assert cfg.max_sector_weight == 0.35
+
+
+def test_ml4_ml5_cli_flags_and_sector_wiring():
+    parser = run_alpha_mining.build_arg_parser()
+    args = parser.parse_args([
+        "--combiner-type", "ridge_ewm",
+        "--early-stopping-rounds", "25",
+        "--min-discovery-t", "2.0",
+        "--no-winsorize-mad",
+        "--filter-concept-drift",
+        "--objective", "huber",
+    ])
+    cfg = run_alpha_mining.build_config_from_args(args)
+    assert cfg.combiner.combiner_type == "ridge_ewm"
+    assert cfg.combiner.early_stopping_rounds == 25
+    assert cfg.combiner.winsorize_mad is False
+    assert cfg.combiner.objective == "huber"
+    assert cfg.gp.min_discovery_t == 2.0
+    assert cfg.filter_concept_drift is True
+
+    # End-to-end benchmark with sector_groups + filter_concept_drift + rolling_ic_ir
+    rng = np.random.default_rng(204)
+    dates = pd.bdate_range("2021-01-04", periods=220)
+    universe = {}
+    sector_groups = {}
+    for i in range(8):
+        rets = rng.normal(0.0004, 0.015, size=220)
+        closes = 100.0 * np.exp(np.cumsum(rets))
+        df = make_ohlcv_from_closes(closes)
+        df.index = dates
+        sym = f"S{i}"
+        universe[sym] = df
+        sector_groups[sym] = "SecA" if i < 4 else "SecB"
+
+    cfg_b = AlphaMiningConfig.small_data(seed=204)
+    cfg_b.combiner.combiner_type = "rolling_ic_ir"
+    cfg_b.filter_concept_drift = True
+    report, _ = run_alpha_mining_benchmark(universe, cfg_b, sector_groups=sector_groups)
+    assert "concept_drift" in report["monitoring"]
+    assert report["concept_drift_filter"]["enabled"] is True
+    assert "beats_ew_universe_sharpe" in report["rule9_gate"]["checks"]
+    assert "annual_turnover_le_24x" in report["rule9_gate"]["checks"]
+
+
+def test_ml6_ml7_cli_flags_china_trading_and_rolling_wf_benchmark():
+    from amine.benchmark import run_rolling_walkforward_benchmark
+
+    parser = run_alpha_mining.build_arg_parser()
+    args = parser.parse_args([
+        "--sequential-residual",
+        "--require-half-sign-consistency",
+        "--dimensionless-terminals-only",
+        "--china-trading",
+        "--min-shares", "100",
+        "--initial-capital", "200000",
+        "--rolling-wf",
+    ])
+    cfg = run_alpha_mining.build_config_from_args(args)
+    assert cfg.gp.sequential_residual is True
+    assert cfg.gp.require_half_sign_consistency is True
+    assert cfg.gp.dimensionless_terminals_only is True
+    assert cfg.china_trading is True
+    assert cfg.min_shares == 100
+    assert cfg.initial_capital == 200_000.0
+    assert cfg.rolling_wf is True
+
+    rng = np.random.default_rng(305)
+    dates = pd.bdate_range("2021-01-04", periods=220)
+    universe = {}
+    for i in range(8):
+        rets = rng.normal(0.0005, 0.015, size=220)
+        closes = 20.0 * np.exp(np.cumsum(rets))
+        df = make_ohlcv_from_closes(closes)
+        df.index = dates
+        universe[f"60000{i}.SS"] = df
+
+    cfg_wf = AlphaMiningConfig.small_data(seed=305)
+    cfg_wf.china_trading = True
+    cfg_wf.min_shares = 100
+    cfg_wf.initial_capital = 200_000.0
+    cfg_wf.gp.dimensionless_terminals_only = True
+    cfg_wf.gp.sequential_residual = True
+    wf_report, stitched_oos = run_rolling_walkforward_benchmark(
+        universe, cfg_wf, n_wf_folds=2, n_ers_draws=12
+    )
+    assert wf_report["mode"] == "rolling_walkforward"
+    assert wf_report["n_folds"] == 2
+    assert not stitched_oos.empty
+    oos = wf_report["stitched_oos"]
+    assert "t_stat_hac" in oos["ic_summary"]
+    assert 0.0 <= oos["dsr"] <= 1.0
+    assert "ers_percentile" in oos["ers"]
+    assert "ers_passed" in oos["ers"]

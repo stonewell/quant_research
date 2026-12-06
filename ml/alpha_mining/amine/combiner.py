@@ -56,8 +56,12 @@ class HoldoutResult:
     booster: Optional[lgb.Booster] = field(default=None, repr=False)
 
 
-def _cs_zscore_preserve_nan(df: pd.DataFrame) -> pd.DataFrame:
-    """Cross-sectional z-score per date preserving ``NaN`` cells."""
+def _cs_zscore_preserve_nan(
+    df: pd.DataFrame,
+    *,
+    winsorize_mad: bool = True,
+) -> pd.DataFrame:
+    """Cross-sectional z-score per date with optional MAD winsorization, preserving ``NaN`` cells."""
     arr = df.to_numpy(dtype=float)
     finite = np.isfinite(arr)
     out = np.full_like(arr, np.nan)
@@ -66,10 +70,16 @@ def _cs_zscore_preserve_nan(df: pd.DataFrame) -> pd.DataFrame:
         n = int(mask.sum())
         if n == 0:
             continue
-        vals = arr[t, mask]
+        vals = arr[t, mask].copy()
         if n == 1:
             out[t, mask] = 0.0
             continue
+        if winsorize_mad and n >= 3:
+            med = float(np.median(vals))
+            mad = float(np.median(np.abs(vals - med)))
+            if np.isfinite(mad) and mad > 1e-12:
+                limit = 3.0 * 1.4826 * mad
+                vals = np.clip(vals, med - limit, med + limit)
         sd = float(np.std(vals, ddof=1))
         if not np.isfinite(sd) or sd <= 1e-12:
             out[t, mask] = 0.0
@@ -82,6 +92,7 @@ def _prepare_feature_panels(
     factors: Mapping[str, pd.DataFrame],
     *,
     apply_lowdin: bool = False,
+    winsorize_mad: bool = True,
 ) -> Tuple[Dict[str, pd.DataFrame], pd.Index, pd.Index]:
     """Align, cross-sectionally z-score, and optionally Löwdin-orthogonalize factors."""
     if not factors:
@@ -98,11 +109,14 @@ def _prepare_feature_panels(
     common_cols = pd.Index(sorted(common_cols, key=str))
 
     z_panels = {
-        name: _cs_zscore_preserve_nan(factors[name].loc[common_idx, common_cols])
+        name: _cs_zscore_preserve_nan(
+            factors[name].loc[common_idx, common_cols],
+            winsorize_mad=winsorize_mad,
+        )
         for name in names
     }
     if apply_lowdin and len(names) >= 2:
-        z_panels, _ = lowdin_orthogonalize_panel(z_panels)
+        z_panels, _ = lowdin_orthogonalize_panel(z_panels, winsorize_mad=winsorize_mad)
 
     return z_panels, common_idx, common_cols
 
@@ -173,16 +187,17 @@ def prepare_long_dataset(
     require_label: bool = True,
     asymmetric_long_only: bool = False,
     long_leg_weight_multiplier: float = 2.0,
+    winsorize_mad: bool = True,
 ) -> Tuple[pd.DataFrame, List[str]]:
     """Build a ``(date, symbol)``-sorted long-format table for LightGBM.
 
     Returns ``(long_df, feature_names)`` where ``long_df`` has columns
     ``["date", "symbol", *feature_names]`` plus ``["raw_label", "target"]``
     when ``labels`` is provided (and ``"sample_weight"`` when
-    ``asymmetric_long_only=True`` and ``require_label=True``).
+    ``asymmetric_long_only=True``, ``objective != "lambdarank"``, and ``require_label=True``).
     """
     z_panels, common_idx, common_cols = _prepare_feature_panels(
-        factors, apply_lowdin=apply_lowdin
+        factors, apply_lowdin=apply_lowdin, winsorize_mad=winsorize_mad
     )
     if labels is not None:
         common_idx = pd.Index(np.sort(common_idx.intersection(labels.index)))
@@ -199,7 +214,7 @@ def prepare_long_dataset(
         cols = ["date", "symbol"] + feature_names
         if labels is not None:
             cols += ["raw_label", "target"]
-            if require_label and asymmetric_long_only:
+            if require_label and asymmetric_long_only and objective != "lambdarank":
                 cols.append("sample_weight")
         return pd.DataFrame(columns=cols), feature_names
 
@@ -228,7 +243,7 @@ def prepare_long_dataset(
                 objective=objective,
                 n_relevance_bins=n_relevance_bins,
             )
-            if asymmetric_long_only:
+            if asymmetric_long_only and objective != "lambdarank":
                 long_df["sample_weight"] = _compute_asymmetric_long_weights(
                     long_df["raw_label"],
                     long_df["date"],
@@ -236,7 +251,7 @@ def prepare_long_dataset(
                 )
         else:
             long_df["target"] = np.empty(0, dtype=float)
-            if asymmetric_long_only:
+            if asymmetric_long_only and objective != "lambdarank":
                 long_df["sample_weight"] = np.empty(0, dtype=float)
     elif labels is not None:
         long_df["target"] = np.nan
@@ -285,6 +300,169 @@ def _extract_gain_importance(
     return {name: float(val) for name, val in zip(feature_names, gains)}
 
 
+def _train_lgbm_booster(
+    train_df: pd.DataFrame,
+    feature_names: List[str],
+    comb_cfg: CombinerConfig,
+    *,
+    h: int,
+) -> lgb.Booster:
+    """Train native LightGBM with optional purged validation split for early stopping."""
+    lgb_params = comb_cfg.to_lgb_params()
+    if comb_cfg.early_stopping_rounds is not None:
+        u_dates = np.sort(train_df["date"].unique())
+        if len(u_dates) >= max(6, int(h) + 6):
+            n_val = max(3, int(round(len(u_dates) * 0.15)))
+            sub_end = len(u_dates) - n_val - max(1, int(h))
+            if sub_end >= 5:
+                sub_dates = set(u_dates[:sub_end])
+                val_dates = set(u_dates[-n_val:])
+                sub_df = train_df[train_df["date"].isin(sub_dates)]
+                val_df = train_df[train_df["date"].isin(val_dates)]
+                if not sub_df.empty and not val_df.empty:
+                    sub_ds = _make_lgb_dataset(sub_df, feature_names, objective=comb_cfg.objective)
+                    val_ds = _make_lgb_dataset(val_df, feature_names, objective=comb_cfg.objective)
+                    return lgb.train(
+                        lgb_params,
+                        sub_ds,
+                        num_boost_round=comb_cfg.num_boost_round,
+                        valid_sets=[val_ds],
+                        callbacks=[
+                            lgb.early_stopping(
+                                int(comb_cfg.early_stopping_rounds), verbose=False
+                            )
+                        ],
+                    )
+    train_ds = _make_lgb_dataset(train_df, feature_names, objective=comb_cfg.objective)
+    return lgb.train(
+        lgb_params,
+        train_ds,
+        num_boost_round=comb_cfg.num_boost_round,
+    )
+
+
+def _predict_causal_linear_scores(
+    z_panels: Mapping[str, pd.DataFrame],
+    labels: pd.DataFrame,
+    target_dates: pd.Index,
+    *,
+    combiner_type: str,
+    h: int,
+    rolling_window: int = 60,
+    ridge_alpha: float = 10.0,
+    ridge_halflife: int = 20,
+) -> Tuple[pd.DataFrame, Dict[str, float]]:
+    """Strictly causal linear combiner (``rolling_ic_ir`` or ``ridge_ewm``).
+
+    Only realized labels at date indices ``<= t_pos - h`` are ever read when
+    forming weights for date ``t_pos``, guaranteeing zero look-ahead leakage.
+    """
+    from scipy.stats import spearmanr
+
+    feature_names = list(z_panels.keys())
+    k_feats = len(feature_names)
+    first_df = z_panels[feature_names[0]]
+    all_dates = first_df.index
+    cols = first_df.columns
+    n_dates = len(all_dates)
+    n_syms = len(cols)
+
+    x_cube = np.stack(
+        [z_panels[f].reindex(index=all_dates, columns=cols).to_numpy(dtype=float) for f in feature_names],
+        axis=-1,
+    )
+    y_mat = labels.reindex(index=all_dates, columns=cols).to_numpy(dtype=float)
+    z_y_mat = _cs_zscore_preserve_nan(
+        pd.DataFrame(y_mat, index=all_dates, columns=cols), winsorize_mad=False
+    ).to_numpy(dtype=float)
+
+    daily_ic = np.full((n_dates, k_feats), np.nan, dtype=float)
+    if combiner_type == "rolling_ic_ir":
+        for s in range(n_dates):
+            ys = y_mat[s]
+            y_fin = np.isfinite(ys)
+            if int(y_fin.sum()) < 3:
+                continue
+            for j in range(k_feats):
+                xs = x_cube[s, :, j]
+                m = y_fin & np.isfinite(xs)
+                if int(m.sum()) < 3:
+                    continue
+                if np.std(xs[m]) <= 1e-12 or np.std(ys[m]) <= 1e-12:
+                    continue
+                r_val, _ = spearmanr(xs[m], ys[m])
+                if np.isfinite(r_val):
+                    daily_ic[s, j] = float(r_val)
+
+    target_set = set(target_dates)
+    out_scores = pd.DataFrame(np.nan, index=target_dates, columns=cols, dtype=float)
+    last_weights = np.full(k_feats, 1.0 / float(max(k_feats, 1)), dtype=float)
+    decay = np.log(2.0) / float(max(1, ridge_halflife))
+
+    for t_pos, dt in enumerate(all_dates):
+        if dt not in target_set:
+            continue
+        max_hist_pos = t_pos - max(1, int(h))
+        w_vec = np.full(k_feats, 1.0 / float(max(k_feats, 1)), dtype=float)
+
+        if max_hist_pos >= 2:
+            if combiner_type == "rolling_ic_ir":
+                start_pos = max(0, max_hist_pos - int(rolling_window) + 1)
+                ic_win = daily_ic[start_pos : max_hist_pos + 1]
+                ic_ir = np.zeros(k_feats, dtype=float)
+                for j in range(k_feats):
+                    col_ic = ic_win[:, j]
+                    fin_ic = col_ic[np.isfinite(col_ic)]
+                    if len(fin_ic) >= 3:
+                        sd_ic = float(np.std(fin_ic, ddof=1))
+                        ic_ir[j] = float(np.mean(fin_ic)) / max(sd_ic, 1e-6)
+                abs_sum = float(np.sum(np.abs(ic_ir)))
+                if abs_sum > 1e-12:
+                    w_vec = ic_ir / abs_sum
+            elif combiner_type == "ridge_ewm":
+                start_pos = max(0, max_hist_pos - max(int(rolling_window) * 2, 120) + 1)
+                x_rows = []
+                y_rows = []
+                wt_rows = []
+                for s_pos in range(start_pos, max_hist_pos + 1):
+                    ys = z_y_mat[s_pos]
+                    xs = x_cube[s_pos]
+                    valid_m = np.isfinite(ys) & np.isfinite(xs).all(axis=1)
+                    if int(valid_m.sum()) < 2:
+                        continue
+                    wt = float(np.exp(-decay * float(max_hist_pos - s_pos)))
+                    x_rows.append(xs[valid_m])
+                    y_rows.append(ys[valid_m])
+                    wt_rows.append(np.full(int(valid_m.sum()), wt, dtype=float))
+                if x_rows:
+                    x_mat = np.vstack(x_rows)
+                    y_vec = np.concatenate(y_rows)
+                    wt_vec = np.concatenate(wt_rows)
+                    if len(y_vec) >= k_feats + 2:
+                        xtw = x_mat.T * wt_vec[None, :]
+                        a_mat = xtw @ x_mat + float(ridge_alpha) * np.eye(k_feats)
+                        b_vec = xtw @ y_vec
+                        try:
+                            beta = np.linalg.solve(a_mat, b_vec)
+                            if np.isfinite(beta).all() and float(np.sum(np.abs(beta))) > 1e-12:
+                                w_vec = beta
+                        except np.linalg.LinAlgError:
+                            pass
+
+        last_weights = w_vec
+        xt = x_cube[t_pos]
+        fin_xt = np.isfinite(xt)
+        row_scores = np.full(n_syms, np.nan, dtype=float)
+        for i in range(n_syms):
+            m = fin_xt[i]
+            if m.any():
+                row_scores[i] = float(np.dot(xt[i, m], w_vec[m]))
+        out_scores.loc[dt] = row_scores
+
+    imp_dict = {f: float(abs(last_weights[idx])) for idx, f in enumerate(feature_names)}
+    return out_scores.sort_index(), imp_dict
+
+
 def run_purged_cv_oof(
     factors: Mapping[str, pd.DataFrame],
     labels: pd.DataFrame,
@@ -314,6 +492,7 @@ def run_purged_cv_oof(
         require_label=True,
         asymmetric_long_only=comb_cfg.asymmetric_long_only,
         long_leg_weight_multiplier=comb_cfg.long_leg_weight_multiplier,
+        winsorize_mad=comb_cfg.winsorize_mad,
     )
     if long_df.empty:
         raise ValueError("No valid (feature, label) rows available for Purged CV.")
@@ -328,7 +507,19 @@ def run_purged_cv_oof(
         min_test_dates=cv_cfg.min_test_dates,
     )
 
-    lgb_params = comb_cfg.to_lgb_params()
+    z_panels_full: Optional[Dict[str, pd.DataFrame]] = None
+    labels_cv = labels
+    if comb_cfg.combiner_type in ("rolling_ic_ir", "ridge_ewm", "hybrid_ridge_lgbm"):
+        z_panels_full, _, _ = _prepare_feature_panels(
+            factors, apply_lowdin=apply_lowdin, winsorize_mad=comb_cfg.winsorize_mad
+        )
+        if dates_subset is not None:
+            z_panels_full = {
+                k: v.loc[v.index.intersection(dates_subset)]
+                for k, v in z_panels_full.items()
+            }
+            labels_cv = labels.loc[labels.index.intersection(dates_subset)]
+
     oof_parts: List[pd.DataFrame] = []
     fold_importances: List[Dict[str, float]] = []
     seen_oof_dates: set = set()
@@ -354,16 +545,61 @@ def run_purged_cv_oof(
         train_df = long_df.iloc[train_rows]
         test_df = long_df.iloc[test_rows]
 
-        train_ds = _make_lgb_dataset(
-            train_df, feature_names, objective=comb_cfg.objective
-        )
-        booster = lgb.train(
-            lgb_params,
-            train_ds,
-            num_boost_round=comb_cfg.num_boost_round,
-        )
+        if comb_cfg.combiner_type in ("rolling_ic_ir", "ridge_ewm"):
+            assert z_panels_full is not None
+            fold_scores, fold_imp = _predict_causal_linear_scores(
+                z_panels_full,
+                labels_cv,
+                pd.Index(fold.test_dates),
+                combiner_type=comb_cfg.combiner_type,
+                h=h,
+                rolling_window=comb_cfg.rolling_window,
+                ridge_alpha=comb_cfg.ridge_alpha,
+                ridge_halflife=comb_cfg.ridge_halflife,
+            )
+            preds = np.array(
+                [
+                    fold_scores.loc[dt, sym]
+                    if (dt in fold_scores.index and sym in fold_scores.columns)
+                    else np.nan
+                    for dt, sym in zip(test_df["date"], test_df["symbol"])
+                ],
+                dtype=float,
+            )
+        else:
+            booster = _train_lgbm_booster(train_df, feature_names, comb_cfg, h=h)
+            preds = booster.predict(test_df[feature_names].to_numpy(dtype=float))
+            fold_imp = _extract_gain_importance(booster, feature_names)
+            if comb_cfg.combiner_type == "hybrid_ridge_lgbm":
+                assert z_panels_full is not None
+                ridge_scores, _ = _predict_causal_linear_scores(
+                    z_panels_full,
+                    labels_cv,
+                    pd.Index(fold.test_dates),
+                    combiner_type="ridge_ewm",
+                    h=h,
+                    rolling_window=comb_cfg.rolling_window,
+                    ridge_alpha=comb_cfg.ridge_alpha,
+                    ridge_halflife=comb_cfg.ridge_halflife,
+                )
+                lgb_df = pd.DataFrame(
+                    {
+                        "date": test_df["date"].to_numpy(),
+                        "symbol": test_df["symbol"].to_numpy(),
+                        "score": preds.astype(float),
+                    }
+                ).pivot(index="date", columns="symbol", values="score")
+                z_lgb = _cs_zscore_preserve_nan(lgb_df, winsorize_mad=False)
+                z_ridge = _cs_zscore_preserve_nan(ridge_scores, winsorize_mad=False)
+                z_r = z_ridge.reindex_like(z_lgb)
+                w_r = float(comb_cfg.hybrid_ridge_weight)
+                blended = w_r * z_r.fillna(0.0) + (1.0 - w_r) * z_lgb.fillna(0.0)
+                blended = blended.where(z_lgb.notna() & z_r.notna())
+                preds = np.array(
+                    [blended.loc[dt, sym] for dt, sym in zip(test_df["date"], test_df["symbol"])],
+                    dtype=float,
+                )
 
-        preds = booster.predict(test_df[feature_names].to_numpy(dtype=float))
         part = pd.DataFrame(
             {
                 "date": test_df["date"].to_numpy(),
@@ -374,7 +610,7 @@ def run_purged_cv_oof(
             }
         )
         oof_parts.append(part)
-        fold_importances.append(_extract_gain_importance(booster, feature_names))
+        fold_importances.append(fold_imp)
 
     if not oof_parts:
         raise ValueError("Purged CV produced zero valid folds.")
@@ -424,6 +660,29 @@ def fit_predict_holdout(
         all_dates=all_dates,
     )
 
+    if comb_cfg.combiner_type in ("rolling_ic_ir", "ridge_ewm"):
+        z_panels_full, _, _ = _prepare_feature_panels(
+            factors, apply_lowdin=apply_lowdin, winsorize_mad=comb_cfg.winsorize_mad
+        )
+        allowed_dates = pd.Index(sorted(set(train_dates).union(set(holdout_dates))))
+        z_sub = {k: v.loc[v.index.intersection(allowed_dates)] for k, v in z_panels_full.items()}
+        holdout_scores, imp = _predict_causal_linear_scores(
+            z_sub,
+            labels.loc[labels.index.intersection(allowed_dates)],
+            holdout_dates,
+            combiner_type=comb_cfg.combiner_type,
+            h=h,
+            rolling_window=comb_cfg.rolling_window,
+            ridge_alpha=comb_cfg.ridge_alpha,
+            ridge_halflife=comb_cfg.ridge_halflife,
+        )
+        return HoldoutResult(
+            holdout_scores=holdout_scores,
+            feature_importance=imp,
+            feature_names=list(z_panels_full.keys()),
+            booster=None,
+        )
+
     train_df, feature_names = prepare_long_dataset(
         factors,
         labels,
@@ -434,6 +693,7 @@ def fit_predict_holdout(
         require_label=True,
         asymmetric_long_only=comb_cfg.asymmetric_long_only,
         long_leg_weight_multiplier=comb_cfg.long_leg_weight_multiplier,
+        winsorize_mad=comb_cfg.winsorize_mad,
     )
     if train_df.empty:
         raise ValueError("Empty training set in fit_predict_holdout.")
@@ -446,18 +706,12 @@ def fit_predict_holdout(
         objective=comb_cfg.objective,
         n_relevance_bins=comb_cfg.n_relevance_bins,
         require_label=False,
+        winsorize_mad=comb_cfg.winsorize_mad,
     )
     if holdout_df.empty:
         raise ValueError("Empty holdout set in fit_predict_holdout.")
 
-    train_ds = _make_lgb_dataset(
-        train_df, feature_names, objective=comb_cfg.objective
-    )
-    booster = lgb.train(
-        comb_cfg.to_lgb_params(),
-        train_ds,
-        num_boost_round=comb_cfg.num_boost_round,
-    )
+    booster = _train_lgbm_booster(train_df, feature_names, comb_cfg, h=h)
 
     preds = booster.predict(holdout_df[feature_names].to_numpy(dtype=float))
     pred_long = pd.DataFrame(
@@ -468,6 +722,29 @@ def fit_predict_holdout(
         }
     )
     holdout_scores = pred_long.pivot(index="date", columns="symbol", values="score").sort_index()
+
+    if comb_cfg.combiner_type == "hybrid_ridge_lgbm":
+        z_panels_full, _, _ = _prepare_feature_panels(
+            factors, apply_lowdin=apply_lowdin, winsorize_mad=comb_cfg.winsorize_mad
+        )
+        allowed_dates = pd.Index(sorted(set(train_dates).union(set(holdout_dates))))
+        z_sub = {k: v.loc[v.index.intersection(allowed_dates)] for k, v in z_panels_full.items()}
+        ridge_scores, _ = _predict_causal_linear_scores(
+            z_sub,
+            labels.loc[labels.index.intersection(allowed_dates)],
+            holdout_dates,
+            combiner_type="ridge_ewm",
+            h=h,
+            rolling_window=comb_cfg.rolling_window,
+            ridge_alpha=comb_cfg.ridge_alpha,
+            ridge_halflife=comb_cfg.ridge_halflife,
+        )
+        z_lgb = _cs_zscore_preserve_nan(holdout_scores, winsorize_mad=False)
+        z_ridge = _cs_zscore_preserve_nan(ridge_scores, winsorize_mad=False)
+        z_r = z_ridge.reindex_like(z_lgb)
+        w_r = float(comb_cfg.hybrid_ridge_weight)
+        blended_hold = w_r * z_r.fillna(0.0) + (1.0 - w_r) * z_lgb.fillna(0.0)
+        holdout_scores = blended_hold.where(z_lgb.notna() & z_r.notna())
 
     return HoldoutResult(
         holdout_scores=holdout_scores,

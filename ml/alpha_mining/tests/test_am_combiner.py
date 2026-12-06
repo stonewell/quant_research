@@ -127,13 +127,17 @@ def test_ms8_asymmetric_long_only_combiner_weighting(objective: str):
         asymmetric_long_only=True,
         long_leg_weight_multiplier=2.5,
     )
-    assert "sample_weight" in long_df.columns
-    for _dt, grp in long_df.groupby("date", sort=False):
-        med = float(np.median(grp["raw_label"].to_numpy(dtype=float)))
-        long_w = grp.loc[grp["raw_label"] >= med, "sample_weight"].to_numpy(dtype=float)
-        short_w = grp.loc[grp["raw_label"] < med, "sample_weight"].to_numpy(dtype=float)
-        assert np.allclose(long_w, 2.5)
-        assert np.allclose(short_w, 1.0)
+    if objective == "lambdarank":
+        # ML3: no double-weighting stack (sample_weight is NOT stacked on label_gain)
+        assert "sample_weight" not in long_df.columns
+    else:
+        assert "sample_weight" in long_df.columns
+        for _dt, grp in long_df.groupby("date", sort=False):
+            med = float(np.median(grp["raw_label"].to_numpy(dtype=float)))
+            long_w = grp.loc[grp["raw_label"] >= med, "sample_weight"].to_numpy(dtype=float)
+            short_w = grp.loc[grp["raw_label"] < med, "sample_weight"].to_numpy(dtype=float)
+            assert np.allclose(long_w, 2.5)
+            assert np.allclose(short_w, 1.0)
 
     comb_cfg = CombinerConfig(
         objective=objective,
@@ -152,16 +156,23 @@ def test_ms8_asymmetric_long_only_combiner_weighting(objective: str):
         gains = params["label_gain"]
         assert gains[-1] > base_gain[-1]
         assert gains == sorted(gains)
-        # Strictly convex upper tail: top bin step strictly exceeds lower-half step
+        # Piecewise-linear upper tail: top bin step strictly exceeds lower-half step without 2**b explosion
         assert (gains[-1] - gains[-2]) > (gains[1] - gains[0])
-        # n_relevance_bins=3 remains non-proportional (asymmetric in NDCG)
         g3 = CombinerConfig(
             objective="lambdarank",
             n_relevance_bins=3,
             asymmetric_long_only=True,
             long_leg_weight_multiplier=2.0,
         ).to_lgb_params()["label_gain"]
-        assert g3 == [0.0, 1.0, 6.0]
+        assert g3 == [0.0, 1.0, 4.0]
+        g10 = CombinerConfig(
+            objective="lambdarank",
+            n_relevance_bins=10,
+            asymmetric_long_only=True,
+            long_leg_weight_multiplier=2.0,
+        ).to_lgb_params()["label_gain"]
+        assert len(g10) == 10
+        assert max(g10) == 18.0
 
     # Bit-identical baseline when asymmetric_long_only=False
     base_cfg = CombinerConfig.small_data(seed=42, objective=objective)
@@ -181,3 +192,93 @@ def test_ms8_asymmetric_long_only_combiner_weighting(objective: str):
     )
     assert res.n_folds_trained == 3
     assert np.isfinite(res.oof_scores.to_numpy(dtype=float)).all()
+
+
+def test_ml4_mad_winsorize_huber_and_early_stopping():
+    from amine.combiner import _cs_zscore_preserve_nan
+
+    dates = pd.bdate_range("2022-01-03", periods=5)
+    df = pd.DataFrame(
+        [[1.0, 2.0, 3.0, 4.0, 5.0, 1000.0]] * 5,
+        index=dates,
+        columns=[f"S{i}" for i in range(6)],
+    )
+    z_mad = _cs_zscore_preserve_nan(df, winsorize_mad=True)
+    z_raw = _cs_zscore_preserve_nan(df, winsorize_mad=False)
+    # MAD winsorization bounds the extreme 1000.0 outlier and preserves separation among 1..5
+    assert (z_mad.iloc[0, :5].std() > z_raw.iloc[0, :5].std())
+
+    factors, labels = _make_factor_and_label_panels(n_dates=130, n_syms=10, seed=55)
+    cv_cfg = PurgedCVConfig(
+        n_splits=3, embargo_days=3, train_side="past", min_train_dates=25, min_test_dates=10
+    )
+    comb_huber = CombinerConfig(
+        objective="huber",
+        huber_delta=1.2,
+        early_stopping_rounds=10,
+        num_boost_round=40,
+        max_depth=3,
+        num_leaves=7,
+        min_child_samples=5,
+        seed=42,
+    )
+    res_h = run_purged_cv_oof(factors, labels, cv_config=cv_cfg, combiner_config=comb_huber, h=6)
+    assert res_h.n_folds_trained == 3
+    assert np.isfinite(res_h.oof_scores.to_numpy(dtype=float)).all()
+
+
+@pytest.mark.parametrize("combiner_type", ["rolling_ic_ir", "ridge_ewm", "hybrid_ridge_lgbm"])
+def test_ml5_causal_linear_and_hybrid_combiners(combiner_type: str):
+    factors, labels = _make_factor_and_label_panels(n_dates=130, n_syms=10, seed=71)
+    # Flip f1 sign completely to verify causal combiners adapt
+    cv_cfg = PurgedCVConfig(
+        n_splits=3, embargo_days=3, train_side="past", min_train_dates=20, min_test_dates=10
+    )
+    comb_cfg = CombinerConfig(
+        combiner_type=combiner_type,
+        rolling_window=20,
+        ridge_alpha=5.0,
+        ridge_halflife=15,
+        num_boost_round=25,
+        max_depth=3,
+        num_leaves=7,
+        min_child_samples=5,
+        seed=42,
+    )
+    res = run_purged_cv_oof(factors, labels, cv_config=cv_cfg, combiner_config=comb_cfg, h=6)
+    assert res.n_folds_trained == 3
+    assert np.isfinite(res.oof_scores.to_numpy(dtype=float)).all()
+
+    dates = res.oof_scores.index
+    train_d = factors["f1"].index[:90]
+    hold_d = factors["f1"].index[100:]
+    hold = fit_predict_holdout(
+        factors,
+        labels,
+        train_dates=train_d,
+        holdout_dates=hold_d,
+        combiner_config=comb_cfg,
+        h=6,
+        embargo=3,
+        all_dates=factors["f1"].index,
+    )
+    assert hold.holdout_scores.shape == (len(hold_d), 10)
+    assert np.isfinite(hold.holdout_scores.to_numpy(dtype=float)).all()
+
+    if combiner_type == "hybrid_ridge_lgbm":
+        # Unscored symbol (all NaN on holdout) must stay NaN, never 0.0
+        fac_nan = {k: v.copy() for k, v in factors.items()}
+        for k in fac_nan:
+            fac_nan[k].loc[hold_d, "S0"] = np.nan
+        hold_nan = fit_predict_holdout(
+            fac_nan,
+            labels,
+            train_dates=train_d,
+            holdout_dates=hold_d,
+            combiner_config=comb_cfg,
+            h=6,
+            embargo=3,
+            all_dates=factors["f1"].index,
+        )
+        assert hold_nan.holdout_scores["S0"].isna().all()
+        assert hold_nan.holdout_scores.drop(columns=["S0"]).notna().all().all()

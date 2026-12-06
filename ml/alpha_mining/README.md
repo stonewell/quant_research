@@ -8,13 +8,16 @@ sub-project (`ML1`), built as a standalone, isolated `uv` project under `ml/`.
   `common/alpha101_operators.py` (plus `sigmoid` and `signed_log`), optimized on
   a multi-objective fitness (`|IC| * sqrt(|IR_daily|)` net of turnover, library
   correlation, and parsimony penalties).
-- **Stage 2 (Native LightGBM Combiner)**: Combines discovered factors with
-  `lightgbm.train` (`lambdarank` or Gaussian-rank `regression`, fixed boost
-  rounds, zero `scikit-learn` dependency) under strict **Purged Group TimeSeries
-  CV + Embargo**.
+- **Stage 2 (Combiner: Native LightGBM & Causal Linear Shrinkage)**:
+  Combines discovered factors using either `lightgbm.train` (`lambdarank` with
+  piecewise-linear `label_gain`, Gaussian-rank `regression`, or `huber`, with
+  optional purged validation `early_stopping_rounds`) or strictly causal linear
+  combiners (`rolling_ic_ir`, `ridge_ewm`, `hybrid_ridge_lgbm`) under strict
+  **Purged Group TimeSeries CV + Embargo**.
 - **Production Guardrail**: **Not wired into `run_pipeline.py`,
   `strategies_config.json`, `common/strategy_spec.py`, `run_screener.py`, or
-  `scripts/run_live_strategy.py`.**
+  `scripts/run_live_strategy.py`.** See `docs/development_plan.md` §2.38 for the
+  SSOT task ledger (`ML2`–`ML8`).
 
 ## Isolated `uv` Environment
 
@@ -73,27 +76,29 @@ tradable, but any expression consuming `volume` there is not.
 
 | File | Responsibility |
 | :--- | :--- |
-| `amine/config.py` | Validated dataclasses (`AlphaMiningConfig`, `GPConfig`, `PurgedCVConfig`, `CombinerConfig`, `MonitoringConfig`) + `small_data()` profile |
-| `amine/labels.py` | Execution-lagged `raw_return` (default, `exec_lag=1`), opt-in `market_residual` / `specific_residual`, optional `sector_neutral` |
-| `amine/purged_cv.py` | Pure `numpy`/`pandas` `PurgedGroupTimeSeriesCV`, `assert_no_leakage`, and `split_timeline_three_way` |
-| `amine/orthogonalize.py` | Signed cross-sectional Löwdin orthogonalization (`n_valid < m + 2` fallback, `max(λ)*1e-6` floor, `NaN` preservation) |
-| `amine/gp.py` | Strongly-typed GP expression trees (`GPNode`, `GPFactorMiner`), deterministic `default_rng`, bloat caps (`depth<=6`, `nodes<=30`) |
-| `amine/fitness.py` | Vectorized `fast_rank_ic` (parity with `compute_rank_ic` to `1e-10`), daily IR fitness, turnover/correlation penalties, greedy top-K |
-| `amine/combiner.py` | Native `lightgbm.train` (`lambdarank` / `regression`), fixed boost rounds, `run_purged_cv_oof`, `fit_predict_holdout` |
-| `amine/monitoring.py` | Report-only v1 diagnostics: Mann-Whitney adversarial validation (`AUC > 0.70`), importance decay, 20d turnover breaker (`> 0.30/day`) |
-| `amine/strategy.py` | Standalone `AlphaMiningStrategy(AllocationTemplate)` (`version = "1.1.0"`), **zero `lightgbm` imports**, strict sparse weights |
-| `amine/benchmark.py` | 5-arm holdout comparison via `run_allocation_backtest` + `factor_ic_summary` and Rule-9 empirical gate |
-| `run_alpha_mining.py` | Offline-default CLI writing `alpha_mining_report.json` and `oof_scores.csv` |
+| `amine/config.py` | Validated dataclasses (`AlphaMiningConfig`, `GPConfig`, `PurgedCVConfig`, `CombinerConfig`, `MonitoringConfig`) + `small_data()` & `medium_horizon()` profiles |
+| `amine/labels.py` | Execution-lagged `raw_return` (default, `exec_lag=1`), `market_residual`, `specific_residual`, `cross_sectional_rank`, `vol_normalized_sector_excess`, optional `sector_neutral` |
+| `amine/purged_cv.py` | Pure `numpy`/`pandas` `PurgedGroupTimeSeriesCV`, `assert_no_leakage`, `split_timeline_three_way`, and `generate_rolling_walkforward_splits` |
+| `amine/orthogonalize.py` | Signed cross-sectional Löwdin orthogonalization with optional `3*1.4826*MAD` winsorization (`n_valid < m + 2` fallback, `max(λ)*1e-6` floor, `NaN` preservation) |
+| `amine/gp.py` | Strongly-typed GP trees (`GPNode`, `GPFactorMiner`), dimensionless & MS8 terminals (auto-drops `ofi_norm_5m` when 5m data absent), degenerate `op(x, x)` guard, `sequential_residual` |
+| `amine/fitness.py` | Vectorized `fast_rank_ic`, `compute_newey_west_t_stat`, holding-period-scaled turnover, `regime_weights`, `sequential_residual`, `check_episode_sign_consistency` |
+| `amine/combiner.py` | Native `lightgbm.train` (`lambdarank`/`regression`/`huber`, purged early stopping) + causal `rolling_ic_ir` / `ridge_ewm` / `hybrid_ridge_lgbm`, MAD winsorization |
+| `amine/monitoring.py` | Adversarial validation (`AUC > 0.70`, `adv_max_feature_gain_share = 0.35`), importance decay, `rebalance_every`-aligned turnover breaker, `check_concept_drift` |
+| `amine/regime_cjm.py` | Pure `numpy`/`pandas` `OnlineCausalCJM`, `fit_causal_cjm`, `filter_regime_probs` (strictly forward-only filtering, zero backward smoothing) |
+| `amine/strategy.py` | Standalone `AlphaMiningStrategy(AllocationTemplate)` (`version = "1.2.0"`), **zero `lightgbm` imports**, Rank Hysteresis, causal EMA, `inv_vol`, `max_sector_weight`, strict sparse weights |
+| `amine/benchmark.py` | 5-arm holdout comparison, 9-check `evaluate_rule9_gate`, `_resolve_sector_groups`, `run_rolling_walkforward_benchmark` (single ERS + DSR), `run_conditional_cjm_benchmark` |
+| `run_alpha_mining.py` | Offline-default CLI (`--cache-read-only` default `True`) writing `alpha_mining_report.json` and `oof_scores.csv` |
 
-## Standalone `AlphaMiningStrategy` (`version = "1.1.0"`)
+## Standalone `AlphaMiningStrategy` (`version = "1.2.0"`)
 
 `amine/strategy.py` exposes `AlphaMiningStrategy(AllocationTemplate)` with
-`version = "1.1.0"` and **zero `lightgbm` imports** (even transitively, thanks
+`version = "1.2.0"` and **zero `lightgbm` imports** (even transitively, thanks
 to lazy PEP 562 `__getattr__` in `amine/__init__.py`). It consumes a precomputed
-OOF/holdout score panel without in-backtest training, rebalances every `k`
-trading bars to equal-weight top-N (`1/M`, sum `<= 1.0`), writes **explicit
-`0.0`** for excluded symbols on rebalance rows, and leaves non-rebalance rows
-strictly `NaN` (no `ffill`).
+OOF/holdout score panel without in-backtest training, rebalances every `rebalance_every`
+(default `holding_period`) trading bars with optional Rank Hysteresis (`exit_rank_n >= top_n`),
+causal Score EMA (`score_ema_span`), `equal` or trailing 20d `inv_vol` weighting,
+and `max_sector_weight` cap, writes **explicit `0.0`** for excluded symbols on
+rebalance rows, and leaves non-rebalance rows strictly `NaN` (no `ffill`).
 
 `warmup` is a `warmup_bars()`-only knob: it exists so external walkforward
 drivers can prepend a fold warmup buffer (`common/allocation_search.py`'s
@@ -116,7 +121,8 @@ equals `holding_period + exec_lag`. The window itself is intentionally unchanged
 `equal_weight_universe` uses a constant score panel, so its `holdout_arms`
 entry reports `ic_summary: null` instead of a degenerate
 `mean_ic=0.0 / t_stat=0.0` fabricated by `factor_ic_summary`'s constant-input
-handling. The Rule-9 gate only reads arms (a)/(c)/(d) and is unaffected.
+handling. In the Rule-9 gate, `beats_ew_universe_sharpe` **reads** Arm (b)'s
+`sharpe_ratio` (`sr_a >= sr_b`), while its `ic_summary` (`null`) is never read.
 
 ## CLI Usage (100% Offline Synthetic Default)
 
@@ -155,15 +161,38 @@ Outputs written to `--output-dir`:
 | `--k` / `--holding-period` | `5` | Forward label holding period `k` in trading bars |
 | `--exec-lag` | `1` | Execution delay in trading bars (`1` = enter at next close) |
 | `--embargo-days` | `5` | Post-test embargo length in trading bars |
-| `--label-mode` | `raw_return` | Label mode: `raw_return`, `market_residual`, or `specific_residual` |
+| `--label-mode` | `raw_return` | `raw_return`, `market_residual`, `specific_residual`, `cross_sectional_rank`, or `vol_normalized_sector_excess` |
 | `--sector-neutral` | `false` | Cross-sectionally demean labels within sectors via `cs_indneutralize` |
-| `--objective` | `lambdarank` | LightGBM objective: `lambdarank` or `regression` |
+| `--objective` | `lambdarank` | LightGBM objective: `lambdarank`, `regression`, or `huber` |
+| `--combiner-type` | `lgbm` | Stage-2 combiner: `lgbm`, `rolling_ic_ir`, `ridge_ewm`, or `hybrid_ridge_lgbm` |
+| `--early-stopping-rounds` | `None` | Optional time-isolated LightGBM early stopping rounds |
+| `--winsorize-mad` / `--no-winsorize-mad` | `true` | Apply cross-sectional `3 * 1.4826 * MAD` winsorization before z-scoring |
 | `--gp-population` | `200` (`30` with `--small-data`) | Stage-1 GP population size |
 | `--gp-generations` | `20` (`3` with `--small-data`) | Stage-1 GP number of generations |
 | `--top-k-factors` | `10` (`5` with `--small-data`) | Maximum non-redundant GP factors selected (`C <= 0.6`) |
+| `--min-discovery-t` | `0.0` | Minimum discovery RankIC `|t_stat|` gate for GP factor selection |
+| `--sequential-residual` | `false` | Enable Sequential Marginal-Residual GP factor selection |
+| `--require-half-sign-consistency` | `false` | Require first-half vs second-half discovery RankIC sign consistency |
+| `--dimensionless-terminals-only` | `false` | Use only dimensionless scale-invariant GP terminals |
 | `--n-splits` | `5` (`3` with `--small-data`) | Number of Purged Walk-Forward CV splits |
-| `--top-n` | `5` | Top-N equal-weight holdings in the backtest book |
+| `--top-n` | `5` | Top-N holdings in the backtest book |
+| `--rebalance-every` | `None` (`holding_period`) | Rebalance cadence in trading bars |
+| `--exit-rank-n` | `None` | Rank hysteresis exit threshold (`>= top_n`) |
+| `--score-ema-span` | `None` | Optional causal EMA span on score panel |
+| `--weighting-mode` | `equal` | Portfolio weighting across top-N: `equal` or `inv_vol` |
+| `--max-sector-weight` | `None` | Optional single-sector weight cap in `(0, 1]` |
 | `--lowdin-combiner` | `false` | Enable signed Löwdin orthogonalization before LightGBM combiner |
+| `--include-ms-terminals` | `false` | Include Track-MS microstructure terminals (caps GP `max_depth <= 4`; omits `ofi_norm_5m` if 5m data absent) |
+| `--ms-lookback` | `20` | Lookback window for Track-MS GP terminals |
+| `--asymmetric-long-only` | `false` | Enable piecewise-linear asymmetric long-only `label_gain` |
+| `--long-leg-weight-multiplier` | `2.0` | Upper-tail `label_gain` multiplier when `--asymmetric-long-only` is set |
+| `--filter-adversarial-drift` | `false` | Drop GP features with adversarial drift AUC > threshold before Stage-2 fitting |
+| `--filter-concept-drift` | `false` | Drop GP features whose RankIC sign flips between discovery and combiner |
+| `--china-trading` | `false` | Enable China A-share trading rules (T+1, stamp tax, lot rounding, price limits) |
+| `--min-shares` | `1` | Minimum share lot size (`100` for A-share lot rounding) |
+| `--initial-capital` | `100000.0` | Initial portfolio capital (`1000000` recommended for 100-stock A-share pools) |
+| `--rolling-wf` | `false` | Run multi-fold Rolling Walk-Forward OOS benchmark with single ERS & DSR |
+| `--cache-read-only` / `--no-cache-read-only` | `true` | Open DuckDB cache in read-only mode so production DB is never written |
 | `--small-data` | `false` | Use compact GP/LightGBM/CV profile for fast synthetic runs |
 | `--seed` | `42` | Deterministic RNG seed |
 | `--no-cache` | `false` | Disable shared DuckDB OHLCV caching |

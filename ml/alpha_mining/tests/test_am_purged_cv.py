@@ -120,3 +120,19 @@ def test_three_way_timeline_split_and_invalid_args():
         assert_no_leakage(dates[:10], dates[20:30], h=0, embargo=0, all_dates=dates)
     with pytest.raises(ValueError):
         assert_no_leakage(dates[:10], dates[20:30], h=5, embargo=-1, all_dates=dates)
+
+
+def test_ml7_rolling_walkforward_splits_no_leakage():
+    from amine.purged_cv import generate_rolling_walkforward_splits
+
+    dates = pd.bdate_range("2022-01-03", periods=150)
+    splits = generate_rolling_walkforward_splits(
+        dates, n_folds=3, train_ratio=0.5, h=6, embargo=5
+    )
+    assert len(splits) == 3
+    seen_test: set = set()
+    for tr, te in splits:
+        assert_no_leakage(tr, te, h=6, embargo=5, all_dates=dates)
+        assert tr.max() < te.min()
+        assert not seen_test.intersection(set(te))
+        seen_test.update(set(te))

@@ -81,6 +81,30 @@ BASE_TERMINAL_NAMES: Tuple[str, ...] = (
     "adv20",
 )
 
+# ML6: Dimensionless scale-invariant terminals
+DIMENSIONLESS_TERMINAL_NAMES: Tuple[str, ...] = (
+    "intraday_ret",
+    "hl_range",
+    "close_pos",
+    "vwap_dev",
+    "log_vol_ratio",
+    "log_adv20",
+    "info_discreteness",
+    "dist_52w_high",
+    "vcp_contraction",
+    "returns",
+)
+
+RAW_LEVEL_TERMINAL_NAMES: Tuple[str, ...] = (
+    "open",
+    "high",
+    "low",
+    "close",
+    "volume",
+    "vwap",
+    "adv20",
+)
+
 # MS8 opt-in microstructure & peer-network terminals (requires GPConfig.include_ms_terminals=True)
 MS_TERMINAL_NAMES: Tuple[str, ...] = (
     "ofi_norm_5m",
@@ -222,6 +246,7 @@ def build_terminals(
     include_ms_terminals: bool = False,
     ms_lookback: int = 20,
     intraday_5m_universe: Optional[Mapping[str, pd.DataFrame]] = None,
+    dimensionless_terminals_only: bool = False,
 ) -> Tuple[Dict[str, pd.DataFrame], pd.DataFrame]:
     """Compute the standard GP terminal panels (plus opt-in MS8 microstructure terminals)
     and the tradability mask.
@@ -250,16 +275,55 @@ def build_terminals(
         arr[~avail.to_numpy(dtype=bool)] = np.nan
         return pd.DataFrame(arr, index=close.index, columns=close.columns)
 
+    vwap_df = vwap_proxy(high, low, close)
+    adv20_df = adv(volume, close, 20)
+    returns_df = close.pct_change()
+
+    # ML6: Dimensionless scale-invariant terminals
+    safe_open = open_.where(open_.abs() > 1e-12)
+    safe_close = close.where(close.abs() > 1e-12)
+    safe_hl = (high - low).where((high - low).abs() > 1e-12)
+    safe_vwap = vwap_df.where(vwap_df.abs() > 1e-12)
+    log_vol = np.log1p(volume.clip(lower=0.0))
+    log_vol_ma20 = log_vol.rolling(20, min_periods=1).mean()
+
+    # ML8: Medium-horizon dimensionless structural primitives (all strictly <= t)
+    ret_20d = close / close.shift(20).where(close.shift(20).abs() > 1e-12) - 1.0
+    pos_frac_20 = (returns_df > 0.0).astype(float).rolling(20, min_periods=5).mean()
+    neg_frac_20 = (returns_df < 0.0).astype(float).rolling(20, min_periods=5).mean()
+    info_discreteness = np.sign(ret_20d) * (neg_frac_20 - pos_frac_20)
+
+    high_240 = high.rolling(240, min_periods=20).max()
+    dist_52w_high = close / high_240.where(high_240.abs() > 1e-12) - 1.0
+
+    std_10 = returns_df.rolling(10, min_periods=5).std(ddof=1)
+    std_60 = returns_df.rolling(60, min_periods=20).std(ddof=1)
+    vcp_contraction = std_10 / std_60.where(std_60 > 1e-12)
+
     terminals: Dict[str, pd.DataFrame] = {
-        "open": _mask(open_),
-        "high": _mask(high),
-        "low": _mask(low),
-        "close": _mask(close),
-        "volume": _mask(volume),
-        "vwap": _mask(vwap_proxy(high, low, close)),
-        "returns": _mask(close.pct_change()),
-        "adv20": _mask(adv(volume, close, 20)),
+        "returns": _mask(returns_df),
+        "intraday_ret": _mask((close - open_) / safe_open),
+        "hl_range": _mask((high - low) / safe_close),
+        "close_pos": _mask((close - low) / safe_hl),
+        "vwap_dev": _mask((close - vwap_df) / safe_vwap),
+        "log_vol_ratio": _mask(log_vol - log_vol_ma20),
+        "log_adv20": _mask(np.log1p(adv20_df.clip(lower=0.0))),
+        "info_discreteness": _mask(info_discreteness),
+        "dist_52w_high": _mask(dist_52w_high),
+        "vcp_contraction": _mask(vcp_contraction),
     }
+    if not dimensionless_terminals_only:
+        terminals.update(
+            {
+                "open": _mask(open_),
+                "high": _mask(high),
+                "low": _mask(low),
+                "close": _mask(close),
+                "volume": _mask(volume),
+                "vwap": _mask(vwap_df),
+                "adv20": _mask(adv20_df),
+            }
+        )
 
     if include_ms_terminals:
         from common.intraday_features import compute_ofi_norm_5m
@@ -269,6 +333,9 @@ def build_terminals(
             cyq_quantile_spread_90_10,
         )
 
+        has_5m = intraday_5m_universe is not None and any(
+            df is not None and not df.empty for df in intraday_5m_universe.values()
+        )
         ofi_cols: Dict[Any, pd.Series] = {}
         cyq_dev_cols: Dict[Any, pd.Series] = {}
         cyq_spread_cols: Dict[Any, pd.Series] = {}
@@ -285,15 +352,16 @@ def build_terminals(
                 index=close.index,
             )
             df_5m = intraday_5m_universe.get(sym) if intraday_5m_universe is not None else None
-            ofi_s = compute_ofi_norm_5m(df_5m, daily_df=sym_df, symbol=str(sym))
-            if isinstance(close.index, pd.DatetimeIndex):
-                ofi_cols[sym] = pd.Series(
-                    ofi_s.reindex(close.index.normalize()).to_numpy(dtype=float),
-                    index=close.index,
-                    dtype=float,
-                )
-            else:
-                ofi_cols[sym] = ofi_s.reindex(close.index)
+            if has_5m:
+                ofi_s = compute_ofi_norm_5m(df_5m, daily_df=sym_df, symbol=str(sym))
+                if isinstance(close.index, pd.DatetimeIndex):
+                    ofi_cols[sym] = pd.Series(
+                        ofi_s.reindex(close.index.normalize()).to_numpy(dtype=float),
+                        index=close.index,
+                        dtype=float,
+                    )
+                else:
+                    ofi_cols[sym] = ofi_s.reindex(close.index)
             cyq_dev_cols[sym] = cyq_cost_deviation(
                 sym_df, n_bins=50, intraday_5m_bars=df_5m
             ).reindex(close.index)
@@ -301,7 +369,6 @@ def build_terminals(
                 sym_df, n_bins=50, intraday_5m_bars=df_5m
             ).reindex(close.index)
 
-        ofi_df = pd.DataFrame(ofi_cols, index=close.index, columns=close.columns, dtype=float)
         cyq_dev_df = pd.DataFrame(cyq_dev_cols, index=close.index, columns=close.columns, dtype=float)
         cyq_spread_df = pd.DataFrame(cyq_spread_cols, index=close.index, columns=close.columns, dtype=float)
 
@@ -319,7 +386,11 @@ def build_terminals(
         else:
             peer_df = pd.DataFrame(np.nan, index=close.index, columns=close.columns, dtype=float)
 
-        terminals["ofi_norm_5m"] = _mask(ofi_df)
+        if has_5m:
+            ofi_df = pd.DataFrame(ofi_cols, index=close.index, columns=close.columns, dtype=float)
+            masked_ofi = _mask(ofi_df)
+            if np.isfinite(masked_ofi.to_numpy(dtype=float)).any():
+                terminals["ofi_norm_5m"] = masked_ofi
         terminals["cyq_cost_deviation"] = _mask(cyq_dev_df)
         terminals["cyq_quantile_spread_90_10"] = _mask(cyq_spread_df)
         terminals["peer_mom"] = _mask(peer_df)
@@ -404,6 +475,17 @@ def evaluate_node(
 # Tree generation & genetic operators
 # ---------------------------------------------------------------------------
 
+_SELF_IDENTICAL_BINARY_OPS = frozenset({"ts_corr", "ts_cov", "sub", "div"})
+
+
+def _has_degenerate_identical_binary_subtree(node: GPNode) -> bool:
+    """Return True if any subtree is a degenerate ``op(x, x)`` for self-trivial binary ops."""
+    if node.op in _SELF_IDENTICAL_BINARY_OPS and len(node.children) >= 2:
+        if node.children[0].canonical() == node.children[1].canonical():
+            return True
+    return any(_has_degenerate_identical_binary_subtree(ch) for ch in node.children)
+
+
 def _random_tree(
     rng: np.random.Generator,
     *,
@@ -427,23 +509,42 @@ def _random_tree(
     op_name = op_names[int(rng.integers(0, len(op_names)))]
     spec = op_table[op_name]
     children: List[GPNode] = []
-    for arg_type in spec.arg_types:
+    for arg_idx, arg_type in enumerate(spec.arg_types):
         if arg_type == "window":
             w = int(windows[int(rng.integers(0, len(windows)))])
             children.append(GPNode(op="win", value=w))
         else:
-            children.append(
-                _random_tree(
-                    rng,
-                    max_depth=max_depth - 1,
-                    windows=windows,
-                    op_names=op_names,
-                    op_table=op_table,
-                    terminal_names=terminal_names,
-                    grow=grow,
-                    force_non_terminal=False,
-                )
+            child_node = _random_tree(
+                rng,
+                max_depth=max_depth - 1,
+                windows=windows,
+                op_names=op_names,
+                op_table=op_table,
+                terminal_names=terminal_names,
+                grow=grow,
+                force_non_terminal=False,
             )
+            if (
+                arg_idx == 1
+                and op_name in _SELF_IDENTICAL_BINARY_OPS
+                and children
+                and child_node.canonical() == children[0].canonical()
+            ):
+                for _retry in range(5):
+                    alt = _random_tree(
+                        rng,
+                        max_depth=max_depth - 1,
+                        windows=windows,
+                        op_names=op_names,
+                        op_table=op_table,
+                        terminal_names=terminal_names,
+                        grow=grow,
+                        force_non_terminal=False,
+                    )
+                    if alt.canonical() != children[0].canonical():
+                        child_node = alt
+                        break
+            children.append(child_node)
     return GPNode(op=op_name, children=tuple(children))
 
 
@@ -490,7 +591,12 @@ def _crossover(
         pa, _ = paths_a[int(rng.integers(0, len(paths_a)))]
         _, sub_b = paths_b[int(rng.integers(0, len(paths_b)))]
         child = _replace_at_path(parent_a, pa, sub_b)
-        if not child.is_terminal() and child.depth() <= max_depth and child.size() <= max_nodes:
+        if (
+            not child.is_terminal()
+            and child.depth() <= max_depth
+            and child.size() <= max_nodes
+            and not _has_degenerate_identical_binary_subtree(child)
+        ):
             return child
     return parent_a
 
@@ -550,7 +656,12 @@ def _mutate(
         ]
         cand = non_term[int(rng.integers(0, len(non_term)))] if non_term else node
 
-    if not cand.is_terminal() and cand.depth() <= max_depth and cand.size() <= max_nodes:
+    if (
+        not cand.is_terminal()
+        and cand.depth() <= max_depth
+        and cand.size() <= max_nodes
+        and not _has_degenerate_identical_binary_subtree(cand)
+    ):
         return cand
     return node
 
@@ -573,10 +684,15 @@ class GPFactorMiner:
         sector_groups: Optional[Dict[str, str]] = None,
     ) -> None:
         self.config = config if config is not None else GPConfig()
-        self.terminal_names: Tuple[str, ...] = (
-            BASE_TERMINAL_NAMES + MS_TERMINAL_NAMES
-            if self.config.include_ms_terminals
+        base_terms = (
+            DIMENSIONLESS_TERMINAL_NAMES
+            if self.config.dimensionless_terminals_only
             else BASE_TERMINAL_NAMES
+        )
+        self.terminal_names: Tuple[str, ...] = (
+            base_terms + MS_TERMINAL_NAMES
+            if self.config.include_ms_terminals
+            else base_terms
         )
         self.op_table = _build_operator_table(sector_groups=sector_groups)
         self.op_names = tuple(self.op_table.keys())
@@ -595,6 +711,8 @@ class GPFactorMiner:
         discovery_dates: Optional[pd.Index] = None,
         seed_library: Optional[Mapping[str, pd.DataFrame]] = None,
         intraday_5m_universe: Optional[Mapping[str, pd.DataFrame]] = None,
+        holding_period: int = 1,
+        regime_weights: Optional[pd.Series] = None,
     ) -> List[SelectedFactor]:
         """Run GP evolution strictly on ``discovery_dates`` and return top-K factors.
 
@@ -663,7 +781,9 @@ class GPFactorMiner:
             include_ms_terminals=cfg.include_ms_terminals,
             ms_lookback=cfg.ms_lookback,
             intraday_5m_universe=intraday_disc,
+            dimensionless_terminals_only=cfg.dimensionless_terminals_only,
         )
+        active_terminal_names = tuple(t for t in self.terminal_names if t in terminals)
         cache: Dict[str, _EvalCacheEntry] = {}
 
         def _evaluate(node: GPNode) -> _EvalCacheEntry:
@@ -671,7 +791,7 @@ class GPFactorMiner:
             if canon in cache:
                 return cache[canon]
 
-            if node.is_terminal() or node.size() <= 1:
+            if node.is_terminal() or node.size() <= 1 or _has_degenerate_identical_binary_subtree(node):
                 res = FitnessResult(
                     fitness=-np.inf,
                     mean_ic=0.0,
@@ -683,7 +803,11 @@ class GPFactorMiner:
                     node_count=node.size(),
                     n_obs=0,
                     rejected=True,
-                    reject_reason="terminal_only",
+                    reject_reason=(
+                        "degenerate_identical_subtree"
+                        if _has_degenerate_identical_binary_subtree(node)
+                        else "terminal_only"
+                    ),
                 )
                 entry = _EvalCacheEntry(node=node, canonical=canon, result=res, oriented_panel=None)
                 cache[canon] = entry
@@ -725,6 +849,8 @@ class GPFactorMiner:
                 min_assets=cfg.min_assets,
                 max_nan_fraction=cfg.max_nan_fraction,
                 max_zero_std_fraction=cfg.max_zero_std_fraction,
+                holding_period=holding_period,
+                regime_weights=regime_weights,
             )
             oriented = (raw_panel * res.sign) if np.isfinite(res.fitness) else None
             entry = _EvalCacheEntry(node=node, canonical=canon, result=res, oriented_panel=oriented)
@@ -745,7 +871,7 @@ class GPFactorMiner:
                 windows=cfg.windows,
                 op_names=self.op_names,
                 op_table=self.op_table,
-                terminal_names=self.terminal_names,
+                terminal_names=active_terminal_names,
                 grow=grow,
                 force_non_terminal=True,
             )
@@ -790,7 +916,7 @@ class GPFactorMiner:
                         op_names=self.op_names,
                         op_table=self.op_table,
                         ops_by_sig=self.ops_by_sig,
-                        terminal_names=self.terminal_names,
+                        terminal_names=active_terminal_names,
                     )
                 next_pop.append(child)
 
@@ -828,6 +954,9 @@ class GPFactorMiner:
             seed_library=lib_disc,
             min_assets=cfg.min_assets,
             forward_returns_df=fwd_disc,
+            min_discovery_t=cfg.min_discovery_t,
+            sequential_residual=cfg.sequential_residual,
+            require_half_sign_consistency=cfg.require_half_sign_consistency,
         )
         # Re-number accepted factors cleanly gp_00 .. gp_{K-1}
         for rank_idx, factor in enumerate(selected):
@@ -848,6 +977,7 @@ class GPFactorMiner:
             include_ms_terminals=self.config.include_ms_terminals,
             ms_lookback=self.config.ms_lookback,
             intraday_5m_universe=intraday_5m_universe,
+            dimensionless_terminals_only=self.config.dimensionless_terminals_only,
         )
         raw = evaluate_node(node, terminals, avail_mask, op_table=self.op_table)
         return raw * float(sign)
