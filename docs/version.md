@@ -9622,3 +9622,20 @@ buy/sell 都 `floor`，是**既有刻意分歧**（减仓不留零股）。本�
   - `ml/alpha_mining/.venv/bin/python -m pytest ml/alpha_mining/tests -q`：**67 passed, 0 failed**。
   - `pipeline/.venv/bin/python -c "import sys; sys.path.insert(0, 'ml/alpha_mining'); from amine.strategy import AlphaMiningStrategy; assert 'lightgbm' not in sys.modules; print('OK:', AlphaMiningStrategy.version)"`：输出 `OK: 1.2.0`。
   - `pipeline/.venv/bin/python -m pytest common/tests/test_strategy_versioning.py -q`：全绿通过。
+
+## 85. 2026-12-06 `AB4` 范式 C 后置有界纯公式 Alpha Tilt 实验开关落地（BaseBlend BASE_VERSION 2.7.0 → 2.8.0）
+
+- **修改日期**：2026-12-06
+- **版本轴变更（AGENTS Rule 7 双轴解耦）**：
+  - **`BaseBlendAllocationStrategy.BASE_VERSION`**：**`2.7.0` → `2.8.0`**（同步 `__init__` 兜底默认值 `"2.8.0"`）；
+  - 各具体 Blend 子类 `version` 保持不变（`ChanFourStateBlendStrategy.version = "1.8.0"` 维持锁定 `blend_weighting_mode="regime_ic_ir_hybrid"`）。
+- **核心改动**：
+  1. **`pipeline/research_strategy/rs/config.py`**：在 `StrategyConfig` 新增向后兼容字段 `blend_enable_post_vol_alpha_tilt: bool = False`（默认关闭）与 `blend_post_vol_alpha_tilt_gamma: float = 0.20`（`__post_init__` 校验 `[0.0, 0.5]`）。
+  2. **`pipeline/research/blend/blend_base.py`**：
+     - 新增纯 `numpy`/`pandas` 严格因果截面复合因子函数 `_compute_post_vol_alpha_tilt_z(universe, master_index, risky_symbols)`：严格对齐 `AB1`/`AB2` 实证验证公式（`-cs_zscore(log1p(rolling_mean(Close*Volume, 20))) + cs_zscore(+rolling_std(ret,10)/rolling_std(ret,60)) + cs_zscore(Close/rolling_max(High,240)-1)` -> 因果 10 日 EMA `ewm(span=10, adjust=False, min_periods=1).mean()` -> 截面 z-score 裁剪至 `[-2.0, 2.0]`，零 `lightgbm` 导入）；
+     - 在 `generate_weights` 仅当 `enable_post_vol_alpha_tilt and post_vol_alpha_tilt_gamma > 0.0` 时预计算面板（OFF 时零开销且与 `2.7.0` 逐位一致）；
+     - 在冷却与 `effective_cap` 钳制之后、`if min_entry_bars > 1:` 与 `PortfolioSequencer` 之前，在非紧急日（`not is_emergency`）对活跃风险标的施加 `w_tilted = max(0.0, raw_w[s] * (1.0 + gamma * clip(z_s, -2.0, 2.0)))`，于活跃集内重归一化保持总风险暴露不变、重钳 `min(effective_cap, ...)` 并同步更新 `raw_w[cash_proxy]`。
+- **同步导出与单测验证**：
+  - 重跑 `pipeline/.venv/bin/python pipeline/research_strategy/run_research_strategy.py --dump-strategies` 刷新 59 份 `pipeline/research_strategy/results/strategy_dumps/*.json`；校验 `chan_four_state_blend_strategy.json` 保留 `"strategy_version": "1.8.0"`、`"base_version": "2.8.0"`、`"blend_weighting_mode": "regime_ic_ir_hybrid"`，`strategies_config.json` 零改动；
+  - 更新 `test_blend_strategy_versioning.py`、`common/tests/test_strategy_versioning.py`、`test_blend_policy_kernel.py` 的 `BASE_VERSION == "2.8.0"` 断言；
+  - 新增 100% 离线单测 `pipeline/research_strategy/tests/test_ab4_post_vol_alpha_tilt.py`（覆盖默认 OFF / `gamma=0.0` 逐位一致、ON `gamma=0.20` 判别差分与边界/稀疏契约、未来扰动 `< 1e-12` 因果零泄漏及零 `lightgbm` 导入）。

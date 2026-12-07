@@ -185,6 +185,60 @@ def _apply_portfolio_deleverage(
     return out
 
 
+def _compute_post_vol_alpha_tilt_z(
+    universe: Dict[str, pd.DataFrame],
+    master_index: pd.DatetimeIndex,
+    risky_symbols: List[str],
+) -> pd.DataFrame:
+    """Compute strictly causal AB1/AB2-validated GP composite z-score for AB4 post-vol alpha tilt."""
+    from common.alpha101_operators import cs_zscore
+
+    cols = [s for s in risky_symbols if s in universe and not universe[s].empty]
+    if not cols:
+        return pd.DataFrame(0.0, index=master_index, columns=risky_symbols, dtype=float)
+
+    close = pd.DataFrame(
+        {s: universe[s]["Close"].reindex(master_index) for s in cols},
+        index=master_index,
+        dtype=float,
+    )
+    high = pd.DataFrame(
+        {
+            s: (universe[s]["High"] if "High" in universe[s].columns else universe[s]["Close"]).reindex(master_index)
+            for s in cols
+        },
+        index=master_index,
+        dtype=float,
+    )
+    vol = pd.DataFrame(
+        {
+            s: (
+                universe[s]["Volume"].reindex(master_index)
+                if "Volume" in universe[s].columns
+                else pd.Series(0.0, index=master_index)
+            )
+            for s in cols
+        },
+        index=master_index,
+        dtype=float,
+    )
+
+    adv20 = (close * vol).rolling(20, min_periods=5).mean().clip(lower=0.0)
+    log_adv20 = np.log1p(adv20)
+    ret = close.pct_change()
+    std_10 = ret.rolling(10, min_periods=5).std(ddof=1)
+    std_60 = ret.rolling(60, min_periods=20).std(ddof=1)
+    vcp = std_10 / std_60.where(std_60 > 1e-12)
+    high_240 = high.rolling(240, min_periods=20).max()
+    dist_52w = close / high_240.where(high_240.abs() > 1e-12) - 1.0
+
+    comp = -cs_zscore(log_adv20) + cs_zscore(vcp) + cs_zscore(dist_52w)
+    ema_comp = comp.ewm(span=10, adjust=False, min_periods=1).mean()
+    return cs_zscore(ema_comp).clip(lower=-2.0, upper=2.0).fillna(0.0).reindex(
+        columns=risky_symbols, fill_value=0.0
+    )
+
+
 class BaseBlendAllocationStrategy(AllocationTemplate):
     """Institutional Multi-Strategy Base Blend Allocation Engine.
 
@@ -261,9 +315,14 @@ class BaseBlendAllocationStrategy(AllocationTemplate):
     `BASE_VERSION 2.7.0` (2026-12-03) adds `"000999.SZ": "pharma"` and `"600900.SH": "utilities"`
     to `CHINA_EQUITY_SECTORS` so `max_assets_per_sector` throttling and live `sector_source`
     provenance cover all 20 symbols in `custom_astock_202609_20_new` without `code_prefix_fallback`.
+
+    `BASE_VERSION 2.8.0` (2026-12-06) adds the opt-in, default-OFF (`False`) post-vol
+    bounded pure-formula alpha tilt (`blend_enable_post_vol_alpha_tilt`,
+    `blend_post_vol_alpha_tilt_gamma=0.20`) via `_compute_post_vol_alpha_tilt_z(...)`
+    between cooldown/cap clamping and `min_entry_bars` / `PortfolioSequencer` (`AB4`).
     """
 
-    BASE_VERSION: str = "2.7.0"
+    BASE_VERSION: str = "2.8.0"
     version: str = "1.0.0"
 
     def __init__(
@@ -283,7 +342,7 @@ class BaseBlendAllocationStrategy(AllocationTemplate):
             self.config = config
         self.param_prefix = param_prefix
         self.alt_param_prefixes = alt_param_prefixes or []
-        self.base_version: str = base_version or getattr(self.__class__, "BASE_VERSION", "2.7.0")
+        self.base_version: str = base_version or getattr(self.__class__, "BASE_VERSION", "2.8.0")
         strat_version: str = version or getattr(self.__class__, "version", "1.0.0")
         tags = factor_tags or [
             "regime_trend_strength",
@@ -977,6 +1036,10 @@ class BaseBlendAllocationStrategy(AllocationTemplate):
         enable_vp_confluence_sizing = _confluence_gates["anchor3_vp_confluence_sizing"]
         enable_spring_fast_entry = self.resolve_param(p, "enable_spring_fast_entry", False, bool)
         enable_structural_chandelier_stop = self.resolve_param(p, "enable_structural_chandelier_stop", False, bool)
+        enable_post_vol_alpha_tilt = self.resolve_param(p, "enable_post_vol_alpha_tilt", False, bool)
+        post_vol_alpha_tilt_gamma = float(
+            np.clip(self.resolve_param(p, "post_vol_alpha_tilt_gamma", 0.20, float), 0.0, 0.5)
+        )
 
         symbols = list(universe.keys())
         if not symbols:
@@ -1006,6 +1069,10 @@ class BaseBlendAllocationStrategy(AllocationTemplate):
         master_index = _aligned_master_index_helper(universe, risky_symbols)
         if master_index is None or len(master_index) == 0:
             return pd.DataFrame()
+
+        post_vol_tilt_panel: Optional[pd.DataFrame] = None
+        if enable_post_vol_alpha_tilt and post_vol_alpha_tilt_gamma > 0.0:
+            post_vol_tilt_panel = _compute_post_vol_alpha_tilt_z(universe, master_index, risky_symbols)
 
         # Step 1: Precompute market breadth, 10d thrust, ROC, 50d trend, 20d slope, volume surge, and ATR
         breadth_matrix = pd.DataFrame(index=master_index, columns=risky_symbols, dtype=float)
@@ -1903,6 +1970,26 @@ class BaseBlendAllocationStrategy(AllocationTemplate):
                     raw_w[s] = 0.0
                 elif raw_w[s] > effective_cap:
                     raw_w[s] = effective_cap
+
+            # AB4: Opt-in post-vol bounded pure-formula alpha tilt (default OFF)
+            if post_vol_tilt_panel is not None and not is_emergency:
+                _tilt_dt = master_index[t]
+                _active_risky = [s for s in risky_symbols if float(raw_w[s]) > 1e-12]
+                if _active_risky and _tilt_dt in post_vol_tilt_panel.index:
+                    _pre_sum = float(sum(float(raw_w[s]) for s in _active_risky))
+                    _z_row = post_vol_tilt_panel.loc[_tilt_dt]
+                    _tilted = {}
+                    for s in _active_risky:
+                        _zv = float(_z_row[s]) if s in _z_row.index and np.isfinite(_z_row[s]) else 0.0
+                        _mult = 1.0 + post_vol_alpha_tilt_gamma * float(np.clip(_zv, -2.0, 2.0))
+                        _tilted[s] = max(0.0, float(raw_w[s]) * _mult)
+                    _t_sum = float(sum(_tilted.values()))
+                    if _t_sum > 1e-12:
+                        _scale = _pre_sum / _t_sum
+                        for s in _active_risky:
+                            raw_w[s] = min(effective_cap, _tilted[s] * _scale)
+                        if cash_proxy in symbols:
+                            raw_w[cash_proxy] = max(0.0, 1.0 - float(raw_w[risky_symbols].sum()))
 
             # Pre-emptive Entry Confirmation Filter ("avoid 1-day trading by not entering")
             if min_entry_bars > 1:

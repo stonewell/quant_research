@@ -1017,6 +1017,8 @@ class StrategyConfig:
     blend_enable_vp_confluence_sizing: bool = False      # anchor 3
     blend_enable_spring_fast_entry: bool = False         # anchor 4
     blend_enable_structural_chandelier_stop: bool = False  # anchor 5
+    blend_enable_post_vol_alpha_tilt: bool = False       # AB4 post-vol bounded pure-formula alpha tilt
+    blend_post_vol_alpha_tilt_gamma: float = 0.20        # AB4 tilt strength in [0.0, 0.5]
 
     # Modular Blend base enhancement aliases (unprefixed versions for convenience)
     enable_structural_regime: Optional[bool] = None
@@ -1421,6 +1423,10 @@ class StrategyConfig:
             raise ValueError(f"StrategyConfig.blend_adaptive_shrinkage must be between 0 and 1, got {self.blend_adaptive_shrinkage}")
         if self.blend_max_assets_per_sector <= 0:
             raise ValueError(f"StrategyConfig.blend_max_assets_per_sector must be > 0, got {self.blend_max_assets_per_sector}")
+        if not (0.0 <= float(self.blend_post_vol_alpha_tilt_gamma) <= 0.5):
+            raise ValueError(
+                f"StrategyConfig.blend_post_vol_alpha_tilt_gamma must be in [0.0, 0.5], got {self.blend_post_vol_alpha_tilt_gamma}"
+            )
 
         for pfx in ("crb", "cfsb", "ccsb", "cfssb", "cdhb", "blend"):
             val = getattr(self, f"{pfx}_min_holding_bars", None)
