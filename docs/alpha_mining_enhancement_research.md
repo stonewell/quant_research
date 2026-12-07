@@ -359,3 +359,18 @@ $$\max_{f \in \mathcal{G}} \mathbb{E}\left[ \text{RankIC}(f(X_t), y_{t \to t+k})
 2. **明确的正向/负向实证结论**：
    - **负向淘汰**：`vol_normalized_sector_excess`（`R3`）导致 Holdout IC 转负（`-0.0070`）、Sharpe 跌至 `+0.5812`，不建议替代 `raw_return`；
    - **后续聚焦**：`k=20` 长周期 + 浅树 Huber 正则（`max_depth=3, num_leaves=7, lambda_l2=10`）+ `OnlineCausalCJM` `hard_regime_slice`（在 `CJM-k20` 中将 OOS Sharpe 从 `0.9704` 跃升至 **`1.7799`**、CAGR 提至 **`60.12%`**、年化换手仅 **`10.39x`**）。
+
+### 6.6 P3 `importance_decay` 4×3 消融与 `china_1m_optimal` 固化
+
+针对 `R1` 在极短折尾验证集上 `early_stopping_rounds=20` 引起的特征权重震荡，P3 开展 **4 臂 × 3 种子**（`seed ∈ {42, 101, 2026}`）消融：
+
+| 消融臂 | `seed=42` (Pass / SR / `t` / `min_sp` / `drop`) | `seed=101` (Pass / SR / `t` / `min_sp` / `drop`) | `seed=2026` (Pass / SR / `t` / `min_sp` / `drop`) |
+| :--- | :---: | :---: | :---: |
+| `B1_fixed50_d3_l2_20` | `8/9` / `+1.836` / `+2.55` / `+0.486` / `1` | `5/9` / `+1.192` / `+2.28` / `-0.371` / `1` | `7/9` / `+2.259` / `+2.26` / `+0.690` / `3` |
+| `B2_fixed60_d2_l2_30` | `8/9` / `+1.901` / `+2.72` / `+0.257` / `4` | `6/9` / `+1.738` / `+2.16` / `-0.200` / `3` | `6/9` / `+1.959` / `+1.77` / `+0.491` / `3` |
+| **`B3_bagging5_fixed50_d3_l2_20`** | **`8/9` / `+2.027` / `+2.82` / `+0.486` / `1`** | **`5/9` / `+1.314` / `+2.02` / `-0.257` / `1`** | **`7/9` / `+2.225` / `+2.35` / `+0.762` / `1`** |
+| `B4_k20_bagging5_fixed50_d3_l2_20` | `8/9` / `+1.706` / `+2.33` / `+0.333` / `2` | `8/9` / `+1.244` / `+2.93` / `+0.548` / `1` | `3/9` / `+1.084` / `-0.19` / `+0.405` (`alarm=False`) / `0` |
+
+- **`CJM-k20` `seed=101` 复现（B1 固定轮数）**：`static_baseline` SR `+0.937` / CAGR `+19.05%` / IC `+0.0553` (`t_hac=+2.02`)；`hard_regime_slice` SR `+0.881` / CAGR `+15.65%` / MaxDD `17.61%` / AnnTO `9.54x`。
+- **`B3_bagging5_fixed50_d3_l2_20` 3-Fold Rolling WF**（`n_ers_draws=50`）：SR **`+1.031`**，CAGR **`+19.56%`**，MaxDD `19.54%`，AnnTO `14.54x`，OOF IC **`+0.0391`**（`t_hac=+1.93`），**DSR = `1.0000`**，**ERS = `0.94 / trusted=True`**。
+- **工程固化结论**：`B3` 在 **3/3** 种子上均突破 `t >= 2.0`（均值 SR `+1.855`，CAGR `+50.59%`，`drop_top3=1`），已固化为 `AlphaMiningConfig.china_1m_optimal()` 与 `CombinerConfig.n_bagging_seeds`（默认 `1` 保持向后兼容，`china_1m_optimal` 设为 `5`），并暴露 `--profile china_1m_optimal` 与 `--n-bagging-seeds` CLI 参数。

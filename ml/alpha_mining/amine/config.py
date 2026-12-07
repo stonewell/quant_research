@@ -180,6 +180,7 @@ class CombinerConfig:
     ridge_alpha: float = 10.0
     ridge_halflife: int = 20
     hybrid_ridge_weight: float = 0.5
+    n_bagging_seeds: int = 1
     deterministic: bool = True
     num_threads: int = 1
     force_col_wise: bool = True
@@ -238,6 +239,10 @@ class CombinerConfig:
         if not (0.0 <= self.hybrid_ridge_weight <= 1.0):
             raise ValueError(
                 f"CombinerConfig.hybrid_ridge_weight must be in [0, 1], got {self.hybrid_ridge_weight}"
+            )
+        if self.n_bagging_seeds < 1:
+            raise ValueError(
+                f"CombinerConfig.n_bagging_seeds must be >= 1, got {self.n_bagging_seeds}"
             )
         self.eval_at = tuple(int(k) for k in self.eval_at)
 
@@ -483,3 +488,56 @@ class AlphaMiningConfig:
         }
         defaults.update(kwargs)
         return cls(**defaults)
+
+    @classmethod
+    def china_1m_optimal(
+        cls,
+        seed: int = 42,
+        holding_period: int = 10,
+    ) -> "AlphaMiningConfig":
+        """P3-verified optimal 100-stock / 1M RMB China A-share profile (B3_bagging5_fixed50_d3_l2_20)."""
+        k = int(holding_period)
+        return cls(
+            holding_period=k,
+            exec_lag=1,
+            rebalance_every=k,
+            top_n=15,
+            exit_rank_n=30,
+            weighting_mode="inv_vol",
+            max_sector_weight=0.25,
+            china_trading=True,
+            min_shares=100,
+            initial_capital=1_000_000.0,
+            filter_concept_drift=True,
+            seed=seed,
+            gp=GPConfig(
+                population_size=150,
+                n_generations=15,
+                top_k=10,
+                dimensionless_terminals_only=True,
+                sequential_residual=True,
+                require_half_sign_consistency=True,
+                min_discovery_t=2.0,
+                seed=seed,
+            ),
+            cv=PurgedCVConfig(
+                n_splits=5,
+                embargo_days=5,
+                min_train_dates=30,
+                min_test_dates=15,
+            ),
+            combiner=CombinerConfig(
+                combiner_type="lgbm",
+                objective="huber",
+                max_depth=3,
+                num_leaves=7,
+                lambda_l2=20.0,
+                feature_fraction=0.8,
+                min_child_samples=200,
+                num_boost_round=50,
+                early_stopping_rounds=None,
+                winsorize_mad=True,
+                n_bagging_seeds=5,
+                seed=seed,
+            ),
+        )

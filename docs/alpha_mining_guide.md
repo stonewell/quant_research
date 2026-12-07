@@ -196,6 +196,26 @@ uv run python -c "import importlib.util as u, sys; sys.exit(u.find_spec('lightgb
      最终被交易印花税与滑点彻底吞噬超额。
    - **铁律**：严禁未经平滑缓冲直接将短周期微观 Alpha 因子与主航道波段策略生硬融合。
 
+### 3.4 AlphaMiningStrategy 信号更新机制与双频解耦实践（低频重训 + 每日增量推理）
+
+1. **`AlphaMiningStrategy` 是无状态只读消费壳**：
+   - `AlphaMiningStrategy`（`v1.2.0`，零 `lightgbm` 导入）本身不触发任何训练或因子挖掘；
+   - 重跑 `run_alpha_mining.py` 永不修改策略源码，仅向 `--output-dir` 输出新的 `oof_scores.csv` 与 `alpha_mining_report.json`。
+
+2. **重跑确定性与区间滚动规律**：
+
+   | 重跑条件 | 输出行为与 `score_panel` 变化 |
+   | :--- | :--- |
+   | 同数据区间 + 同参数 + 同 `--seed` | 100% 确定性逐位复现，因子组合、组合器权重与 `oof_scores.csv` 完全一致 |
+   | 同区间换 `--seed` | 遗传编程进化出不同的因子组合与全新的 `score_panel` |
+   | 更换或滚动扩展数据区间 | 三段切分 / Rolling WF 窗口整体前移，重新挖掘因子并拟合组合器，生成全新 `score_panel` 快照 |
+
+   > 仅当把新生成的 `score_panel` 注入 `AlphaMiningStrategy(score_panel=...)` 时，策略的信号输入与目标持仓才会随之更新。
+
+3. **正确做法（双频解耦，严禁每日重跑 GP 进化）**：
+   - **低频重训（如每季度 / 每半年）**：在隔离环境 `ml/alpha_mining/.venv` 中重跑 GP 进化与 Stage-2 组合器拟合，经 Rule-9 门禁验证通过后，冻结因子公式库与组合器权重；
+   - **每日增量推理（Stage-0）**：每日收盘后仅使用已冻结的因子公式与组合器，对最新行情推理出当日横截面打分并追加至 `score_panel`（校验 `max_score_date >= as_of_date`），再交由主环境 `pipeline/.venv` 中的 `AlphaMiningStrategy` 结合 Rank Hysteresis（`15 -> 30`）生成稀疏目标权重与实盘订单。
+
 ---
 
 ## 4. 可直接执行的命令行实操手册
@@ -363,6 +383,11 @@ for k, v in gate.get("checks", {}).items():
 | **滚动 WF 评估** | `--rolling-wf` | `False` | 开启多折 Rolling Walk-Forward + 单次 ERS/DSR |
 | **只读缓存开关** | `--cache-read-only` / `--no-cache-read-only` | `True` | DuckDB 缓存默认只读打开，严防污染生产库 |
 | **禁用缓存** | `--no-cache` | `False` | 彻底禁用共享 DuckDB OHLCV 缓存 |
+| **预设配置档** | `--profile` | `default` | 可选 `default`、`small_data`、`china_1m_optimal`（固化 P3 最优 100 股 1M RMB 参数） |
+| **Bagging 种子数** | `--n-bagging-seeds` | `None` (`1`/`5`) | LightGBM 每折多种子 Bagging 数量（`china_1m_optimal` 默认 `5`） |
+| **提升树轮数** | `--num-boost-round` | `None` (`300`/`50`) | LightGBM 固定迭代轮数 |
+| **树深 / 叶数** | `--max-depth` / `--num-leaves` | `None` | LightGBM 树深与最大叶数上限 |
+| **L2 正则 / 列采样** | `--lambda-l2` / `--feature-fraction` | `None` | LightGBM L2 正则系数与列采样比例 |
 | **轻量冒烟配置** | `--small-data` | `False` | 快速离线冒烟参数缩减配置 |
 | **确定性种子** | `--seed` | `42` | 随机数发生器种子，保证 100% 实验可复现 |
 | **输出目录** | `--output-dir` | `ml/alpha_mining/results` | `alpha_mining_report.json` 与 `oof_scores.csv` 输出目录 |

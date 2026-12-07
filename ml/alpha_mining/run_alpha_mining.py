@@ -60,8 +60,28 @@ RESULTS_DIR = default_results_dir(__file__)
 DATA_DIR = shared_data_dir()
 
 
+class _TrackingArgumentParser(argparse.ArgumentParser):
+    """ArgumentParser that records which destinations were explicitly set on CLI."""
+
+    def parse_known_args(self, args=None, namespace=None):
+        ns, rem = super().parse_known_args(args=args, namespace=namespace)
+        sup_ns = argparse.Namespace()
+        orig_defaults = {a.dest: a.default for a in self._actions}
+        try:
+            for a in self._actions:
+                if a.dest != "help":
+                    a.default = argparse.SUPPRESS
+            sup_ns, _ = super().parse_known_args(args=args, namespace=sup_ns)
+        finally:
+            for a in self._actions:
+                if a.dest in orig_defaults:
+                    a.default = orig_defaults[a.dest]
+        setattr(ns, "_explicit_dests", frozenset(vars(sup_ns).keys()))
+        return ns, rem
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(
+    p = _TrackingArgumentParser(
         description="ML1 Two-Stage Genetic Programming + LightGBM Alpha Mining Pipeline"
     )
     add_universe_cli_args(p, default_universe=DEFAULT_UNIVERSE)
@@ -143,6 +163,20 @@ def build_arg_parser() -> argparse.ArgumentParser:
                    help="(MS8) Top-quantile label gain multiplier when --asymmetric-long-only is enabled (default: 2.0)")
     p.add_argument("--filter-adversarial-drift", action="store_true", default=False,
                    help="(MS8) Automatically drop GP features with adversarial drift AUC > threshold (discovery vs combiner ONLY, never peeking at holdout) before Stage-2 fitting")
+    p.add_argument("--n-bagging-seeds", type=int, default=None,
+                   help="Number of LightGBM bagging seeds per fold (default: profile default, 1 or 5)")
+    p.add_argument("--num-boost-round", type=int, default=None,
+                   help="LightGBM boosting rounds (default: profile default, 300 or 50)")
+    p.add_argument("--max-depth", type=int, default=None,
+                   help="LightGBM max tree depth (default: profile default)")
+    p.add_argument("--num-leaves", type=int, default=None,
+                   help="LightGBM max leaves per tree (default: profile default)")
+    p.add_argument("--lambda-l2", type=float, default=None,
+                   help="LightGBM L2 regularization weight (default: profile default)")
+    p.add_argument("--feature-fraction", type=float, default=None,
+                   help="LightGBM column subsampling fraction (default: profile default)")
+    p.add_argument("--profile", choices=["default", "small_data", "china_1m_optimal"], default="default",
+                   help="Named configuration profile (default: default; small_data or china_1m_optimal)")
     p.add_argument("--small-data", action="store_true",
                    help="Use compact GP/LightGBM/CV profile for fast synthetic runs")
     p.add_argument("--seed", type=int, default=42, help="Deterministic RNG seed (default: 42)")
@@ -152,8 +186,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 
 def build_config_from_args(args: argparse.Namespace) -> AlphaMiningConfig:
-    if args.small_data:
+    profile = "small_data" if getattr(args, "small_data", False) else getattr(args, "profile", "default")
+    explicit = getattr(args, "_explicit_dests", None)
+    parser_defaults = build_arg_parser() if explicit is None else None
+
+    def _pick(dest: str, base_val):
+        val = getattr(args, dest, None)
+        if explicit is not None:
+            return val if dest in explicit else base_val
+        if profile == "china_1m_optimal" and parser_defaults is not None:
+            dflt = parser_defaults.get_default(dest)
+            return base_val if val == dflt else val
+        return base_val if val is None else val
+
+    if profile == "small_data":
         base = AlphaMiningConfig.small_data(seed=args.seed)
+    elif profile == "china_1m_optimal":
+        k_val = int(_pick("holding_period", 10))
+        base = AlphaMiningConfig.china_1m_optimal(seed=args.seed, holding_period=k_val)
     else:
         base = AlphaMiningConfig(seed=args.seed)
 
@@ -170,55 +220,62 @@ def build_config_from_args(args: argparse.Namespace) -> AlphaMiningConfig:
         top_k=args.top_k_factors if args.top_k_factors is not None else base.gp.top_k,
         include_ms_terminals=include_ms,
         ms_lookback=int(getattr(args, "ms_lookback", base.gp.ms_lookback)),
-        min_discovery_t=float(getattr(args, "min_discovery_t", base.gp.min_discovery_t)),
-        sequential_residual=bool(getattr(args, "sequential_residual", False)),
-        require_half_sign_consistency=bool(getattr(args, "require_half_sign_consistency", False)),
-        dimensionless_terminals_only=bool(getattr(args, "dimensionless_terminals_only", False)),
+        min_discovery_t=float(_pick("min_discovery_t", base.gp.min_discovery_t)),
+        sequential_residual=bool(_pick("sequential_residual", base.gp.sequential_residual)),
+        require_half_sign_consistency=bool(
+            _pick("require_half_sign_consistency", base.gp.require_half_sign_consistency)
+        ),
+        dimensionless_terminals_only=bool(
+            _pick("dimensionless_terminals_only", base.gp.dimensionless_terminals_only)
+        ),
         seed=args.seed,
     )
     cv_cfg = PurgedCVConfig(
         n_splits=args.n_splits if args.n_splits is not None else base.cv.n_splits,
-        embargo_days=args.embargo_days,
+        embargo_days=int(_pick("embargo_days", base.cv.embargo_days)),
         train_side=base.cv.train_side,
         min_train_dates=base.cv.min_train_dates,
         min_test_dates=base.cv.min_test_dates,
     )
     comb_cfg = CombinerConfig(
-        objective=args.objective,
-        max_depth=base.combiner.max_depth,
-        num_leaves=base.combiner.num_leaves,
+        objective=str(_pick("objective", base.combiner.objective)),
+        max_depth=int(args.max_depth) if getattr(args, "max_depth", None) is not None else base.combiner.max_depth,
+        num_leaves=int(args.num_leaves) if getattr(args, "num_leaves", None) is not None else base.combiner.num_leaves,
         learning_rate=base.combiner.learning_rate,
-        num_boost_round=base.combiner.num_boost_round,
+        num_boost_round=int(args.num_boost_round) if getattr(args, "num_boost_round", None) is not None else base.combiner.num_boost_round,
+        feature_fraction=float(args.feature_fraction) if getattr(args, "feature_fraction", None) is not None else base.combiner.feature_fraction,
+        lambda_l2=float(args.lambda_l2) if getattr(args, "lambda_l2", None) is not None else base.combiner.lambda_l2,
         min_child_samples=base.combiner.min_child_samples,
         asymmetric_long_only=bool(getattr(args, "asymmetric_long_only", False)),
         long_leg_weight_multiplier=float(
             getattr(args, "long_leg_weight_multiplier", base.combiner.long_leg_weight_multiplier)
         ),
-        combiner_type=str(getattr(args, "combiner_type", base.combiner.combiner_type)),
-        winsorize_mad=bool(getattr(args, "winsorize_mad", base.combiner.winsorize_mad)),
-        early_stopping_rounds=getattr(args, "early_stopping_rounds", base.combiner.early_stopping_rounds),
+        combiner_type=str(_pick("combiner_type", base.combiner.combiner_type)),
+        winsorize_mad=bool(_pick("winsorize_mad", base.combiner.winsorize_mad)),
+        early_stopping_rounds=_pick("early_stopping_rounds", base.combiner.early_stopping_rounds),
+        n_bagging_seeds=int(args.n_bagging_seeds) if getattr(args, "n_bagging_seeds", None) is not None else base.combiner.n_bagging_seeds,
         seed=args.seed,
     )
     return AlphaMiningConfig(
-        holding_period=args.holding_period,
-        exec_lag=args.exec_lag,
-        label_mode=args.label_mode,
+        holding_period=int(_pick("holding_period", base.holding_period)),
+        exec_lag=int(_pick("exec_lag", base.exec_lag)),
+        label_mode=str(_pick("label_mode", base.label_mode)),
         sector_neutral=bool(args.sector_neutral),
         residual_min_obs=base.residual_min_obs,
         lowdin_for_gp_library=base.lowdin_for_gp_library,
         lowdin_for_combiner=bool(args.lowdin_combiner),
         filter_adversarial_drift=bool(getattr(args, "filter_adversarial_drift", False)),
-        filter_concept_drift=bool(getattr(args, "filter_concept_drift", False)),
-        top_n=args.top_n,
-        rebalance_every=getattr(args, "rebalance_every", None),
-        exit_rank_n=getattr(args, "exit_rank_n", None),
-        score_ema_span=getattr(args, "score_ema_span", None),
-        weighting_mode=getattr(args, "weighting_mode", "equal"),
-        max_sector_weight=getattr(args, "max_sector_weight", None),
-        china_trading=bool(getattr(args, "china_trading", False)),
-        min_shares=int(getattr(args, "min_shares", 1)),
-        initial_capital=float(getattr(args, "initial_capital", 100_000.0)),
-        rolling_wf=bool(getattr(args, "rolling_wf", False)),
+        filter_concept_drift=bool(_pick("filter_concept_drift", base.filter_concept_drift)),
+        top_n=int(_pick("top_n", base.top_n)),
+        rebalance_every=_pick("rebalance_every", base.rebalance_every),
+        exit_rank_n=_pick("exit_rank_n", base.exit_rank_n),
+        score_ema_span=_pick("score_ema_span", base.score_ema_span),
+        weighting_mode=str(_pick("weighting_mode", base.weighting_mode)),
+        max_sector_weight=_pick("max_sector_weight", base.max_sector_weight),
+        china_trading=bool(_pick("china_trading", base.china_trading)),
+        min_shares=int(_pick("min_shares", base.min_shares)),
+        initial_capital=float(_pick("initial_capital", base.initial_capital)),
+        rolling_wf=bool(_pick("rolling_wf", base.rolling_wf)),
         seed=args.seed,
         gp=gp_cfg,
         cv=cv_cfg,

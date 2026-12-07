@@ -193,6 +193,11 @@ Outputs written to `--output-dir`:
 | `--initial-capital` | `100000.0` | Initial portfolio capital (`1000000` recommended for 100-stock A-share pools) |
 | `--rolling-wf` | `false` | Run multi-fold Rolling Walk-Forward OOS benchmark with single ERS & DSR |
 | `--cache-read-only` / `--no-cache-read-only` | `true` | Open DuckDB cache in read-only mode so production DB is never written |
+| `--profile` | `default` | Named config profile: `default`, `small_data`, or `china_1m_optimal` (P3 100-stock/1M RMB optimal) |
+| `--n-bagging-seeds` | `None` (`1`/`5`) | Number of LightGBM bagging seeds per fold (`5` in `china_1m_optimal`) |
+| `--num-boost-round` | `None` (`300`/`50`) | LightGBM fixed boosting rounds |
+| `--max-depth` / `--num-leaves` | `None` | LightGBM tree depth / max leaves override |
+| `--lambda-l2` / `--feature-fraction` | `None` | LightGBM L2 regularization / column subsampling override |
 | `--small-data` | `false` | Use compact GP/LightGBM/CV profile for fast synthetic runs |
 | `--seed` | `42` | Deterministic RNG seed |
 | `--no-cache` | `false` | Disable shared DuckDB OHLCV caching |

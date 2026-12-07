@@ -282,3 +282,58 @@ def test_ml5_causal_linear_and_hybrid_combiners(combiner_type: str):
         )
         assert hold_nan.holdout_scores["S0"].isna().all()
         assert hold_nan.holdout_scores.drop(columns=["S0"]).notna().all().all()
+
+
+def test_p3_bagging_seeds_determinism_and_parity():
+    from amine.combiner import _BaggedLGBMBooster
+
+    factors, labels = _make_factor_and_label_panels(n_dates=130, n_syms=10, seed=83)
+    cv_cfg = PurgedCVConfig(
+        n_splits=3, embargo_days=3, train_side="past", min_train_dates=20, min_test_dates=10
+    )
+    cfg_base = CombinerConfig(
+        objective="huber",
+        max_depth=3,
+        num_leaves=7,
+        lambda_l2=20.0,
+        feature_fraction=0.8,
+        min_child_samples=5,
+        num_boost_round=20,
+        n_bagging_seeds=1,
+        seed=42,
+    )
+    res_1a = run_purged_cv_oof(factors, labels, cv_config=cv_cfg, combiner_config=cfg_base, h=6)
+    res_1b = run_purged_cv_oof(factors, labels, cv_config=cv_cfg, combiner_config=cfg_base, h=6)
+    pd.testing.assert_frame_equal(res_1a.oof_scores, res_1b.oof_scores)
+
+    cfg_bag3 = CombinerConfig(
+        objective="huber",
+        max_depth=3,
+        num_leaves=7,
+        lambda_l2=20.0,
+        feature_fraction=0.8,
+        min_child_samples=5,
+        num_boost_round=20,
+        n_bagging_seeds=3,
+        seed=42,
+    )
+    res_3a = run_purged_cv_oof(factors, labels, cv_config=cv_cfg, combiner_config=cfg_bag3, h=6)
+    res_3b = run_purged_cv_oof(factors, labels, cv_config=cv_cfg, combiner_config=cfg_bag3, h=6)
+    pd.testing.assert_frame_equal(res_3a.oof_scores, res_3b.oof_scores)
+    assert cfg_bag3.seed == 42 and cfg_bag3.n_bagging_seeds == 3
+
+    train_d = factors["f1"].index[:90]
+    hold_d = factors["f1"].index[100:]
+    hold3 = fit_predict_holdout(
+        factors,
+        labels,
+        train_dates=train_d,
+        holdout_dates=hold_d,
+        combiner_config=cfg_bag3,
+        h=6,
+        embargo=3,
+        all_dates=factors["f1"].index,
+    )
+    assert isinstance(hold3.booster, _BaggedLGBMBooster)
+    assert len(hold3.booster.boosters) == 3
+    assert np.isfinite(hold3.holdout_scores.to_numpy(dtype=float)).all()

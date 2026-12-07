@@ -3859,6 +3859,26 @@ Track MS 确立**零存量污染、零 `BASE_VERSION = 2.0.0` 变更、零 58 �
 
 ---
 
+### 2.41 Alpha Mining 因子与模块化 Blend 策略（CFSB）融合两阶段验证队列（`AB1`–`AB4`，共 4 项 = 0 `[x]` + 4 `[ ]`）
+
+> **Rule 8 交叉引用与架构否决声明（2026-12-06 登记，只追加、零生产代码改动）**：
+> - `MS28` / `docs/version.md` §66：`N=100` 下 `entry_threshold=0.05` 截断与边界震荡教训，**严禁引入无滞后带硬 `Top-K`**。
+> - `LV8` / `LV20`：`CFSB` `reversal` 空桶陷阱与 `_classify_sub_strategy_styles()` 未映射标签回归教训。
+> - `L2.*`：严格防范双重波动率缩放与双重持仓惯性（`apply_asset_inertia`）。
+> - `docs/version.md` §7：`resolve_param` 裸名碰撞与 `p["weighting_mode"]` 崩溃防护（子策略参数必须前缀化）。
+> - `docs/version.md` §8：`CFSB` 锁定 `blend_weighting_mode="regime_ic_ir_hybrid"`，不得覆盖。
+> - `ML1`–`ML8`（§2.38）：两阶段 GP + LightGBM 截面 Alpha 挖掘基线与契约。
+> - **明确否决范式 B**：禁止将 `AlphaMiningStrategy` 直接塞入 `CFSB.get_sub_strategies()`（避免 `lightgbm` 运行时耦合、`resolve_param` 碰撞、空桶错配与双重风控叠加）。
+
+| 任务编号 | 状态 | 任务名称 | 涉及核心文件与符号 | 核心交付内容与验收标准 | 规模 | 前置依赖 |
+| :--- | :---: | :--- | :--- | :--- | :---: | :--- |
+| **`AB1`** | `[ ]` | Phase 1 — Stage 1A 只读 6 臂离线对比验证（范式 D 与范式 C）<br>（Tier P2，优先级 **中**） | 只读离线验证脚本（`cache_read_only=True`）<br>`pipeline/research/blend/blend_base.py:1906`<br>`OrderNettingEngine` | 1. 范围与配置：`N=100`、100 万 RMB、`cache_read_only=True`、`469` 日严格因果 OOS / 6 个 ~78 日子折，零生产代码改动；<br>2. 同步检验 **范式 D**（`D1_static_50_50` / `D2_inv_vol_60d`）与 **范式 C**（`C1_post_vol_tilt`，$\gamma=0.20$ at `blend_base.py:1906`）vs `B0` / `EW` / `AM0`；<br>3. 落实 Rule 10 三大判别探针：`SUB_THRESHOLD` 挽救数、`OrderNettingEngine` 交叉省费 `Crossed_Shares` / `FrictionSavings`、`C1` $\gamma=0.0$ 逐位一致与 $\gamma=0.20$ 活跃权重和不变性；<br>4. 校验并记录 `data/cache.duckdb` MD5，确认只读无写入。 | **M** | `ML1`–`ML8` |
+| **`AB2`** | `[ ]` | Phase 1 — Stage 1B 18 折因果 WF 黄金标准与 6-Gate 准出终审<br>（Tier P2，优先级 **中**） | `2016–2026` 隔离库只读 18 折 WF<br>6-Gate 准出审计脚本 | 1. 范围与配置：`2016–2026` 隔离库、`N=100`、100 万 RMB，同步检验 **范式 D** 与 **范式 C**，零生产代码改动；<br>2. 预注册 $M=6$ 准出硬门禁：$\Delta\text{SR} \ge +0.15$、$\ge 14/18$ 胜折、$t \ge 2.0$、$\text{DSR} \ge 0.95$、单次 ERS `trusted=True`、0/25/50 bps 均正超额、年化换手 $\le 24\times$（目标 $\le 12\times$）、LOO 最大夏普跌幅 $< 35\%$；<br>3. 范式 C 须额外通过 `N=20` 200k RMB 18 折零退化回归；<br>4. 未过门禁严格按 Rule 9 负结果闭环，不得合并进入生产路径。 | **L** | `AB1` |
+| **`AB3`** | `[ ]` | Phase 2A — 范式 D（`CFSB` + `AlphaMining` Book-of-Books + `OrderNettingEngine`）工程化与 Rule-11 实盘 Parity 落地<br>（Tier P3，优先级 **低**） | `common/strategy_spec.py`（`alpha_mining_spec`）<br>`ml/alpha_mining/`（Stage-0 导出器）<br>`AlphaMiningStrategy`（`am_*` 前缀化） | 1. `common/strategy_spec.py` 新增 `alpha_mining_spec`（保持零 `lightgbm` 导入）与 `score_panel` 新鲜度硬门禁；<br>2. `ml/alpha_mining/` 落地 Stage-0 离线导出器（对齐 Rule 11 回测/实盘双端同源输入）；<br>3. `AlphaMiningStrategy` 参数全面 `am_*` 前缀化并按 Rule 7 升级版本 `1.2.0 -> 1.3.0`；<br>4. 保持 `BASE_VERSION=2.7.0` 与 `CFSB=1.8.0` 零侵入。 | **M** | `AB2`（范式 D 通过 6-Gate） |
+| **`AB4`** | `[ ]` | Phase 2B — 范式 C（`blend_base.py:1906` 后置有界纯公式 Alpha Tilt）工程化落地<br>（Tier P3，优先级 **低**） | `pipeline/research/blend/blend_base.py:1906`<br>全部 6 个 Blend 子类<br>`pipeline/research_strategy/run_research_strategy.py --dump-strategies`<br>`docs/version.md` | 1. 仅在 `AB2` 范式 C 通过 `N=100` 6-Gate 且 `N=20` 零退化回归后准入；<br>2. 在 `blend_base.py:1906` 落地后置有界纯公式 Alpha Tilt，按 Rule 7 同步升级 `BASE_VERSION 2.7.0 -> 2.8.0` 及全部 6 个 Blend 子类版本号；<br>3. 重跑 `--dump-strategies` 并校验 `CFSB` 仍锁定保留 `blend_weighting_mode="regime_ic_ir_hybrid"`；<br>4. 同步更新版本单测与 `docs/version.md` 中文变更归档。 | **M** | `AB2`（范式 C 通过 `N=100` 6-Gate 且 `N=20` 零退化） |
+
+---
+
 ## 三、 六级主优先级执行路线图与并行波次编排（`Tier P0` $\to$ `Tier P5`）
 
 ```mermaid

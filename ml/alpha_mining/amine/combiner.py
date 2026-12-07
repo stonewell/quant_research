@@ -22,8 +22,8 @@ Design Notes:
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from typing import Dict, List, Mapping, Optional, Tuple
+from dataclasses import dataclass, field, replace
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 import lightgbm as lgb
 import numpy as np
@@ -53,7 +53,7 @@ class HoldoutResult:
     holdout_scores: pd.DataFrame
     feature_importance: Dict[str, float]
     feature_names: List[str]
-    booster: Optional[lgb.Booster] = field(default=None, repr=False)
+    booster: Optional[Any] = field(default=None, repr=False)
 
 
 def _cs_zscore_preserve_nan(
@@ -300,14 +300,30 @@ def _extract_gain_importance(
     return {name: float(val) for name, val in zip(feature_names, gains)}
 
 
-def _train_lgbm_booster(
+class _BaggedLGBMBooster:
+    """Multi-seed LightGBM booster ensemble averaging predictions and gain importances."""
+
+    def __init__(self, boosters: List[lgb.Booster]) -> None:
+        self.boosters = boosters
+
+    def predict(self, x_mat: np.ndarray) -> np.ndarray:
+        return np.mean([b.predict(x_mat) for b in self.boosters], axis=0)
+
+    def feature_importance(self, importance_type: str = "gain") -> np.ndarray:
+        return np.mean(
+            [b.feature_importance(importance_type=importance_type) for b in self.boosters],
+            axis=0,
+        )
+
+
+def _train_single_lgbm_booster(
     train_df: pd.DataFrame,
     feature_names: List[str],
     comb_cfg: CombinerConfig,
     *,
     h: int,
 ) -> lgb.Booster:
-    """Train native LightGBM with optional purged validation split for early stopping."""
+    """Train a single native LightGBM booster with optional purged validation split."""
     lgb_params = comb_cfg.to_lgb_params()
     if comb_cfg.early_stopping_rounds is not None:
         u_dates = np.sort(train_df["date"].unique())
@@ -339,6 +355,31 @@ def _train_lgbm_booster(
         train_ds,
         num_boost_round=comb_cfg.num_boost_round,
     )
+
+
+def _train_lgbm_booster(
+    train_df: pd.DataFrame,
+    feature_names: List[str],
+    comb_cfg: CombinerConfig,
+    *,
+    h: int,
+) -> Any:
+    """Train native LightGBM (single booster or ``n_bagging_seeds``-seed ensemble)."""
+    n_bags = int(comb_cfg.n_bagging_seeds)
+    if n_bags <= 1:
+        return _train_single_lgbm_booster(train_df, feature_names, comb_cfg, h=h)
+
+    base_seed = int(comb_cfg.seed)
+    boosters = [
+        _train_single_lgbm_booster(
+            train_df,
+            feature_names,
+            replace(comb_cfg, seed=base_seed + b, n_bagging_seeds=1),
+            h=h,
+        )
+        for b in range(n_bags)
+    ]
+    return _BaggedLGBMBooster(boosters)
 
 
 def _predict_causal_linear_scores(

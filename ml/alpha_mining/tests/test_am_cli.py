@@ -458,3 +458,62 @@ def test_ml6_ml7_cli_flags_china_trading_and_rolling_wf_benchmark():
     assert 0.0 <= oos["dsr"] <= 1.0
     assert "ers_percentile" in oos["ers"]
     assert "ers_passed" in oos["ers"]
+
+
+def test_p3_china_1m_optimal_profile_and_cli_flags():
+    assert not hasattr(GPConfig, "china_1m_optimal")
+    opt = AlphaMiningConfig.china_1m_optimal(seed=42)
+    assert opt.initial_capital == 1_000_000.0
+    assert opt.china_trading is True
+    assert opt.min_shares == 100
+    assert opt.holding_period == 10
+    assert opt.rebalance_every == 10
+    assert opt.top_n == 15
+    assert opt.exit_rank_n == 30
+    assert opt.weighting_mode == "inv_vol"
+    assert opt.max_sector_weight == 0.25
+    assert opt.filter_concept_drift is True
+    assert opt.gp.dimensionless_terminals_only is True
+    assert opt.gp.sequential_residual is True
+    assert opt.gp.require_half_sign_consistency is True
+    assert opt.gp.min_discovery_t == 2.0
+    assert opt.combiner.objective == "huber"
+    assert opt.combiner.max_depth == 3
+    assert opt.combiner.num_leaves == 7
+    assert opt.combiner.lambda_l2 == 20.0
+    assert opt.combiner.feature_fraction == 0.8
+    assert opt.combiner.min_child_samples == 200
+    assert opt.combiner.num_boost_round == 50
+    assert opt.combiner.early_stopping_rounds is None
+    assert opt.combiner.n_bagging_seeds == 5
+
+    parser = run_alpha_mining.build_arg_parser()
+    args = parser.parse_args(["--profile", "china_1m_optimal"])
+    cfg = run_alpha_mining.build_config_from_args(args)
+    assert cfg.initial_capital == 1_000_000.0
+    assert cfg.combiner.n_bagging_seeds == 5
+    assert cfg.combiner.objective == "huber"
+    assert cfg.top_n == 15
+
+    args_ovr = parser.parse_args([
+        "--profile", "china_1m_optimal",
+        "--objective", "lambdarank",
+        "--k", "5",
+        "--top-n", "5",
+        "--n-bagging-seeds", "3",
+        "--num-boost-round", "40",
+        "--max-depth", "2",
+        "--num-leaves", "4",
+        "--lambda-l2", "30.0",
+        "--feature-fraction", "0.6",
+    ])
+    cfg_ovr = run_alpha_mining.build_config_from_args(args_ovr)
+    assert cfg_ovr.combiner.objective == "lambdarank"
+    assert cfg_ovr.holding_period == 5
+    assert cfg_ovr.top_n == 5
+    assert cfg_ovr.combiner.n_bagging_seeds == 3
+    assert cfg_ovr.combiner.num_boost_round == 40
+    assert cfg_ovr.combiner.max_depth == 2
+    assert cfg_ovr.combiner.num_leaves == 4
+    assert cfg_ovr.combiner.lambda_l2 == 30.0
+    assert cfg_ovr.combiner.feature_fraction == 0.6
