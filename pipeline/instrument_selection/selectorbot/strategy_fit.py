@@ -408,6 +408,43 @@ def compute_strategy_profile_fit(
     return final_score
 
 
+def _reference_entry_cost_basis(universe: Dict[str, pd.DataFrame]) -> Dict[str, pd.Series]:
+    """`{symbol: date-indexed Close}` -- the RESEARCH/SEARCH cost-basis arm.
+
+    (2026-12-08, `BASE_VERSION 3.1.0`) `BaseBlendAllocationStrategy` refuses to
+    self-derive a risk-stop anchor from a bar's close and demands
+    `params["entry_cost_basis"][sym]` for every symbol it considers held (a scalar, or
+    a date-indexed `Series` resolved on the anchor bar). Without it a blend candidate
+    raises, and this pillar's per-symbol `except` would silently score it 0.0.
+
+    Selection is EXPLICIT here, not a silent fallback: this is a screening/search path
+    with no operator ledger, so the arm is `reference` -- the decision-day close, the
+    exact value the pre-3.1 kernel self-derived, which keeps every score bit-identical.
+    NOT `next_open`: that is the live/deliverable execution mode, not the search one.
+    """
+    basis: Dict[str, pd.Series] = {}
+    for symbol, frame in universe.items():
+        if isinstance(frame, pd.DataFrame) and not frame.empty and "Close" in frame.columns:
+            basis[symbol] = frame["Close"]
+    return basis
+
+
+def _params_with_reference_cost_basis(
+    universe: Dict[str, pd.DataFrame], params: dict
+) -> dict:
+    """`params` + the explicit `reference` cost-basis arm (shallow copy).
+
+    Never mutates the caller's dict (per-symbol loop shares one `params`). An
+    `entry_cost_basis` the caller already supplied is preserved verbatim -- an explicit
+    input always wins over this module's search convention.
+    """
+    if not isinstance(params, dict) or params.get("entry_cost_basis"):
+        return params
+    merged = dict(params)
+    merged["entry_cost_basis"] = _reference_entry_cost_basis(universe)
+    return merged
+
+
 def compute_strategy_simulation_fit(
     data: Dict[str, pd.DataFrame],
     strategy_instance: Any,
@@ -456,7 +493,9 @@ def compute_strategy_simulation_fit(
             mini_u = {sym: df}
 
         try:
-            weights = strategy_instance.generate_weights(mini_u, params)
+            weights = strategy_instance.generate_weights(
+                mini_u, _params_with_reference_cost_basis(mini_u, params)
+            )
             if weights is None or weights.empty:
                 results[sym] = {
                     "sim_sharpe": 0.0,

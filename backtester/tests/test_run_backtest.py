@@ -184,16 +184,16 @@ def test_arg_parser_strategy_params_default_and_override():
 
 
 def test_arg_parser_execution_price_default_and_override():
-    """(B3.1) `--execution-price` defaults to `close` and accepts the four modes.
+    """(B3.1) `--execution-price` defaults to `next_open` and accepts the next_* modes.
 
-    Defaulting to `close` is a correctness requirement, not a preference: the
-    pre-B3.1 engine fills on the signal bar's close, so any other default would
-    silently change every existing backtest's numbers.
+    `next_open` is the only supported fill convention since `close` (the pre-B3.1
+    signal-day fill) was RETIRED on 2026-12-08, so the default is also the mode
+    every existing result is comparable with.
     """
     args = build_arg_parser().parse_args(["--strategy-file", "strategy.json"])
-    assert args.execution_price == "close"
+    assert args.execution_price == "next_open"
 
-    for mode in ("close", "next_open", "next_vwap", "intraday_twap"):
+    for mode in ("next_open", "next_vwap", "intraday_twap"):
         args = build_arg_parser().parse_args(
             ["--strategy-file", "strategy.json", "--execution-price", mode]
         )
@@ -201,6 +201,12 @@ def test_arg_parser_execution_price_default_and_override():
 
     with pytest.raises(SystemExit):
         build_arg_parser().parse_args(["--strategy-file", "strategy.json", "--execution-price", "twap"])
+    # `close` is retired: the CLI refuses it outright rather than silently
+    # falling back to `next_open`.
+    with pytest.raises(SystemExit):
+        build_arg_parser().parse_args(
+            ["--strategy-file", "strategy.json", "--execution-price", "close"]
+        )
 
 
 def test_execution_price_is_threaded_into_both_backtest_modes(monkeypatch):
@@ -209,8 +215,8 @@ def test_execution_price_is_threaded_into_both_backtest_modes(monkeypatch):
     A parse-only test would not catch the value being dropped on the floor
     between the CLI and the engine -- so this spies on the engine itself, from
     `run_standard` AND from the walkforward fold evaluator, and also pins that a
-    legacy programmatic `args` object without the attribute still gets `close`
-    (the pre-B3.1 behavior).
+    legacy programmatic `args` object without the attribute still gets
+    `next_open` (the CLI default).
     """
     seen = []
     real = backtester.run_backtest.run_allocation_backtest
@@ -237,10 +243,10 @@ def test_execution_price_is_threaded_into_both_backtest_modes(monkeypatch):
     assert folds, "fixture must produce at least one fold"
     assert seen and all(v == "next_open" for v in seen), seen
 
-    # A pre-B3.1 caller (no attribute on its args namespace) keeps `close`.
+    # A legacy caller (no attribute on its args namespace) gets the default.
     seen.clear()
     run_standard(universe, template, params, MockArgs())
-    assert seen == ["close"]
+    assert seen == ["next_open"]
 
 
 class MockArgs:
@@ -294,7 +300,10 @@ def test_run_standard_max_drawdown_is_a_positive_magnitude():
 
     template = get_template("equal_weight")
     params = {"rebalance_freq_days": 100}  # single allocation on day 0, never rebalanced again
-    args = MockArgs()
+    # Lifecycle OFF: this test pins the DRAWDOWN SIGN convention on a known path,
+    # and the lifecycle's entry-confirmation gate would delay the entry past the
+    # peak, leaving no drawdown to measure at all.
+    args = MockArgs(enable_position_lifecycle=False)
 
     result = run_standard(universe, template, params, args)
 
@@ -457,12 +466,15 @@ def test_run_walkforward_warms_up_indicator_lookback_with_lifecycle_on():
     for fold in folds[1:]:
         assert fold["total_rebalances"] >= 1
         _assert_fold_log_covers_window(fold)
-    # Fold with full prebuffered history is actively invested from day 0. This is the
-    # assertion that catches the double-simulation bug directly: a re-simulated fold
-    # spends `guard_latency_bars` bars in PENDING_ENTRY_CONFIRM and opens at 0.0.
+    # Bar 0 of ANY run is all cash under `next_open` (the fold's first
+    # instruction is only queued there; `close` was retired 2026-12-08), so the
+    # discriminating bar is day 1: a warmed fold is invested on it, while a
+    # re-simulated fold spends `guard_latency_bars` in PENDING_ENTRY_CONFIRM and
+    # is still flat.
     w_df = folds[-1]["actual_weights"]
     total_w = w_df["A"] + w_df["B"]
-    assert total_w.iloc[0] >= 0.95 and total_w.iloc[0] <= 1.05
+    assert total_w.iloc[0] == pytest.approx(0.0)
+    assert total_w.iloc[1] >= 0.95 and total_w.iloc[1] <= 1.05
 
 
 def test_run_walkforward_fold1_uses_prebuffered_warmup_when_start_arg_provided():
@@ -510,8 +522,11 @@ def test_run_walkforward_fold1_uses_prebuffered_warmup_when_start_arg_provided_w
     assert folds[0]["start_date"] == start_date
     w_df = folds[0]["actual_weights"]
     total_w = w_df["A"] + w_df["B"]
-    # Seeded from prebuffered warmup, fully invested at day 0
-    assert total_w.iloc[0] >= 0.95 and total_w.iloc[0] <= 1.05
+    # Bar 0 is all cash under `next_open` (`close` retired 2026-12-08): the fold's
+    # first instruction is queued there and fills on bar 1, so bar 1 is where the
+    # seeded warmup shows up as fully invested.
+    assert total_w.iloc[0] == pytest.approx(0.0)
+    assert total_w.iloc[1] >= 0.95 and total_w.iloc[1] <= 1.05
     _assert_fold_log_covers_window(folds[0])
 
 
@@ -2014,12 +2029,16 @@ def test_walkforward_writes_walkforward_weights_csv(tmp_path, monkeypatch):
     unique_folds = list(df_weights["fold"].unique())
     assert unique_folds == list(range(1, len(unique_folds) + 1))
 
-    # 4. Verify post-execution weights sum to approximately 1.0
+    # 4. Verify post-execution weights sum to approximately 1.0. The FIRST bar
+    #    of every fold is all cash: under `next_open` the fold's day-0
+    #    instruction is queued and fills on day 1 (`close` was retired
+    #    2026-12-08).
     for fold in unique_folds:
         fold_rows = df_weights[df_weights["fold"] == fold]
         assert len(fold_rows) > 0
         total_w = fold_rows["AAPL"] + fold_rows["MSFT"]
-        assert (total_w >= 0.95).all() and (total_w <= 1.05).all()
+        assert total_w.iloc[0] == pytest.approx(0.0)
+        assert (total_w.iloc[1:] >= 0.95).all() and (total_w.iloc[1:] <= 1.05).all()
 
     # 5. Verify scalar metrics in walkforward_report.csv remain scalar
     report_path = results_dir / "walkforward_report.csv"
@@ -2060,22 +2079,27 @@ def test_walkforward_writes_walkforward_weights_csv_with_lifecycle_on(tmp_path, 
     unique_folds = list(df_weights["fold"].unique())
     assert len(unique_folds) >= 2
 
-    # Fold 1 starts at day 0 without warmup; once confirmed (day 1+), fully invested
-    # Fold 2+ has prebuffered warmup: day 0 is seeded, fully invested from day 0, no cold-start cash!
-    # This is exactly the shape a DOUBLE-simulated fold cannot produce: re-running the
-    # state machine over the already-filtered weights re-enters PENDING_ENTRY_CONFIRM and
-    # makes day 0 (and any later warm re-entry) read 0.0 again.
+    # Bar 0 is all cash on EVERY fold: under `next_open` the day-0 instruction is
+    # queued and fills on day 1 (`close` was retired 2026-12-08).
+    #   * Fold 1 has no warmup AND has to clear the lifecycle entry-confirmation
+    #     gate, so it is still flat on day 1 and invested from day 2.
+    #   * Fold 2+ has prebuffered warmup: the state machine is already seeded, so
+    #     day 1 -- the first bar the queued order can fill on -- is invested.
+    # That day-1 difference is exactly what a DOUBLE-simulated fold cannot
+    # produce: re-running the state machine over the already-filtered weights
+    # re-enters PENDING_ENTRY_CONFIRM and leaves day 1 at 0.0 as well.
     for fold in unique_folds:
         fold_rows = df_weights[df_weights["fold"] == fold]
         assert len(fold_rows) > 0
         total_w = fold_rows["AAPL"] + fold_rows["MSFT"]
         assert (total_w >= 0.0).all() and (total_w <= 1.05).all()
+        assert total_w.iloc[0] == pytest.approx(0.0)
         if fold == 1:
-            assert total_w.iloc[0] == 0.0
-            assert (total_w.iloc[1:] > 0.0).all()
+            assert total_w.iloc[1] == pytest.approx(0.0)
+            assert total_w.iloc[2] > 0.45
         else:
-            # Warmed folds have prebuffered state and are actively invested from day 0
-            assert total_w.iloc[0] >= 0.45
+            # Warmed folds are actively invested on the first FILLABLE bar.
+            assert total_w.iloc[1] >= 0.45
 
     # The roll-up lifecycle log must exist AND be populated: one record per
     # (fold bar, symbol). It used to be a header-only file because `eval_records`
@@ -2204,13 +2228,18 @@ def test_walkforward_fold_weights_are_simulated_exactly_once(tmp_path, monkeypat
 
     last_fold = df_weights[df_weights["fold"] == n_folds]
     last_total = last_fold["AAPL"] + last_fold["MSFT"]
-    # Single simulation: the warmed fold opens invested. Double: it re-enters
-    # PENDING_ENTRY_CONFIRM and opens at (or near) 0.0.
+    # Single simulation: the WARMED WEIGHTS are invested on day 0. Double: the
+    # state machine re-enters PENDING_ENTRY_CONFIRM and they start at (or near) 0.
     assert half.iloc[0] >= 0.95
     assert re_sim_total.iloc[0] < 0.05
-    assert last_total.iloc[0] >= 0.90, (
-        "the published fold opens flat -- that is the double-simulation signature "
-        "(seeded day-0 row wiped by a second entry-confirmation pass)"
+    # The published fold's first FILLABLE bar is day 1 -- day 0 is always cash
+    # under `next_open` (`close` retired 2026-12-08) -- so that is the bar the
+    # double-simulation signature shows up on.
+    assert last_total.iloc[0] == pytest.approx(0.0)
+    assert last_total.iloc[1] >= 0.90, (
+        "the published fold is flat on its first fillable bar -- that is the "
+        "double-simulation signature (seeded row wiped by a second "
+        "entry-confirmation pass)"
     )
 
     # (3) The roll-up artifact carries exactly the fold logs' rows.
@@ -2971,10 +3000,11 @@ def _strip_cost_anchor_audit(records):
     `--cost-anchor` stamps `entry_anchor_price` / `entry_anchor_source` on EVERY
     BUY record, in both arms, so a decision log produced without the knob is no
     longer byte-identical to one produced with it -- the difference is exactly
-    those two additive keys (the anchor VALUE is identical under
-    `--execution-price close`, only the arm LABEL differs). Comparisons that pin
-    WEIGHTS/DECISIONS therefore strip them; `_cost_anchor_values` below checks
-    that they still agree on the number.
+    those two additive keys. Comparisons that pin WEIGHTS/DECISIONS therefore
+    strip them; `_cost_anchor_values` below checks that they still agree on the
+    number (which is why the bare-simulator baseline in
+    `test_no_flag_restores_previous_behaviour` is handed the same fill anchor --
+    the retired `close` mode is gone, so the decision close is NOT the fill).
     """
     return [
         {k: v for k, v in rec.items() if not str(k).startswith("entry_anchor_")}
@@ -3096,17 +3126,28 @@ def test_no_flag_restores_previous_behaviour(monkeypatch):
     # (2) The pre-L2.63 baseline: the SAME simulator call, with the
     #     `market_breadths` keyword absent entirely (the historical signature).
     cfg = pl.resolve_position_lifecycle_config({}, MockArgs(lifecycle_enable_market_breadth=False))
+    # The anchor the engine would supply: `--cost-anchor fill` under the default
+    # `next_open` (the next session's execution price). Without it the bare
+    # simulator would anchor on the DECISION close, which is the `reference`
+    # ablation arm -- a different number, not a different flag behaviour.
+    from common.allocation_backtester import build_entry_anchor_prices
+
     baseline_weights, baseline_records = pl.simulate_position_lifecycle(
         universe=universe,
         target_weights=weights,
         cfg=cfg,
         market="other",
         cash_proxy=None,
+        entry_anchor_prices=build_entry_anchor_prices(
+            universe, weights.index, list(weights.columns)
+        ),
+        entry_anchor_source="fill",
     )
     assert _strip_cost_anchor_audit(explicit_off["lifecycle_records"]) == _strip_cost_anchor_audit(baseline_records)
-    # (Phase C) ...and the audit keys that were stripped are present on both
-    # sides and agree on the number: under `--execution-price close` the fill
-    # anchor IS the decision close, so only the arm label differs.
+    # (Phase C) ...and the audit keys that were stripped agree on the number.
+    # Under the retired `close` mode both sides anchored on the decision close, so
+    # this only proved the LABEL differed; under `next_open` the baseline had to be
+    # given the same fill anchor above for the numbers to agree at all.
     assert _cost_anchor_values(explicit_off["lifecycle_records"]) == _cost_anchor_values(baseline_records)
     _baseline_result = run_allocation_backtest_for_test(universe, baseline_weights, baseline_records)
     pd.testing.assert_frame_equal(

@@ -5,17 +5,18 @@ WHY THIS FILE EXISTS
 The backtest measures a position's hard stop / ATR trailing ladder against
 `AssetLifecycleState.entry_price`. Until Phase C that number was ALWAYS the
 decision-day close, because the lifecycle simulator runs before the ledger and
-was never told what the order actually paid -- under `--execution-price close`
-those two prices are the same, so nothing looked wrong; under `next_open` (or
-`next_vwap`) they differ by the overnight gap, and the stop was then measured
-against a price the portfolio never paid.
+was never told what the order actually paid -- under the since-RETIRED
+`--execution-price close` (2026-12-08) those two prices were the same, so
+nothing looked wrong; under `next_open` (the only mode now) they differ by the
+overnight gap, and the stop was then measured against a price the portfolio
+never paid.
 
-`--cost-anchor reference` (DEFAULT pending `CA1` Rule 9 adjudication; parity
-with live default `--use-operator-cost-basis=False`, AGENTS Rules 9 & 11) keeps
-the decision-day close (`account_state.entry_prices`) so pre-Phase-C backtest
-numbers stay unchanged until `CA1` adjudicates empirical value. `--cost-anchor
-fill` is the OPT-IN arm that hands the simulator the price the queued entry
-actually fills at, so the two anchors can be compared on one dataset.
+`--cost-anchor fill` (DEFAULT since 2026-12-08, owner ruling) hands the
+simulator the price the queued entry actually fills at, i.e. what the live
+operator cost basis records. `--cost-anchor reference` is the ABLATION arm: it
+keeps the decision-day close (`account_state.entry_prices`) so pre-Phase-C
+backtest numbers stay unchanged and the two anchors can be compared on one
+dataset.
 
 WHAT IS PINNED HERE
 -------------------
@@ -24,10 +25,11 @@ WHAT IS PINNED HERE
 2. `reference` leaves the kernel's decision-day close in place and is byte-
    identical to the pre-Phase-C engine (same equity curve, same weights, same
    decision log modulo the two additive audit keys).
-3. Under `--execution-price close` the two arms are identical BY CONSTRUCTION
-   (anchor == fill == decision close). That is stated as an assertion, not as a
-   claim of "harmlessness" -- the arm therefore has NO discriminating power in
-   that mode (AGENTS Rule 10), which is why case 4 runs under `next_open`.
+3. (Retired with the mode.) The old case pinned that `--execution-price close`
+   made the two arms identical BY CONSTRUCTION (anchor == fill == decision
+   close) and therefore unable to discriminate -- that case was DELETED with
+   `close`; there is no longer a mode where the fill price and the decision
+   close are the same number.
 4. DISCRIMINATING POWER (Rule 10): under `next_open`, on the SAME bars and the
    SAME prices, the reference arm hard-stops a name the fill arm holds, and the
    quantity that differs is `loss_pct` itself -- the number the stop gate
@@ -264,31 +266,13 @@ def test_reference_arm_keeps_the_decision_day_close_and_the_pre_phase_c_numbers(
 
 
 # --------------------------------------------------------------------------- #
-# 3. `close` mode: identical by construction -- and therefore NO discriminating
-#    power. Pinned so nobody runs the ablation there and reports "no effect".
-# --------------------------------------------------------------------------- #
-def test_close_mode_arms_are_identical_by_construction_and_so_cannot_discriminate():
-    fill = _run("close", "fill")
-    ref = _run("close", "reference")
-    assert fill["cost_anchor"] == "fill" and ref["cost_anchor"] == "reference"
-
-    pd.testing.assert_frame_equal(fill["equity_curve"], ref["equity_curve"], check_exact=True)
-    pd.testing.assert_frame_equal(fill["actual_weights"], ref["actual_weights"], check_exact=True)
-    assert len(_hard_stops(fill)) == len(_hard_stops(ref))
-
-    # Same ANCHOR VALUE on every entry (close == fill here); only the arm label
-    # differs. A zero delta in this mode proves the experiment is blind, NOT that
-    # the anchor is harmless -- see the `next_open` case below.
-    assert [r["entry_anchor_price"] for r in _buy_records(fill)] == [
-        r["entry_anchor_price"] for r in _buy_records(ref)
-    ]
-    assert [r["entry_anchor_source"] for r in _buy_records(fill)] == ["fill"] * len(_buy_records(fill))
-    assert [r["entry_anchor_source"] for r in _buy_records(ref)] == ["reference"] * len(_buy_records(ref))
-
-
-# --------------------------------------------------------------------------- #
-# 4. DISCRIMINATING POWER (Rule 10): the two arms disagree, and the quantity
+# 3. DISCRIMINATING POWER (Rule 10): the two arms disagree, and the quantity
 #    that disagrees is `loss_pct` itself -- the hard-stop gate's own input.
+#
+#    The old "`close` mode makes both arms identical by construction" case was
+#    DELETED with that mode (retired 2026-12-08): an experiment that cannot see
+#    the change is not evidence, and there is no longer a mode in which the fill
+#    price and the decision close are the same number.
 # --------------------------------------------------------------------------- #
 def test_reference_vs_fill_have_discriminating_power_on_next_open_data():
     fill = _run("next_open", "fill")
@@ -403,7 +387,7 @@ def test_live_parity_fill_anchor_and_reference_anchor_agree_with_the_live_path()
 # 6. Plumbing: modes are validated, the builder shifts to the fill bar, and the
 #    summary-level knob cannot be something else.
 # --------------------------------------------------------------------------- #
-def test_cost_anchor_mode_is_validated_and_default_is_reference():
+def test_cost_anchor_mode_is_validated_and_default_is_fill():
     import backtester.run_backtest as rb
 
     assert COST_ANCHOR_MODES == ("fill", "reference")
@@ -412,24 +396,22 @@ def test_cost_anchor_mode_is_validated_and_default_is_reference():
         run_allocation_backtest(
             universe, _sparse_weights(universe), cost_anchor="decision_close",
         )
-    # Default arm == reference (pending CA1 Rule 9 adjudication; parity with
-    # live default `--use-operator-cost-basis=False`).
+    # Default arm == fill (2026-12-08 owner ruling): the stop anchor is the price
+    # the entry order is actually filled at, the backtest twin of live's operator
+    # weighted fill cost. `reference` is the ablation arm now.
     default = run_allocation_backtest(
         universe, _sparse_weights(universe), enable_position_lifecycle=False,
     )
-    assert default["cost_anchor"] == "reference"
-    assert default["entry_anchor_source"] == "reference"
+    assert default["cost_anchor"] == "fill"
+    assert default["entry_anchor_source"] == "fill"
 
     parsed = rb.build_arg_parser().parse_args(["--strategy-file", "dummy.json"])
-    assert parsed.cost_anchor == "reference"
+    assert parsed.cost_anchor == "fill"
 
 
 def test_build_entry_anchor_prices_shifts_to_the_fill_bar_for_next_open():
     universe = _gap_universe()
     idx = next(iter(universe.values())).index
-
-    close_mode = build_entry_anchor_prices(universe, idx, [_SYMBOL], execution_price="close")
-    assert close_mode.iloc[_SIGNAL_BAR, 0] == pytest.approx(_REFERENCE_ENTRY)
 
     next_open = build_entry_anchor_prices(universe, idx, [_SYMBOL], execution_price="next_open")
     assert next_open.iloc[_SIGNAL_BAR, 0] == pytest.approx(_FILL_ENTRY)
@@ -462,17 +444,20 @@ def test_walkforward_warmup_anchor_matches_the_engine_anchor():
     assert rb._warmup_entry_anchor(
         universe, weights, SimpleNamespace(cost_anchor="reference", execution_price="next_open")
     ) is None
-    # Bare namespace with no `cost_anchor` attribute also defaults to `reference` -> None.
-    assert rb._warmup_entry_anchor(
+    # Bare namespace with no `cost_anchor` attribute follows the CLI default
+    # (`fill`) -> the matrix, not None.
+    bare = rb._warmup_entry_anchor(
         universe, weights, SimpleNamespace(execution_price="next_open")
-    ) is None
-
-    # `close` mode: the matrix is the close itself, so the warm-up and the
-    # in-engine path agree by value as well as by code path.
-    close_anchor = rb._warmup_entry_anchor(
-        universe, weights, SimpleNamespace(cost_anchor="fill", execution_price="close")
     )
-    assert close_anchor.iloc[_SIGNAL_BAR, 0] == pytest.approx(_REFERENCE_ENTRY)
+    assert bare is not None
+    assert bare.iloc[_SIGNAL_BAR, 0] == pytest.approx(_FILL_ENTRY)
+
+    # `close` is a RETIRED execution mode (2026-12-08): asking for it must fail
+    # loud rather than quietly produce a decision-close matrix.
+    with pytest.raises(ValueError, match="has been retired"):
+        rb._warmup_entry_anchor(
+            universe, weights, SimpleNamespace(cost_anchor="fill", execution_price="close")
+        )
 
 
 def test_gap_down_fill_resets_phantom_peak_for_atr_trailing_stop_while_gap_up_never_lifts_peak():

@@ -31,6 +31,22 @@ from scripts.run_live_strategy import (
 from scripts.live_paths import DEFAULT_STRATEGY_KEY, default_live_output_dir
 from common.live_execution_timing import ticket_order_rows
 
+# (2026-12-08, `BASE_VERSION 3.0.0`) `account_state.entry_cost_basis` is now a MANDATORY
+# model input: a HELD symbol with no positive weighted fill cost refuses the ticket
+# (`OperatorCostBasisRequiredError`, and the engine itself raises at the anchor bar).
+# These fixtures are about unrelated execution behaviour (exit confirmation, lot
+# rounding, degraded-gate refusals...), so they supply the DECISION-DAY REFERENCE CLOSE
+# of the synthetic universe below -- the exact price the pre-contract engine hydrated
+# `entry_price` from -- which keeps every assertion in this module bit-unchanged.
+# The numbers are the `synthetic` provider's own `2024-05-10` closes (deterministic,
+# offline); a fixture that needs a DIFFERENT anchor (e.g. a -8% hard-stop scenario)
+# overrides the value at that fixture instead of relying on these.
+_SYNTHETIC_REFERENCE_CLOSE = {
+    "600000.SH": 94.3782,
+    "601398.SH": 96.6017,
+    "601088.SH": 85.7460,
+}
+
 
 def test_pad_east_asian():
     # ASCII text
@@ -396,6 +412,35 @@ def test_parse_args_anti_whipsaw_options():
     assert args2.exit_confirm_bars == 4
 
 
+def _seed_flat_prior_archive(root):
+    """Declare a FLAT prior session so the live run can resolve the peak-window start.
+
+    (2026-12-08) The trailing-stop `peak` window starts at the CURRENT batch's first
+    session, read back from the run archive (`resolve_current_batch_start_dates`); a round
+    that cannot find the 0 -> positive boundary REFUSES to ticket
+    (`BatchStartUndeterminedError`). These fixtures pin unrelated execution behaviour, so
+    they declare the book flat on an old session: the batch visibly starts at `as_of`.
+
+    `account_state.json` ONLY -- a `post_holdings.json` here would also be picked up by
+    `resolve_holding_bars` and change the `holding_bars` these tests assert on. The gate's
+    own contract, including both fail-closed cases, is pinned in
+    `pipeline/tests/test_live_peak_window_batch_start.py`.
+    """
+    absolute = os.path.abspath(str(root))
+    base = os.path.basename(absolute)
+    is_date_dir = len(base) == 10 and base[4] == "-" and base[7] == "-"
+    seed_dir = os.path.join(os.path.dirname(absolute) if is_date_dir else absolute, "2000-01-03")
+    os.makedirs(seed_dir, exist_ok=True)
+    with open(os.path.join(seed_dir, "account_state.json"), "w", encoding="utf-8") as f:
+        json.dump({"as_of_date": "2000-01-03", "holdings": {}}, f)
+
+
+@pytest.fixture(autouse=True)
+def _flat_prior_archive(tmp_path):
+    """Every live run in this module gets a readable archive (see the helper above)."""
+    _seed_flat_prior_archive(tmp_path)
+
+
 def test_exit_confirmation_streak_protection_and_hard_stop(tmp_path, monkeypatch):
     """Verifies that 2-day exit confirmation uniformly protects held positions (> 5% weight)
     on Day 1 (HOLD_FILTERED) and only triggers SELL on Day 2, while -8% hard stop loss
@@ -418,6 +463,13 @@ def test_exit_confirmation_streak_protection_and_hard_stop(tmp_path, monkeypatch
         json.dump({
             "holding_bars": {"600000.SH": 5, "601398.SH": 5},
             "zero_target_streak": {},
+            # (`BASE_VERSION 3.0.0`) held => the operator cost is mandatory. Reference
+            # close here == what the engine used to hydrate `entry_price`, so no hard
+            # stop fires and the exit-confirmation assertions below are unchanged.
+            "entry_cost_basis": {
+                "600000.SH": _SYNTHETIC_REFERENCE_CLOSE["600000.SH"],
+                "601398.SH": _SYNTHETIC_REFERENCE_CLOSE["601398.SH"],
+            },
         }, f)
 
     cmd_args = [
@@ -489,6 +541,14 @@ def test_exit_confirmation_streak_protection_and_hard_stop(tmp_path, monkeypatch
         json.dump({
             "holding_bars": {"601398.SH": 5},
             "entry_prices": {"601398.SH": 120.0},  # Price is ~96.6 -> -19.5% loss
+            # (`BASE_VERSION 3.0.0`) both ledger legs are still in the holdings file, so
+            # both need an operator cost. 601398.SH's cost IS the fixture's 120.0 anchor
+            # (a real operator lot bought there), so the -19.5% loss the stop must
+            # penetrate is unchanged; 600000.SH keeps the reference close.
+            "entry_cost_basis": {
+                "600000.SH": _SYNTHETIC_REFERENCE_CLOSE["600000.SH"],
+                "601398.SH": 120.0,
+            },
             "zero_target_streak": {},
         }, f)
 
@@ -528,6 +588,11 @@ def test_phantom_held_position_reconciliation_when_zero_shares(tmp_path, monkeyp
     with open(state_file, "w", encoding="utf-8") as f:
         json.dump({
             "holding_bars": {"600000.SH": 5, "601088.SH": 1},
+            # (`BASE_VERSION 3.0.0`) only 600000.SH actually carries shares in the
+            # holdings file (601088.SH is the phantom 0-share leg), so only it needs an
+            # operator cost -- the reference close, i.e. the price the engine used to
+            # hydrate `entry_price`.
+            "entry_cost_basis": {"600000.SH": _SYNTHETIC_REFERENCE_CLOSE["600000.SH"]},
             "lifecycle_states": {
                 "600000.SH": {
                     "symbol": "600000.SH",
@@ -608,6 +673,14 @@ def test_lot_rounding_zero_shares_liquidation_to_cooldown(tmp_path, monkeypatch)
         json.dump({
             "holding_bars": {"600000.SH": 5, "601088.SH": 2},
             "entry_prices": {"601088.SH": 50.0},
+            # (`BASE_VERSION 3.0.0`) both legs are held, so both need an operator cost.
+            # 601088.SH keeps its fixture entry price (far below the ~85.7 close, so no
+            # hard stop fires and the lot-rounding liquidation below still decides);
+            # 600000.SH uses the reference close.
+            "entry_cost_basis": {
+                "600000.SH": _SYNTHETIC_REFERENCE_CLOSE["600000.SH"],
+                "601088.SH": 50.0,
+            },
             "zero_target_streak": {},
         }, f)
 
@@ -685,6 +758,10 @@ def _degraded_gate_cmd_args(tmp_path, out_dir, account_state, monkeypatch):
         "zero_target_streak": {},
         "nav_source": "form_fallback_refused",
         "nav_mtm": None,
+        # (`BASE_VERSION 3.0.0`) the held leg needs an operator cost before the run may
+        # reach ANY order math -- including the degraded-gate refusal this fixture pins.
+        # Reference close: the anchor the engine used to hydrate from.
+        "entry_cost_basis": {"600000.SH": _SYNTHETIC_REFERENCE_CLOSE["600000.SH"]},
     }
     state.update(account_state)
     with open(state_file, "w", encoding="utf-8") as f:
@@ -781,6 +858,9 @@ def test_buy_resets_zero_target_streak_and_exit_streak(tmp_path, monkeypatch):
     with open(state_file, "w", encoding="utf-8") as f:
         json.dump({
             "holding_bars": {"600000.SH": 5},
+            # (`BASE_VERSION 3.0.0`) 601857.SH is a 0-share bookkeeping remnant, so only
+            # the genuinely held 600000.SH needs an operator cost (reference close).
+            "entry_cost_basis": {"600000.SH": _SYNTHETIC_REFERENCE_CLOSE["600000.SH"]},
             "zero_target_streak": {"601857.SH": 1},
             "entry_signal_streak": {"601857.SH": 1},
             "lifecycle_states": {

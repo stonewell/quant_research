@@ -74,6 +74,21 @@ def _write_json(tmp_path, name, payload):
 def _live_args(tmp_path, universe_file, state_file, extra=None, portfolio_value="100000", out_dir=None):
     out = str(out_dir if out_dir is not None else tmp_path)
     os.makedirs(out, exist_ok=True)
+    # (2026-12-08) The peak-window start is resolved from the run archive and the run
+    # refuses to ticket without it. Declare the book FLAT on an old session
+    # (`account_state.json` only -- a `post_holdings.json` would also move
+    # `holding_bars`): the batch visibly starts at `as_of`. The resolver's own contract,
+    # including both fail-closed cases, is pinned in
+    # `test_live_peak_window_batch_start.py`.
+    _base = os.path.basename(os.path.abspath(out))
+    _is_date_dir = len(_base) == 10 and _base[4] == "-" and _base[7] == "-"
+    _seed_dir = os.path.join(
+        os.path.dirname(os.path.abspath(out)) if _is_date_dir else os.path.abspath(out),
+        "2000-01-03",
+    )
+    os.makedirs(_seed_dir, exist_ok=True)
+    with open(os.path.join(_seed_dir, "account_state.json"), "w", encoding="utf-8") as f:
+        json.dump({"as_of_date": "2000-01-03", "holdings": {}}, f)
     cmd = [
         "--strategy", "equal_weight",
         "--universe-file", universe_file,
@@ -117,10 +132,34 @@ def patched_weights():
         yield setter
 
 
+@pytest.fixture(autouse=True)
+def _synthetic_operator_cost_basis(monkeypatch):
+    """(2026-12-08, `BASE_VERSION 3.0.0`) supply the mandatory stop anchor for held symbols.
+
+    `main()` now REFUSES to issue a ticket when a HELD symbol has no operator weighted cost
+    (`OperatorCostBasisRequiredError`), because the engine derives its stop anchor from
+    `params["entry_cost_basis"]`. The fixtures here hold lots with no cost map. Rather than
+    relaxing the gate, this harness supplies a SYNTHETIC basis equal to each held symbol's
+    LAST CLOSE -- exactly the anchor the pre-3.0.0 reference-price path used -- so the
+    behaviour under test (the deleverage cap) is unchanged. The gate itself is pinned in
+    `pipeline/tests/test_live_cost_basis_injection.py`.
+    """
+    import scripts.run_live_strategy as _rls
+
+    def _fill(held, cost_basis, *, last_prices=None, portfolio_value=None):
+        for symbol in list(held or {}):
+            if symbol in (cost_basis or {}):
+                continue
+            price = (last_prices or {}).get(symbol)
+            if price:
+                cost_basis[symbol] = float(price)
+
+    monkeypatch.setattr(_rls, "assert_operator_cost_basis_covers_held_book", _fill)
+
+
 def _account_state(held_bars_by_symbol):
     """A linear-damped deleverage state: `linear_equity_scale < 1` sets the deleverage flag."""
-    return {
-        "linear_equity_scale": 0.65,
+    return {        "linear_equity_scale": 0.65,
         # held_bars=0 + the gate-2 daily bump == 1 bar held, i.e. genuinely inside the lock
         # (min_holding_bars=2). held_bars=40 is already past it (non-locked control).
         "holding_bars": dict(held_bars_by_symbol),

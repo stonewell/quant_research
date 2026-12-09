@@ -5,11 +5,39 @@ from __future__ import annotations
 import sys
 import numpy as np
 import pandas as pd
+import pytest
 
 from common.testing import make_random_walk_df
 from pipeline.research.blend.blend_base import _compute_post_vol_alpha_tilt_z
 from pipeline.research.blend.chan_four_state_blend import ChanFourStateBlendStrategy
 from pipeline.research_strategy.rs.config import StrategyConfig
+
+
+@pytest.fixture(autouse=True)
+def _synthetic_operator_cost_basis(monkeypatch):
+    """Supply the `BASE_VERSION 3.0.0` mandatory stop anchor for held symbols.
+
+    `entry_cost_basis` is now MANDATORY for a held symbol, so this module supplies a
+    SYNTHETIC basis (each symbol's first close -- deterministic, so the AB4 ON/OFF
+    bit-identity assertions compare the tilt switch and nothing else). The ENGINE IS
+    NOT RELAXED: a held symbol with no basis still raises `ValueError`
+    (pinned by `test_blend_entry_cost_basis.py`).
+    """
+    from pipeline.research.blend.blend_base import BaseBlendAllocationStrategy
+
+    orig = BaseBlendAllocationStrategy.generate_weights
+
+    def _wrapped(self, universe, params=None):
+        p = dict(params or {})
+        if not p.get("entry_cost_basis"):
+            p["entry_cost_basis"] = {
+                sym: float(df["Close"].dropna().iloc[0])
+                for sym, df in (universe or {}).items()
+                if df is not None and not df.empty and len(df["Close"].dropna())
+            }
+        return orig(self, universe, p)
+
+    monkeypatch.setattr(BaseBlendAllocationStrategy, "generate_weights", _wrapped)
 
 
 def _build_synthetic_blend_universe(seed: int = 42, n_days: int = 220) -> dict[str, pd.DataFrame]:

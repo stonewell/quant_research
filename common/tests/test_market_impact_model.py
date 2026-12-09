@@ -159,16 +159,19 @@ def _china_fixture():
     return universe, tw
 
 
-# Digests captured from the tree BEFORE the B3.2 edit. They are the *definition*
-# of "the default path did not move": any drift in the close path, the `next_*`
-# queueing, the China rules, the minimal-metrics mode or the report shapes shows
-# up as a different hash with zero tolerance involved.
+# Digests captured from the tree BEFORE the B3.2 edit, re-pinned for the
+# `execution_price="close"` RETIREMENT (2026-12-08): the default path IS
+# `next_open` now, so the runs that used to be `close` are compared against the
+# `next_open` values. They are the *definition* of "the default path did not
+# move": any drift in the `next_*` queueing, the China rules, the
+# minimal-metrics mode or the report shapes shows up as a different hash with
+# zero tolerance involved. The `next_vwap` / `intraday_twap` hashes are
+# untouched -- neither path changed.
 _PRE_B32_DIGESTS = {
-    "s1_close_default": "af1c58ab605e1ed97819f2f4d805587023f21a41f0bb64986a3eab8ad43a7fe6",
-    "s2_close_explicit": "af1c58ab605e1ed97819f2f4d805587023f21a41f0bb64986a3eab8ad43a7fe6",
-    "s3_close_minimal": "8483143a5effa3206c483a97d4ebfd151794d7664c8bc822867d2b36ba26f59a",
-    "s4_next_open": "a5d0225e61a0f54ef299e5123175296636bb6b1348ff7c8842b8155378f19951",
-    "s5_china_close": "297ceaa20897073e7ce9541c719aa0973c376c9433817d5fbeb74d49d9f3536c",
+    "s1_next_open_default": "a5d0225e61a0f54ef299e5123175296636bb6b1348ff7c8842b8155378f19951",
+    "s2_next_open_explicit": "a5d0225e61a0f54ef299e5123175296636bb6b1348ff7c8842b8155378f19951",
+    "s3_next_open_minimal": "bcc8370029aa5e6fab0137c75612c0d4226db9b72ef2d422f7f87d03648ccfe2",
+    "s5_china_next_open_default": "6e0849148df812ba392a5f07208deb7c264befd6d09aa7b1432fd2cd46825bd0",
     "s6_china_next_open": "6e0849148df812ba392a5f07208deb7c264befd6d09aa7b1432fd2cd46825bd0",
     "s7_next_vwap": "c0c58687cb8cd5d411da5e404a26b349bb4f04b6a34bca22707f3b08c0b1a1ad",
     "s8_intraday_twap": "3c025658594787041d38bc7f4d96399097c8062a8f73e62b143b7a828e6325a5",
@@ -176,19 +179,17 @@ _PRE_B32_DIGESTS = {
 
 
 def _snapshot_runs():
-    """The eight configurations whose digests are pinned above."""
+    """The seven configurations whose digests are pinned above."""
     runs = {}
     uni, tw = _multi_fixture()
-    runs["s1_close_default"] = run_allocation_backtest(uni, tw, initial_capital=100_000.0, min_shares=10)
-    runs["s2_close_explicit"] = run_allocation_backtest(
-        uni, tw, initial_capital=100_000.0, min_shares=10, execution_price="close")
-    runs["s3_close_minimal"] = run_allocation_backtest(
-        uni, tw, initial_capital=100_000.0, min_shares=10, minimal_metrics=True)
-    runs["s4_next_open"] = run_allocation_backtest(
+    runs["s1_next_open_default"] = run_allocation_backtest(uni, tw, initial_capital=100_000.0, min_shares=10)
+    runs["s2_next_open_explicit"] = run_allocation_backtest(
         uni, tw, initial_capital=100_000.0, min_shares=10, execution_price="next_open")
+    runs["s3_next_open_minimal"] = run_allocation_backtest(
+        uni, tw, initial_capital=100_000.0, min_shares=10, minimal_metrics=True)
 
     cu, ctw = _china_fixture()
-    runs["s5_china_close"] = run_allocation_backtest(
+    runs["s5_china_next_open_default"] = run_allocation_backtest(
         cu, ctw, initial_capital=100_000.0, china_trading=True, name_map={"600000.SH": "ST浦发"})
     runs["s6_china_next_open"] = run_allocation_backtest(
         cu, ctw, initial_capital=100_000.0, china_trading=True, execution_price="next_open")
@@ -224,10 +225,9 @@ def test_market_impact_default_path_is_bit_identical():
     """Both features are OPT-IN: the default path must not move a single bit.
 
     `market_impact=False` / `max_volume_participation=None` (the defaults), the
-    same two spelled explicitly, and the eight pre-edit snapshots must all come
+    same two spelled explicitly, and the seven pinned snapshots must all come
     out IDENTICAL -- and the snapshots are sha256 digests of every reported
-    float, captured before this task's edit, so "identical" means identical, not
-    "within tolerance".
+    float, so "identical" means identical, not "within tolerance".
     """
     # 1. The explicit-off spellings are the omitted-argument path.
     uni, tw = _multi_fixture()
@@ -238,11 +238,11 @@ def test_market_impact_default_path_is_bit_identical():
     )
     _identical(explicit, default)
     assert default["total_market_impact"] == 0.0
-    # `close` mode never queues anything when the cap is off, so no new deferral
-    # reason can appear on the default path.
+    # With the cap off nothing can be deferred (`next_open` only defers on a
+    # blocked bar, and every instruction row here has a tradable successor).
     assert default["deferral_report"].empty
 
-    # 2. The eight frozen snapshots.
+    # 2. The pinned snapshots.
     for name, res in _snapshot_runs().items():
         assert _digest(res) == _PRE_B32_DIGESTS[name], (
             f"{name}: the default path moved -- B3.2 leaked into the off state"
@@ -282,7 +282,10 @@ def test_square_root_impact_is_monotone_concave_and_matches_the_formula():
     volume = 2e5
     universe = {"A": _bar_frame(prices, volume)}
     idx = universe["A"].index
-    tw = _sparse(idx, {5: [0.5]})
+    # The impact is charged on the FILL bar, and `close` was retired
+    # (2026-12-08): signal on idx[4], fill on idx[5] -- still exactly 5 prior
+    # sessions, which is what the closed form below assumes.
+    tw = _sparse(idx, {4: [0.5]})
 
     def run(cap):
         return run_allocation_backtest(
@@ -385,7 +388,9 @@ def test_adv20_uses_only_prior_sessions_never_todays_print():
     """
     prices = np.array([100., 101., 99., 102., 103., 104., 103., 105., 106., 104., 107., 108.])
     idx = pd.bdate_range("2023-01-02", periods=len(prices))
-    tw = _sparse(idx, {5: [0.5]})
+    # Signal on idx[4]; the FILL lands on idx[5] (`close` retired 2026-12-08),
+    # which stays the day whose own volume is perturbed below.
+    tw = _sparse(idx, {4: [0.5]})
 
     base_vol = np.full(len(prices), 1e4)
     quiet = base_vol.copy()
@@ -428,7 +433,9 @@ def test_degraded_adv20_uses_available_history_and_warns(caplog):
     """
     prices = np.array([100., 101., 102., 103.])
     idx = pd.bdate_range("2023-01-02", periods=4)
-    tw = _sparse(idx, {2: [0.5]})
+    # Signal on idx[1] so the FILL is idx[2] (`close` retired 2026-12-08): two
+    # prior sessions, i.e. still a degraded (< 20) ADV window.
+    tw = _sparse(idx, {1: [0.5]})
     universe = {"A": _bar_frame(prices, 1e5)}
 
     with caplog.at_level(logging.WARNING, logger="common.allocation_backtester"):
@@ -447,11 +454,17 @@ def test_degraded_adv20_uses_available_history_and_warns(caplog):
     expected = float(tr["trade_value"]) * expected_sigma * np.sqrt(float(tr["shares"]) / expected_adv)
     assert tr["slippage"] == pytest.approx(expected, rel=1e-12)
 
-    # No prior volume at all on day 0 -> no ADV20 -> no charge (disclosed, never
-    # back-filled from the future).
+    # No prior USABLE volume print -> no ADV20 -> no charge (disclosed, never
+    # back-filled from the future). The fill is idx[1] and its only prior
+    # session has no volume print at all.
+    no_vol = pd.DataFrame(
+        {"Open": prices, "High": prices * 1.01, "Low": prices * 0.99, "Close": prices,
+         "Volume": [np.nan, 1e5, 1e5, 1e5]},
+        index=idx,
+    )
     tw0 = _sparse(idx, {0: [0.5]})
     res0 = run_allocation_backtest(
-        universe, tw0, initial_capital=1e6, commission_pct=0.0, slippage_pct=0.0,
+        {"A": no_vol}, tw0, initial_capital=1e6, commission_pct=0.0, slippage_pct=0.0,
         min_shares=0, market_impact=True,
     )
     assert res0["total_market_impact"] == 0.0
@@ -463,10 +476,10 @@ def test_degraded_adv20_uses_available_history_and_warns(caplog):
 def test_volume_participation_cap_defers_the_excess_and_keeps_the_ledger_honest():
     """Single-session fills never exceed `volume_today x pct`; the excess defers.
 
-    Reusing the B3.1 queue means the SAME fixture behaves the same way in
-    `close` and `next_open` (the only difference being the price the retry
-    pays). Every capped attempt is on `deferral_report` with the new reason, and
-    the order keeps filling session after session until the target is reached.
+    Reusing the B3.1 queue: every capped attempt is on `deferral_report` with the
+    new reason, and the order keeps filling session after session until the
+    target is reached. (`close` was retired 2026-12-08, so `next_open` is the
+    only mode.)
     """
     prices = _random_walk(30, seed=3)
     volume = 5_000.0          # 10% budget = 500 shares per session
@@ -474,7 +487,7 @@ def test_volume_participation_cap_defers_the_excess_and_keeps_the_ledger_honest(
     idx = universe["A"].index
     tw = _sparse(idx, {0: [0.9]})
 
-    for mode in ("close", "next_open"):
+    for mode in ("next_open",):
         res = run_allocation_backtest(
             universe, tw, initial_capital=1e6, commission_pct=0.0, slippage_pct=0.0,
             max_volume_participation=0.10, execution_price=mode,
@@ -536,7 +549,7 @@ def test_volume_zero_is_a_suspension_and_produces_no_deferrable_budget():
     idx = universe["A"].index
     tw = _sparse(idx, {0: [0.9]})
 
-    for mode in ("close", "next_open"):
+    for mode in ("next_open",):
         res = run_allocation_backtest(
             universe, tw, initial_capital=1e6, commission_pct=0.0, slippage_pct=0.0,
             max_volume_participation=0.10, execution_price=mode,
@@ -557,16 +570,20 @@ def test_volume_zero_is_a_suspension_and_produces_no_deferrable_budget():
         # The order survived the halt and filled once the bar traded again.
         assert not res["rebalance_report"].empty
 
-    # A day-0 halt: no entry at all, and no cap trace (there was no budget).
+    # A halt on the SIGNAL bar itself is NOT an execution refusal under
+    # `next_open`: nothing executes on idx[0], so the queued order simply fills
+    # on the next tradable session (no suspension, no deferral). The retired
+    # `close` mode executed on that very bar, which is why a day-0 halt used to
+    # be a refusal -- that case no longer exists.
     vol0 = np.full(12, 5_000.0)
     vol0[0] = 0.0
     res0 = run_allocation_backtest(
         {"A": _bar_frame(prices, vol0)}, tw, initial_capital=1e6,
-        max_volume_participation=0.10,
     )
-    assert res0["rebalance_report"].empty
+    assert res0["suspension_report"].empty
     assert res0["deferral_report"].empty
-    assert list(res0["suspension_report"]["reason"]) == ["volume_zero"]
+    assert not res0["rebalance_report"].empty
+    assert res0["rebalance_report"]["date"].min() == idx[1].strftime("%Y-%m-%d")
 
 
 def test_participation_cap_is_inert_without_a_volume_column():
@@ -609,18 +626,19 @@ def test_participation_cap_long_to_short_flip_residual_deferred_not_dropped():
     Instead, the sell fills up to `max_volume_participation * volume` per session,
     the unfilled excess is deferred with `reason="volume_participation_cap"` and `action="SELL"`,
     and subsequent sessions continue selling until the full negative position is established.
-    Tested in both `close` and `next_open` modes, verifying ledger reconciliation.
+    Verified under `next_open` (the only mode since `close` was retired 2026-12-08),
+    including ledger reconciliation.
     """
     prices = np.full(20, 100.0)
     vol = np.full(20, 2_000.0)
-    # Day 0 has ample volume to enter +0.5 cleanly in close mode
+    # Day 0 has ample volume so the queued entry (+0.5) fills cleanly on day 1
     vol[0] = 10_000.0
     universe = {"A": _bar_frame(prices, vol)}
     idx = universe["A"].index
     # Row 0: enter long +0.5. Row 5: flip to short -0.5.
     tw = _sparse(idx, {0: [0.5], 5: [-0.5]})
 
-    for mode in ("close", "next_open"):
+    for mode in ("next_open",):
         res = run_allocation_backtest(
             universe, tw, initial_capital=100_000.0, commission_pct=0.0, slippage_pct=0.0,
             max_volume_participation=0.10, execution_price=mode, min_shares=0,
@@ -628,7 +646,7 @@ def test_participation_cap_long_to_short_flip_residual_deferred_not_dropped():
         rep = res["rebalance_report"]
         assert not rep.empty
 
-        # 1. Participation cap holds: no single fill exceeds 10% * 2,000 = 200 shares (except day 0 in close mode where vol was 10,000)
+        # 1. Participation cap holds: no single fill exceeds 10% * 2,000 = 200 shares
         sells = rep[rep["action"] == "SELL"]
         assert not sells.empty
         assert (sells["shares"] <= 200.0 + 1e-9).all()

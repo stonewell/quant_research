@@ -78,6 +78,32 @@ from research_strategy.rs.wyckoff_chan_strategy import WyckoffChanSpringStrategy
 # --------------------------------------------------------------------------- #
 # Shared synthetic fixtures
 # --------------------------------------------------------------------------- #
+@pytest.fixture(autouse=True)
+def _synthetic_operator_cost_basis(monkeypatch):
+    """Supply the `BASE_VERSION 3.0.0` mandatory stop anchor for held symbols.
+
+    `entry_cost_basis` is now MANDATORY for a held symbol, so this suite supplies a
+    SYNTHETIC basis (each symbol's first close) to every blend engine it drives --
+    the ENGINE IS NOT RELAXED: a held symbol with no basis still raises
+    `ValueError` (pinned by `test_blend_entry_cost_basis.py`).
+    """
+    from pipeline.research.blend.blend_base import BaseBlendAllocationStrategy
+
+    orig = BaseBlendAllocationStrategy.generate_weights
+
+    def _wrapped(self, universe, params=None):
+        p = dict(params or {})
+        if not p.get("entry_cost_basis"):
+            p["entry_cost_basis"] = {
+                sym: float(df["Close"].dropna().iloc[0])
+                for sym, df in (universe or {}).items()
+                if df is not None and not df.empty and len(df["Close"].dropna())
+            }
+        return orig(self, universe, p)
+
+    monkeypatch.setattr(BaseBlendAllocationStrategy, "generate_weights", _wrapped)
+
+
 def _walk(n=300, seed=11, drift=0.0003, vol=0.010):
     rs = np.random.RandomState(seed)
     close = 100.0 * np.exp(np.cumsum(rs.normal(drift, vol, n)))
@@ -757,8 +783,10 @@ def test_ledger_semantics_actual_weight_never_overfills(monkeypatch):
     tot = actual.sum(axis=1)
     assert (tot <= 1.0 + 2e-2).all(), f"portfolio weights over-allocated: max={tot.max()}"
     # The instructed full exit lands exactly flat (a lot-rounded residual is the
-    # engine's job to sell, not something to tolerate).
-    assert actual.loc[idx[120]:, "SPY"].max() == pytest.approx(0.0, abs=1e-12)
+    # engine's job to sell, not something to tolerate). The instruction on
+    # idx[120] FILLS on idx[121] (`next_open`; `close` was retired 2026-12-08),
+    # so the flat book starts there.
+    assert actual.loc[idx[121]:, "SPY"].max() == pytest.approx(0.0, abs=1e-12)
 
 
 def test_ledger_lot_rounding_means_actual_weight_is_not_the_target(monkeypatch):
@@ -779,12 +807,17 @@ def test_ledger_lot_rounding_means_actual_weight_is_not_the_target(monkeypatch):
     traded = res["rebalance_report"]
     assert len(traded) > 0
 
-    entry = idx[40]
-    spy_actual = float(actual.loc[entry, "SPY"])
-    spy_target = float(weights.loc[entry, "SPY"])
+    # The instruction printed on idx[40] is filled on idx[41] (`next_open`;
+    # `close` was retired 2026-12-08), so the target is read on the signal bar
+    # and the achieved weight on the fill bar.
+    signal_bar = idx[40]
+    fill_bar = idx[41]
+    trade = traded.iloc[0]
+    spy_actual = float(actual.loc[fill_bar, "SPY"])
+    spy_target = float(weights.loc[signal_bar, "SPY"])
     assert spy_actual <= spy_target + 1e-2
-    lot_notional = 100 * float(universe["SPY"].loc[entry, "Close"])
-    equity = float(res["equity_curve"].loc[entry, "equity"])
+    lot_notional = 100 * float(trade["price"])
+    equity = float(trade["portfolio_equity"])
     assert abs(spy_actual - spy_target) <= 2.0 * lot_notional / equity + 1e-6, (
         "actual weight must track the target to within whole-lot granularity"
     )

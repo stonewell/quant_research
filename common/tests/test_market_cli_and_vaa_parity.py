@@ -73,6 +73,36 @@ import scripts.run_live_multi_strategy as rlms
 import scripts.check_live_portfolio_health as clph
 
 
+@pytest.fixture(autouse=True)
+def _synthetic_operator_cost_basis(monkeypatch):
+    """Supply the `BASE_VERSION 3.0.0` mandatory stop anchor for held symbols.
+
+    This parity suite predates the operator-cost-basis contract: the engine used to
+    derive the stop anchor from the anchor bar's close. `entry_cost_basis` is now
+    MANDATORY for a held symbol, so the harness supplies a SYNTHETIC basis (each
+    symbol's first close -- the SAME basis on both arms, so the parity assertion is
+    unchanged). The ENGINE IS NOT RELAXED: a held symbol with no basis still raises
+    `ValueError` (pinned by
+    `pipeline/research_strategy/tests/test_blend_entry_cost_basis.py`).
+    """
+    from pipeline.research.blend.blend_base import BaseBlendAllocationStrategy
+
+    orig = BaseBlendAllocationStrategy.generate_weights
+
+    def _wrapped(self, universe, params=None):
+        p = dict(params or {})
+        if not p.get("entry_cost_basis"):
+            p["entry_cost_basis"] = {
+                sym: float(df["Close"].dropna().iloc[0])
+                for sym, df in (universe or {}).items()
+                if df is not None and not df.empty and len(df["Close"].dropna())
+            }
+        return orig(self, universe, p)
+
+    monkeypatch.setattr(BaseBlendAllocationStrategy, "generate_weights", _wrapped)
+
+
+
 # --- Fixtures & Synthetic Data Helpers ----------------------------------------
 
 def _make_deterministic_universe(specs: Dict[str, float], n_days: int = 380, seed: int = 42) -> Dict[str, pd.DataFrame]:

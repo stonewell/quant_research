@@ -481,7 +481,7 @@ def test_run_standard_warmup_window_keeps_lifecycle_records():
         china_trading=False,
         us_trading=False,
         hk_trading=False,
-        execution_price="close",
+        execution_price="next_open",
         market_impact=False,
         market_impact_gamma=1.0,
         max_volume_participation=None,
@@ -501,9 +501,10 @@ def test_run_standard_warmup_window_keeps_lifecycle_records():
     # One record per (eval bar, symbol), spanning exactly the eval window.
     assert len(records) == len(equity) * 2
     assert {str(r["date"])[:10] for r in records} == {str(d)[:10] for d in equity.index}
-    # Single simulation: the seeded first bar stays invested (re-simulating would
-    # put it back into PENDING_ENTRY_CONFIRM and read 0.0).
-    assert result["actual_weights"].iloc[0].sum() >= 0.95
+    # Single simulation: the seeded position is picked up on the first bar the
+    # queued order can fill on (bar 1 -- bar 0 is always cash under `next_open`;
+    # re-simulating would put it back into PENDING_ENTRY_CONFIRM and read 0.0).
+    assert result["actual_weights"].iloc[1].sum() >= 0.95
 
 
 def test_no_lifecycle_records_csv_when_layer_disabled(tmp_path, monkeypatch):

@@ -291,34 +291,34 @@ def build_arg_parser() -> argparse.ArgumentParser:
                    help="Minimum amount of shares to trade each time (default: 1). Fractional share trading is not allowed.")
     p.add_argument("--min-weight-change", type=float, default=0.0,
                    help="Minimum weight change threshold (e.g. 0.02) to trigger a position rebalance, suppressing passive drift churn.")
-    p.add_argument("--execution-price", type=str, default="close",
-                   choices=["close", "next_open", "next_vwap", "intraday_twap"],
-                   help="WHEN a rebalance signal is filled (task B3.1). 'close' (default) fills the "
-                        "signal dated T at T's close -- the pre-B3.1 engine, bit-for-bit. 'next_open' "
-                        "queues it at T's close and fills at T+1's open, so an overnight gap hits the "
-                        "strategy and the trade is booked on T+1 (one-word limit boards and suspended "
-                        "bars DEFER the order to the next tradable session; every deferral is written "
+    p.add_argument("--execution-price", type=str, default="next_open",
+                   choices=["next_open", "next_vwap", "intraday_twap"],
+                   help="WHEN a rebalance signal is filled (task B3.1). Every mode queues the "
+                        "signal printed at T's close and fills on the next session. 'next_open' "
+                        "(default) fills at T+1's open, so an overnight gap hits the strategy and "
+                        "the trade is booked on T+1 (one-word limit boards and suspended bars "
+                        "DEFER the order to the next tradable session; every deferral is written "
                         "to the deferral_report). 'next_vwap' does the same at the execution day's "
-                        "amount/volume VWAP, and 'intraday_twap' at the mean of its 5m typical prices. "
-                        "The last two need data this CLI does not load (a VWAP/Amount column, and 5m "
-                        "bars respectively) and fail with an explicit ValueError rather than silently "
-                        "degrading to another price.")
-    p.add_argument("--cost-anchor", type=str, default="reference",
+                        "amount/volume VWAP, and 'intraday_twap' at the mean of its 5m typical "
+                        "prices. The last two need data this CLI does not load (a VWAP/Amount "
+                        "column, and 5m bars respectively) and fail with an explicit ValueError "
+                        "rather than silently degrading to another price. The pre-B3.1 "
+                        "signal-day fill ('close') was RETIRED on 2026-12-08.")
+    p.add_argument("--cost-anchor", type=str, default="fill",
                    choices=["fill", "reference"],
                    help="(Phase C) Which price a NEW position's lifecycle entry_price is anchored on, "
                         "i.e. the basis its hard stop / ATR trailing ladder is measured against. "
-                        "'reference' (DEFAULT pending CA1 Rule 9 adjudication; parity with live "
-                        "default --use-operator-cost-basis=False, AGENTS Rules 9 & 11) keeps the "
-                        "decision-day close as the anchor, reproducing the live default's behaviour "
-                        "(account_state.entry_prices) and preserving pre-Phase-C backtest numbers. "
-                        "'fill' is the OPT-IN arm for next_* modes: it anchors on the price the "
-                        "entry order actually fills at (with --execution-price close that is the "
-                        "signal bar's close; with next_open/next_vwap it is the next session's "
-                        "execution price, matching live --use-operator-cost-basis). Under "
-                        "--execution-price close the two arms are identical BY CONSTRUCTION (anchor "
-                        "== fill == decision close), so the arms only discriminate under a next_* "
-                        "mode. The arm is written to walkforward_summary.json as cost_anchor and each "
-                        "entry to the lifecycle log as entry_anchor_price / entry_anchor_source.")
+                        "'fill' (DEFAULT since 2026-12-08, owner ruling) anchors on the price the "
+                        "entry order actually fills at -- with --execution-price next_open/next_vwap/"
+                        "intraday_twap that is the NEXT session's execution price, i.e. the live "
+                        "operator's weighted fill cost (the blend risk-control stop anchor now also "
+                        "receives the same per-bar fill prices through params['entry_cost_basis']); "
+                        "'reference' is the "
+                        "ABLATION arm: it keeps the decision-day close (account_state.entry_prices, "
+                        "live --use-operator-cost-basis=False) and reproduces pre-Phase-C backtest "
+                        "numbers bit for bit. The arm is written to walkforward_summary.json as "
+                        "cost_anchor and each entry to the lifecycle log as entry_anchor_price / "
+                        "entry_anchor_source.")
     p.add_argument("--market-impact", action="store_true",
                    help="(B3.2) Charge an Almgren-Chriss SQUARE-ROOT temporary market impact on every "
                         "fill: cost = notional * sigma * gamma * sqrt(shares / ADV20), where sigma is the "
@@ -782,6 +782,13 @@ def _evaluate_walkforward_fold(ctx: dict, spec: dict) -> tuple:
                 _gen_params["market"] = ctx["market"]
             if fold_canary is not None:
                 _gen_params["chan_vaa_canary_bars"] = fold_canary
+            # (CA2) The blend risk-control stop anchor: per-bar execution prices,
+            # built BEFORE `generate_weights` so the kernel can demand one for every
+            # held symbol. Same fold universe, same execution mode as the fold's
+            # backtest call below.
+            _fold_cost_basis = _entry_cost_basis_params(buffered_universe, args)
+            if _fold_cost_basis:
+                _gen_params["entry_cost_basis"] = _fold_cost_basis
             full_weights = template.generate_weights(buffered_universe, _gen_params)
             if full_weights.empty:
                 fold_metrics = _nan_fold_metrics()
@@ -838,7 +845,7 @@ def _evaluate_walkforward_fold(ctx: dict, spec: dict) -> tuple:
                         entry_anchor_prices=_warmup_entry_anchor(
                             buffered_universe, full_weights, args,
                         ),
-                        entry_anchor_source=getattr(args, "cost_anchor", "reference"),
+                        entry_anchor_source=getattr(args, "cost_anchor", "fill"),
                     )
                     eval_weights = warmed_weights.reindex(index=eval_index, columns=eval_symbols)
                     seed_row = (
@@ -878,7 +885,7 @@ def _evaluate_walkforward_fold(ctx: dict, spec: dict) -> tuple:
                     # used a different execution mode would not be comparable to
                     # the standard-mode run, so the CLI value is threaded through
                     # unchanged (see `--execution-price`).
-                    execution_price=getattr(args, "execution_price", "close"),
+                    execution_price=getattr(args, "execution_price", "next_open"),
                     # (B3.2) same reasoning: both default to the pre-B3.2 engine,
                     # and a fold must be measured exactly like the standard run.
                     market_impact=getattr(args, "market_impact", False),
@@ -899,7 +906,7 @@ def _evaluate_walkforward_fold(ctx: dict, spec: dict) -> tuple:
                     ),
                     # (Phase C) `--cost-anchor` arm, threaded unchanged so a fold
                     # is measured exactly like the standard run.
-                    cost_anchor=getattr(args, "cost_anchor", "reference"),
+                    cost_anchor=getattr(args, "cost_anchor", "fill"),
                 )
                 if result["equity_curve"].empty:
                     fold_metrics = _nan_fold_metrics()
@@ -940,7 +947,7 @@ def _evaluate_walkforward_fold(ctx: dict, spec: dict) -> tuple:
                             china_trading=getattr(args, "china_trading", False),
                             us_trading=getattr(args, "us_trading", False),
                             hk_trading=getattr(args, "hk_trading", False),
-                            execution_price=getattr(args, "execution_price", "close"),
+                            execution_price=getattr(args, "execution_price", "next_open"),
                             market_impact=getattr(args, "market_impact", False),
                             impact_gamma=getattr(args, "market_impact_gamma", 1.0),
                             max_volume_participation=getattr(args, "max_volume_participation", None),
@@ -1184,6 +1191,50 @@ LIFECYCLE_RECORD_COLUMNS = [
 ]
 
 
+def _entry_cost_basis_params(universe, args) -> dict:
+    """(CA2, 2026-12-08) `params["entry_cost_basis"]` -- the blend stop anchor.
+
+    The blend risk-control kernel (`BaseBlendAllocationStrategy`,
+    `BASE_VERSION >= 3.0.0`) fails closed when a held symbol has no positive
+    cost basis, and since 3.1.0 that basis may be a date-indexed Series. This
+    helper builds that Series set for the run's REAL fill discipline, so the
+    backtest's stop anchor is the same class of number as live's operator
+    weighted fill cost:
+
+      * `--cost-anchor fill` (DEFAULT): the execution price ON each bar, from
+        `build_entry_cost_basis_prices` (the same matrix the ledger fills from).
+        Under `--execution-price next_open` the anchor of a position first
+        observed held on bar D is D's OPEN -- the bar the queued order filled --
+        never the decision close.
+      * `--cost-anchor reference`: the decision-day CLOSE basis (the ablation
+        arm). The kernel still demands a basis -- "no anchor at all" is a
+        `ValueError`, not an arm -- so this passes the close series rather than
+        an empty dict. The close is a COST-ANCHOR convention, not an execution
+        mode (`execution_price="close"` was retired 2026-12-08), so the matrix
+        is built here directly rather than routed through
+        `build_entry_cost_basis_prices`.
+
+    Returns `{}` when the universe has no usable closes, which leaves the params
+    untouched (the kernel then fails closed on any held symbol, as designed).
+    """
+    from common.allocation_backtester import build_entry_cost_basis_prices
+
+    arm = getattr(args, "cost_anchor", "fill")
+    if arm == "reference":
+        basis = pd.DataFrame({
+            sym: df["Close"]
+            for sym, df in universe.items()
+            if isinstance(df, pd.DataFrame) and not df.empty and "Close" in df.columns
+        })
+    else:
+        basis = build_entry_cost_basis_prices(
+            universe, execution_price=getattr(args, "execution_price", "next_open")
+        )
+    if basis.empty:
+        return {}
+    return {sym: basis[sym] for sym in basis.columns}
+
+
 def _warmup_entry_anchor(universe, weights, args):
     """(Phase C) The `--cost-anchor` matrix for a WARM-UP simulation, or None.
 
@@ -1196,9 +1247,10 @@ def _warmup_entry_anchor(universe, weights, args):
 
     Returns `None` for the `reference` arm, which is a strict no-op ("keep the
     kernel's own decision-day close") and must not touch the code path it is
-    ablating.
+    ablating. The bare-namespace fallback is `fill` to match the CLI default
+    (2026-12-08 owner ruling).
     """
-    if getattr(args, "cost_anchor", "reference") != "fill":
+    if getattr(args, "cost_anchor", "fill") != "fill":
         return None
     from common.allocation_backtester import build_entry_anchor_prices
 
@@ -1206,7 +1258,7 @@ def _warmup_entry_anchor(universe, weights, args):
         universe,
         weights.index,
         list(weights.columns),
-        execution_price=getattr(args, "execution_price", "close"),
+        execution_price=getattr(args, "execution_price", "next_open"),
     )
 
 
@@ -1264,6 +1316,13 @@ def run_standard(
         _gen_params["market"] = args.market
     if vaa_canary_bars is not None:
         _gen_params["chan_vaa_canary_bars"] = vaa_canary_bars
+    # (CA2) Same blend stop-anchor side channel as the walk-forward path: the
+    # per-bar execution prices (next open when the run fills at the next open),
+    # built before `generate_weights` because the kernel demands the basis for
+    # every symbol it reports held.
+    _cost_basis = _entry_cost_basis_params(universe, args)
+    if _cost_basis:
+        _gen_params["entry_cost_basis"] = _cost_basis
     raw_target_weights = template.generate_weights(universe, _gen_params)
     if raw_target_weights.empty:
         raise ValueError("Template generated empty weights.")
@@ -1310,7 +1369,7 @@ def run_standard(
             inertia_meta=getattr(template, "_last_inertia_meta", None),
             # (Phase C) `--cost-anchor`: see `_warmup_entry_anchor`.
             entry_anchor_prices=_warmup_entry_anchor(universe, raw_target_weights, args),
-            entry_anchor_source=getattr(args, "cost_anchor", "reference"),
+            entry_anchor_source=getattr(args, "cost_anchor", "fill"),
         )
         if has_warmup:
             eval_weights = warmed_weights.reindex(index=eval_index, columns=eval_symbols)
@@ -1353,7 +1412,7 @@ def run_standard(
         us_trading=getattr(args, "us_trading", False),
         hk_trading=getattr(args, "hk_trading", False),
         # (B3.1) default "close" leaves every pre-B3.1 result bit-identical.
-        execution_price=getattr(args, "execution_price", "close"),
+        execution_price=getattr(args, "execution_price", "next_open"),
         # (B3.2) both default OFF (False / None) == the pre-B3.2 engine.
         market_impact=getattr(args, "market_impact", False),
         impact_gamma=getattr(args, "market_impact_gamma", 1.0),
@@ -1369,7 +1428,7 @@ def run_standard(
             pl_cfg.enable_market_breadth if pl_cfg is not None else False
         ),
         # (Phase C) `--cost-anchor`: same arm a walkforward fold uses.
-        cost_anchor=getattr(args, "cost_anchor", "reference"),
+        cost_anchor=getattr(args, "cost_anchor", "fill"),
     )
 
     if result["equity_curve"].empty:
@@ -1392,7 +1451,7 @@ def run_standard(
             china_trading=getattr(args, "china_trading", False),
             us_trading=getattr(args, "us_trading", False),
             hk_trading=getattr(args, "hk_trading", False),
-            execution_price=getattr(args, "execution_price", "close"),
+            execution_price=getattr(args, "execution_price", "next_open"),
             market_impact=getattr(args, "market_impact", False),
             impact_gamma=getattr(args, "market_impact_gamma", 1.0),
             max_volume_participation=getattr(args, "max_volume_participation", None),
@@ -2712,13 +2771,13 @@ def main():
             "requested_start": args.start,
             "requested_end": args.end,
             # (Phase C) The cost-anchor arm these folds were measured under. No
-            # fold result is interpretable without it: `reference` (default
-            # pending CA1) keeps the decision-day close, `fill` re-bases every
-            # entry's stop ladder on the price actually paid. Omitted from the
-            # per-fold *metric* dicts, so `walkforward_report.csv` keeps its
-            # exact columns (L2.37).
-            "cost_anchor": getattr(args, "cost_anchor", "reference"),
-            "execution_price": getattr(args, "execution_price", "close"),
+            # fold result is interpretable without it: `fill` (DEFAULT since
+            # 2026-12-08) re-bases every entry's stop ladder on the price actually
+            # paid, `reference` keeps the decision-day close (ablation arm).
+            # Omitted from the per-fold *metric* dicts, so
+            # `walkforward_report.csv` keeps its exact columns (L2.37).
+            "cost_anchor": getattr(args, "cost_anchor", "fill"),
+            "execution_price": getattr(args, "execution_price", "next_open"),
             "actual_first_fold_start": folds_df["start_date"].iloc[0],
             "actual_last_fold_end": folds_df["end_date"].iloc[-1],
             "rolling_window_performance": folds_df.to_dict(orient="records"),

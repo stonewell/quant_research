@@ -831,14 +831,18 @@ def run_replay(
     inputs: ReplayInputs,
     *,
     cost_model: str = "none",
-    execution_price: str = "close",
+    execution_price: str = "next_open",
 ) -> ReplayOutcome:
     """Feed the archived books + identical marks through `run_allocation_backtest`."""
     if cost_model not in _COST_MODELS:
         raise ParityConfigError(f"unknown --cost-model {cost_model!r}; use none|engine")
-    if execution_price not in ("close", "next_open"):
+    if execution_price == "close":
         raise ParityConfigError(
-            f"unsupported --execution-price {execution_price!r}; parity_harness supports 'close' or 'next_open'"
+            "execution_price='close' has been retired; parity_harness supports 'next_open' only"
+        )
+    if execution_price != "next_open":
+        raise ParityConfigError(
+            f"unsupported --execution-price {execution_price!r}; parity_harness supports 'next_open'"
         )
     symbols = inputs.symbols
     if not symbols:
@@ -846,16 +850,11 @@ def run_replay(
 
     seed_row = {sym: inputs.seed_weights.get(sym, 0.0) for sym in symbols}
     as_of_row = {sym: inputs.as_of_weights.get(sym, 0.0) for sym in symbols}
-    if execution_price == "next_open":
-        exec_date = inputs.as_of + pd.Timedelta(days=1)
-        index = pd.DatetimeIndex([inputs.seed_date, inputs.as_of, exec_date])
-        nan_row = {sym: float("nan") for sym in symbols}
-        target_weights = pd.DataFrame([seed_row, as_of_row, nan_row], index=index, columns=symbols)
-        eval_date = exec_date
-    else:
-        index = pd.DatetimeIndex([inputs.seed_date, inputs.as_of])
-        target_weights = pd.DataFrame([seed_row, as_of_row], index=index, columns=symbols)
-        eval_date = inputs.as_of
+    exec_date = inputs.as_of + pd.Timedelta(days=1)
+    index = pd.DatetimeIndex([inputs.seed_date, inputs.as_of, exec_date])
+    nan_row = {sym: float("nan") for sym in symbols}
+    target_weights = pd.DataFrame([seed_row, as_of_row, nan_row], index=index, columns=symbols)
+    eval_date = exec_date
 
     universe: Dict[str, pd.DataFrame] = {}
     n_bars = len(index)
@@ -1088,7 +1087,7 @@ def compare(
     outcome: ReplayOutcome,
     *,
     cost_model: str = "none",
-    execution_price: str = "close",
+    execution_price: str = "next_open",
 ) -> ParityReport:
     """Per-symbol Delta Shares / Delta w, then the three status buckets."""
     rows: List[RowVerdict] = []
@@ -1329,7 +1328,7 @@ def run_parity(
     holdings_basis: str = "auto",
     lot: Optional[int] = None,
     cost_model: str = "none",
-    execution_price: str = "close",
+    execution_price: str = "next_open",
     env: Optional[Mapping[str, str]] = None,
 ) -> ParityReport:
     """Load -> replay -> compare. Raises :class:`ParityConfigError` on bad input."""
@@ -1451,9 +1450,10 @@ def _build_arg_parser() -> argparse.ArgumentParser:
                         help="none (default, sizing-comparable) or the engine's own costs")
     parser.add_argument(
         "--execution-price",
-        default="close",
-        choices=["close", "next_open", "next_vwap", "intraday_twap"],
-        help="execution price mode passed to run_allocation_backtest (default: close)",
+        default="next_open",
+        choices=["close", "next_open"],
+        help="execution price mode passed to run_allocation_backtest (default: next_open; "
+             "'close' is RETIRED and rejected with an explicit error)",
     )
     parser.add_argument("--json", dest="json_out", default=None,
                         help="write the JSON report here ('-' = stdout)")

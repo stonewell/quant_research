@@ -91,6 +91,33 @@ from pipeline.research.blend import GenericBlendStrategy
 from pipeline.research.blend.chan_four_state_blend import ChanFourStateBlendStrategy
 from pipeline.research_strategy.rs.config import StrategyConfig
 
+
+@pytest.fixture(autouse=True)
+def _synthetic_operator_cost_basis(monkeypatch):
+    """Supply the `BASE_VERSION 3.0.0` mandatory stop anchor for held symbols.
+
+    `entry_cost_basis` is now MANDATORY for a held symbol, so this parity harness
+    supplies a SYNTHETIC basis (each symbol's first close -- identical for every arm
+    of a comparison, so the off/on bit-identity assertions still test the flag). The
+    ENGINE IS NOT RELAXED: a held symbol with no basis still raises `ValueError`
+    (pinned by `pipeline/research_strategy/tests/test_blend_entry_cost_basis.py`).
+    """
+    from pipeline.research.blend.blend_base import BaseBlendAllocationStrategy
+
+    orig = BaseBlendAllocationStrategy.generate_weights
+
+    def _wrapped(self, universe, params=None):
+        p = dict(params or {})
+        if not p.get("entry_cost_basis"):
+            p["entry_cost_basis"] = {
+                sym: float(df["Close"].dropna().iloc[0])
+                for sym, df in (universe or {}).items()
+                if df is not None and not df.empty and len(df["Close"].dropna())
+            }
+        return orig(self, universe, p)
+
+    monkeypatch.setattr(BaseBlendAllocationStrategy, "generate_weights", _wrapped)
+
 _FLAG = "blend_use_policy_kernel"
 _SEEDS = list(range(64))
 _N_BARS = 320          # >= 300 bars, per the plan

@@ -178,20 +178,21 @@
                         <input type="number" id="input-cash" class="form-input form-input-sm"
                                step="0.01" min="0" placeholder="留空则用 BIL/511880 市值">
                     </div>
-                    <!-- (Phase B, 2026-11-30) Lifecycle cost anchor for Stage 2: forward
-                         `--use-operator-cost-basis` so stops / peak drawdown / breakdown use
-                         the operator's weighted fill price (`entry_cost_basis`) instead of
-                         the decision-day reference price. UNTICKED by default (reverted
-                         2026-11-30, AGENTS Rule 9: no walkforward ablation backs the flip);
-                         tick to opt in. The child's
-                         `LIVETRADING_DISABLE_OPERATOR_COST_BASIS=1` kill-switch still wins
-                         over a ticked box. -->
+                    <!-- (Phase B, 2026-11-30; default ON since `BASE_VERSION 3.0.0`,
+                         2026-12-08) Lifecycle + MODEL cost anchor for Stage 2: the
+                         operator's weighted fill price (`entry_cost_basis`) is injected into
+                         the strategy engine as `params["entry_cost_basis"]`, and the run
+                         REFUSES TO ISSUE A TICKET when a held symbol has no cost. The
+                         checkbox is therefore CHECKED and DISABLED (there is no reference-price
+                         fallback left to opt into). The child's
+                         `LIVETRADING_DISABLE_OPERATOR_COST_BASIS=1` kill-switch still wins,
+                         and now means "refuse to ticket" rather than "use the reference price". -->
                     <div class="form-group nav-cash-row">
                         <label class="chk-inline"
                                for="input-use-operator-cost-basis"
-                               title="开启后以你维护的加权成交价作为成本基准（止损/回撤判定更准）。未录入成本的标的自动回落参考价并标记 approx。（默认关闭：该行为尚无 walkforward 消融背书，按 Rule 9 暂不默认启用）">
-                            <input type="checkbox" id="input-use-operator-cost-basis">
-                            <span>成本锚使用加权成交价</span>
+                               title="成本锚使用你维护的加权成交价（止损/回撤判定以真实成本为锚）。该成本已是模型的强制输入：持仓标的缺少成本时本轮直接拒绝出票，不再回落参考价。请在保存持仓时填写每个持仓标的的加权成本。">
+                            <input type="checkbox" id="input-use-operator-cost-basis" checked disabled>
+                            <span>成本锚使用加权成交价（强制）</span>
                         </label>
                     </div>
                     <!-- (P1-3, 2026-11-12) WHERE/WHEN the last recorded cash leg was

@@ -214,7 +214,19 @@ def _parent_strategy() -> "BaseBlendAllocationStrategy":
 
 
 def _run(universe, params=None, cfg=None):
-    return GenericBlendStrategy(config=cfg).generate_weights(universe, params)
+    p = dict(params or {})
+    if not p.get("entry_cost_basis"):
+        # (2026-12-08, `BASE_VERSION 3.0.0`) `entry_cost_basis` is MANDATORY for a
+        # held symbol. This suite predates that contract and used to let the engine
+        # derive the anchor from the anchor bar's close, so the harness supplies a
+        # SYNTHETIC basis (each symbol's first close). The engine is NOT relaxed --
+        # a missing basis still raises (see `test_blend_entry_cost_basis.py`).
+        p["entry_cost_basis"] = {
+            sym: float(df["Close"].dropna().iloc[0])
+            for sym, df in (universe or {}).items()
+            if df is not None and not df.empty and len(df["Close"].dropna())
+        }
+    return GenericBlendStrategy(config=cfg).generate_weights(universe, p)
 
 
 def _assert_frames_identical(actual: pd.DataFrame, expected: pd.DataFrame, label: str) -> None:
@@ -606,10 +618,10 @@ def test_base_version_bumped_with_the_default_flip():
     bump -- a `1.9.0` stamp after D1 would let a dump advertise a two-path engine
     that cannot be reproduced, which is the 2026-11-02 "two version pairs" shape.
     """
-    assert BaseBlendAllocationStrategy.BASE_VERSION == "2.8.0"
+    assert BaseBlendAllocationStrategy.BASE_VERSION == "3.4.0"
     inst = GenericBlendStrategy()
-    assert inst.base_version == "2.8.0"
-    assert "base: v2.8.0" in inst.version_string
+    assert inst.base_version == "3.4.0"
+    assert "base: v3.4.0" in inst.version_string
 
 
 # ---------------------------------------------------------------------------

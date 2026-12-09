@@ -52,9 +52,9 @@ def _replay_ledger(initial_capital, report, dates, closes, symbols):
     """Independently replay the trade report into a cash/share book.
 
     Returns `(equity, weights, cash)` arrays indexed like `dates`. Trades are
-    applied on their own `date` (the engine trades at the close), then the book
-    is marked at that day's forward-filled close -- the same marking rule the
-    engine uses.
+    applied on their own `date` -- the report's date is the EXECUTION session
+    (`next_open`; `close` was retired 2026-12-08) -- then the book is marked at
+    that day's forward-filled close, the same marking rule the engine uses.
     """
     by_date = {}
     if report is not None and not report.empty:
@@ -111,10 +111,12 @@ def test_round_lot_truncation_leaves_idle_cash_and_never_levers():
     reported weights must be  holdings/equity, they must sum to <= 1, and the
     replayed cash balance must never be inflated (it is plainly positive here).
     """
-    idx = pd.bdate_range("2020-01-01", periods=5)
+    # SIX bars: `close` was retired (2026-12-08), so the idx[0] instruction
+    # fills on idx[1] and the idx[4] instruction on idx[5].
+    idx = pd.bdate_range("2020-01-01", periods=6)
     universe = {
-        "A": make_df([333.0, 333.0, 333.0, 333.0, 400.0], start="2020-01-01"),
-        "B": make_df([37.0, 37.0, 37.0, 37.0, 40.0], start="2020-01-01"),
+        "A": make_df([333.0, 333.0, 333.0, 333.0, 400.0, 400.0], start="2020-01-01"),
+        "B": make_df([37.0, 37.0, 37.0, 37.0, 40.0, 40.0], start="2020-01-01"),
     }
     target_weights = pd.DataFrame(np.nan, index=idx, columns=["A", "B"])
     target_weights.iloc[0] = [0.5, 0.5]
@@ -125,16 +127,16 @@ def test_round_lot_truncation_leaves_idle_cash_and_never_levers():
         universe, target_weights, initial_capital=initial_capital, min_shares=100
     )
 
-    # Day 0: 0.5*100,000/333 = 150.15 -> 1 lot of 100 shares = 33,300,
-    #        0.5*100,000/37  = 1351.4 -> 13 lots of 100 = 1,300 shares = 48,100.
+    # Entry (fills idx[1]): 0.5*100,000/333 = 150.15 -> 1 lot of 100 shares,
+    #                       0.5*100,000/37  = 1351.4 -> 13 lots of 100 = 1,300.
     day0 = res["rebalance_report"][res["rebalance_report"]["rebalance_id"] == 1]
     shares = dict(zip(day0["symbol"], day0["shares"]))
     assert shares == {"A": 100.0, "B": 1300.0}
 
     weights = res["actual_weights"]
     # Target was 100% invested; lot truncation legitimately leaves ~18.5% idle.
-    assert weights.iloc[0].sum() < 0.85
-    assert weights.iloc[0].sum() > 0.81
+    assert weights.iloc[1].sum() < 0.85
+    assert weights.iloc[1].sum() > 0.81
 
     _eq, _w, cash = _replay_ledger(
         initial_capital,
@@ -162,10 +164,12 @@ def test_cash_constrained_partial_fill_matches_share_ledger():
     `test_full_notional_entry_pays_its_fee_from_cash_and_never_trims`, which
     pins that the fee is never financed on margin).
     """
-    idx = pd.bdate_range("2020-01-01", periods=3)
+    # FOUR bars: idx[0] fills on idx[1], idx[2] fills on idx[3] (`close` was
+    # retired 2026-12-08).
+    idx = pd.bdate_range("2020-01-01", periods=4)
     universe = {
-        "A": make_df([100.0, 100.0, 100.0], start="2020-01-01"),
-        "B": make_df([100.0, 100.0, 100.0], start="2020-01-01"),
+        "A": make_df([100.0, 100.0, 100.0, 100.0], start="2020-01-01"),
+        "B": make_df([100.0, 100.0, 100.0, 100.0], start="2020-01-01"),
     }
     target_weights = pd.DataFrame(np.nan, index=idx, columns=["A", "B"])
     target_weights.iloc[0] = [1.0, 0.0]
@@ -188,9 +192,9 @@ def test_cash_constrained_partial_fill_matches_share_ledger():
     assert buy_b["target_shares"] == buy_b["prior_shares"] + buy_b["shares"]
 
     # The reported weight is the ledger's 1,000 shares of B, not the 1.25 target.
-    assert res["actual_weights"].iloc[2]["B"] == pytest.approx(1.0)
-    assert res["actual_weights"].iloc[2]["A"] == pytest.approx(0.0)
-    assert res["actual_weights"].iloc[2].sum() <= 1.0 + 1e-9
+    assert res["actual_weights"].iloc[3]["B"] == pytest.approx(1.0)
+    assert res["actual_weights"].iloc[3]["A"] == pytest.approx(0.0)
+    assert res["actual_weights"].iloc[3].sum() <= 1.0 + 1e-9
 
     _eq, _w = _assert_ledger_parity(res, initial_capital, universe, ["A", "B"])
 
@@ -230,15 +234,16 @@ def test_daily_equity_equals_cash_plus_holdings():
 def test_non_rebalance_day_weights_converge_to_real_holdings():
     """Requirement 4 (regression): off-rebalance weights are the holdings, not a stale target.
 
-    Day 0 buys 50/50 at $100 with no costs; A then doubles and there is never
-    another rebalance instruction. The day-1 weights must be the drifted 2/3-1/3
-    implied by the shares actually held, and must differ from the day-0 target
-    row that the old code effectively carried forward.
+    The idx[0] instruction buys 50/50 at $100 with no costs and fills on idx[1]
+    (`close` was retired 2026-12-08); A then doubles and there is never another
+    rebalance instruction. The later weights must be the drifted 2/3-1/3
+    implied by the shares actually held, and must differ from the target row
+    that the old code effectively carried forward.
     """
-    idx = pd.bdate_range("2020-01-01", periods=3)
+    idx = pd.bdate_range("2020-01-01", periods=4)
     universe = {
-        "A": make_df([100.0, 200.0, 200.0], start="2020-01-01"),
-        "B": make_df([100.0, 100.0, 100.0], start="2020-01-01"),
+        "A": make_df([100.0, 100.0, 200.0, 200.0], start="2020-01-01"),
+        "B": make_df([100.0, 100.0, 100.0, 100.0], start="2020-01-01"),
     }
     target_weights = pd.DataFrame(np.nan, index=idx, columns=["A", "B"])
     target_weights.iloc[0] = [0.5, 0.5]
@@ -249,10 +254,10 @@ def test_non_rebalance_day_weights_converge_to_real_holdings():
     actual = res["actual_weights"]
 
     # 500 shares of A ($100,000) + 500 shares of B ($50,000) -> 2/3 / 1/3.
-    np.testing.assert_allclose(actual.iloc[1][["A", "B"]], [2.0 / 3.0, 1.0 / 3.0])
     np.testing.assert_allclose(actual.iloc[2][["A", "B"]], [2.0 / 3.0, 1.0 / 3.0])
+    np.testing.assert_allclose(actual.iloc[3][["A", "B"]], [2.0 / 3.0, 1.0 / 3.0])
     # ...and emphatically NOT the carried-forward instruction.
-    assert not np.allclose(actual.iloc[1][["A", "B"]], [0.5, 0.5], atol=1e-3)
+    assert not np.allclose(actual.iloc[2][["A", "B"]], [0.5, 0.5], atol=1e-3)
 
     _assert_ledger_parity(res, 100_000.0, universe, ["A", "B"])
 
@@ -274,13 +279,16 @@ def test_full_notional_entry_pays_its_fee_from_cash_and_never_trims():
       * entry shares      1,000     ->   999   (999.0009 whole shares is all
                                                that 100,000/(100*1.001) buys)
       * cash after entry    -100     ->   0.1
-      * equity[0]         99,900     ->  99,900.1  (cash 0.1 + 999 * 100;
+      * equity[fill]      99,900     ->  99,900.1  (cash 0.1 + 999 * 100;
                                                the old 99,900 was the levered
                                                book, 1,000 shares against a
                                                cash DEBT of 100)
-      * weight[0]           1.001    ->   0.999999  (no longer > 1)
+      * weight[fill]        1.001    ->   0.999999  (no longer > 1)
       * next rebalance   SELL 1 sh   ->   no fill at all (nothing to trim)
-    The ledger-replay check at the end still pins the invariant itself.
+    The `close` execution mode was retired (2026-12-08), so the idx[0]
+    instruction FILLS on idx[1]; the last row (idx[2]) has no successor and is
+    reported as `no_next_bar` instead of being filled. The ledger-replay check
+    at the end still pins the invariant itself.
     """
     idx = pd.bdate_range("2020-01-01", periods=3)
     universe = {"A": make_df([100.0, 100.0, 100.0], start="2020-01-01")}
@@ -300,9 +308,9 @@ def test_full_notional_entry_pays_its_fee_from_cash_and_never_trims():
     assert entry["trade_value"] + entry["total_cost"] <= initial_capital
 
     # 999 shares of $100 against 99,900.1 of equity -- NOT overweight.
-    assert res["actual_weights"].iloc[0]["A"] == pytest.approx(99_900.0 / 99_900.1)
-    assert res["actual_weights"].iloc[0]["A"] <= 1.0 + 1e-9
-    assert res["equity_curve"]["equity"].iloc[0] == pytest.approx(99_900.1)
+    assert res["actual_weights"].iloc[1]["A"] == pytest.approx(99_900.0 / 99_900.1)
+    assert res["actual_weights"].iloc[1]["A"] <= 1.0 + 1e-9
+    assert res["equity_curve"]["equity"].iloc[1] == pytest.approx(99_900.1)
 
     # The next rebalance instruction (day 2) has nothing to trim: the book is
     # already inside the cash envelope, so the only correct fill count is the
@@ -311,6 +319,7 @@ def test_full_notional_entry_pays_its_fee_from_cash_and_never_trims():
     assert len(report) == 1, "no trim / no ghost fill may follow a funded entry"
     assert not (report["action"] == "SELL").any()
     assert res["actual_weights"].iloc[2]["A"] == pytest.approx(99_900.0 / 99_900.1)
+    assert list(res["deferral_report"]["reason"]) == ["no_next_bar"]
 
     # cash >= 0 on EVERY day (the invariant this test exists for). `_CASH_TOL`
     # is float64 summation slack, nothing more; a real -fee balance is ~1e2.
@@ -342,12 +351,14 @@ def test_single_day_missing_price_marks_at_last_close_without_ghost_trades():
         date that has a real price.
     """
     idx = pd.bdate_range("2020-01-01", periods=6)
-    # Day 2 has no close at all; the last real close is 102.
+    # idx[2] has no close at all; the last real close before it is 102.
     universe = {"A": make_df([100.0, 102.0, np.nan, 104.0, 104.0, 104.0], start="2020-01-01")}
     target_weights = pd.DataFrame(np.nan, index=idx, columns=["A"])
     target_weights.iloc[0] = [1.0]
-    target_weights.iloc[2] = [0.5]  # instructed on the day the price is missing
-    target_weights.iloc[4] = [0.5]  # ...and re-instructed once a price exists
+    # Its EXECUTION bar is the missing one (`close` retired 2026-12-08, so the
+    # fill is one session after the instruction): the order must be refused
+    # there and honoured on the next bar that has a real price.
+    target_weights.iloc[1] = [0.5]
 
     initial_capital = 100_000.0
     fee_rate = 0.0005 + 0.0005
@@ -357,13 +368,13 @@ def test_single_day_missing_price_marks_at_last_close_without_ghost_trades():
     weights = res["actual_weights"]
     report = res["rebalance_report"]
 
-    # Day 0 entry: 100,000/(100*1.001) -> 999 whole shares, cash 0.1.
-    assert report.iloc[0]["shares"] == 999.0
-    day0_equity = 0.1 + 999.0 * 100.0
-    assert equity.iloc[0] == pytest.approx(day0_equity)
+    # Entry (fills idx[1]): 100,000/(102*1.001) -> 979 whole shares.
+    assert report.iloc[0]["shares"] == 979.0
+    assert report.iloc[0]["price"] == pytest.approx(102.0)
+    day1_equity = 100_000.0 - 979.0 * 102.0 * 1.001 + 979.0 * 102.0
+    assert equity.iloc[1] == pytest.approx(day1_equity)
 
-    # Day 1 marks at 102 (real close), day 2 must reuse that same 102.
-    assert equity.iloc[1] == pytest.approx(0.1 + 999.0 * 102.0)
+    # idx[2] has no print, so it must reuse idx[1]'s 102 mark.
     assert equity.iloc[2] == pytest.approx(equity.iloc[1]), "no price -> no equity jump"
     assert weights.iloc[2]["A"] == pytest.approx(weights.iloc[1]["A"])
     assert weights.iloc[2]["A"] > 0.99, "the symbol must stay held, not be de-listed"
@@ -371,13 +382,15 @@ def test_single_day_missing_price_marks_at_last_close_without_ghost_trades():
     # No fill may be booked on the missing-price date, even though the target
     # asked for a 50% position there.
     assert str(idx[2].date()) not in set(report["date"])
-    assert (report["date"] != str(idx[2].date())).all()
+    # ...and the refusal is traced as a missing price, not silently dropped.
+    deferrals = res["deferral_report"]
+    assert list(deferrals["reason"]) == ["price_missing"]
 
-    # The deferred instruction is honoured at the next rebalance with a price.
-    day4 = report[report["date"] == str(idx[4].date())]
-    assert not day4.empty
-    assert (day4["action"] == "SELL").all()
-    assert weights.iloc[4]["A"] == pytest.approx(0.5, abs=0.01)
+    # The deferred instruction is honoured at the next session with a price.
+    retry = report[report["date"] == str(idx[3].date())]
+    assert not retry.empty
+    assert (retry["action"] == "SELL").all()
+    assert weights.iloc[3]["A"] == pytest.approx(0.5, abs=0.01)
 
     assert (weights.sum(axis=1) <= 1.0 + 1e-9).all()
     _eq, _w, cash = _replay_ledger(
@@ -399,16 +412,18 @@ def test_ledger_parity_under_china_trading_rules():
     cash book to drift away from the reported weights. The replay must still
     match, which pins the fee treatment on both sides of the book.
     """
-    idx = pd.bdate_range("2023-01-01", periods=4)
-    px = [10.0, 10.5, 9.8, 9.8]
+    # SIX bars: each instruction fills one session later (`close` was retired
+    # 2026-12-08) -- idx[0] -> idx[1], idx[2] -> idx[3], idx[4] -> idx[5].
+    idx = pd.bdate_range("2023-01-01", periods=6)
+    px = [10.0, 10.5, 9.8, 9.8, 9.8, 9.8]
     df = pd.DataFrame(
-        {"Open": px, "High": px, "Low": px, "Close": px, "Volume": [1e5] * 4}, index=idx
+        {"Open": px, "High": px, "Low": px, "Close": px, "Volume": [1e5] * 6}, index=idx
     )
     universe = {"600000.SH": df}
     target_weights = pd.DataFrame(np.nan, index=idx, columns=["600000.SH"])
     target_weights.iloc[0] = [0.6]
     target_weights.iloc[2] = [1.0]
-    target_weights.iloc[3] = [0.0]
+    target_weights.iloc[4] = [0.0]
 
     initial_capital = 100_000.0
     res = run_allocation_backtest(
@@ -476,8 +491,7 @@ def test_rebalance_day_weights_report_fills_not_instructions():
 # session AFTER the signal (`next_open`), including when orders are deferred
 # through board-locked / suspended bars.
 # --------------------------------------------------------------------------- #
-@pytest.mark.parametrize("execution_price", ["close", "next_open"])
-def test_ledger_parity_holds_in_every_execution_price_mode(execution_price):
+def test_ledger_parity_holds_in_next_open_mode():
     """`equity[t] == cash + holdings@close` regardless of WHEN the fill happened.
 
     The replay only ever sees the returned report: signed share deltas, the fill
@@ -499,7 +513,7 @@ def test_ledger_parity_holds_in_every_execution_price_mode(execution_price):
     initial_capital = 100_000.0
     res = run_allocation_backtest(
         universe, target_weights, initial_capital=initial_capital, min_shares=10,
-        execution_price=execution_price,
+        execution_price="next_open",
     )
 
     eq, _w = _assert_ledger_parity(res, initial_capital, universe, ["A", "B", "C"])
@@ -512,10 +526,9 @@ def test_ledger_parity_holds_in_every_execution_price_mode(execution_price):
     )
     assert cash.min() >= -_CASH_TOL, f"cash went negative: {cash.min()}"
 
-    if execution_price == "next_open":
-        # The fill date can never be the signal date, and day 0 is all cash.
-        assert idx[0].strftime("%Y-%m-%d") not in set(res["rebalance_report"]["date"])
-        assert res["equity_curve"]["equity"].iloc[0] == pytest.approx(initial_capital)
+    # The fill date can never be the signal date, and day 0 is all cash.
+    assert idx[0].strftime("%Y-%m-%d") not in set(res["rebalance_report"]["date"])
+    assert res["equity_curve"]["equity"].iloc[0] == pytest.approx(initial_capital)
 
 
 def test_ledger_parity_survives_deferred_orders_in_next_open_mode():
@@ -594,8 +607,7 @@ def _short_book_fixture():
     return universe, target_weights
 
 
-@pytest.mark.parametrize("execution_price", ["close", "next_open"])
-def test_ledger_parity_for_a_short_book_with_a_partial_rebalance(execution_price):
+def test_ledger_parity_for_a_short_book_with_a_partial_rebalance():
     """`equity == cash + holdings` and `cash >= 0` while a short is EXTENDED.
 
     Four things are checked, all through an independent replay of the report:
@@ -610,7 +622,7 @@ def test_ledger_parity_for_a_short_book_with_a_partial_rebalance(execution_price
     initial_capital = 100_000.0
     res = run_allocation_backtest(
         universe, target_weights, initial_capital=initial_capital, min_shares=10,
-        execution_price=execution_price,
+        execution_price="next_open",
     )
     closes = pd.DataFrame({s: df["Close"] for s, df in universe.items()})
     dates = res["equity_curve"].index
@@ -625,7 +637,8 @@ def test_ledger_parity_for_a_short_book_with_a_partial_rebalance(execution_price
     # The short leg is present, negative, and still negative after the rebalance.
     short_col = res["actual_weights"].columns.get_loc("S")
     assert (w[:, short_col] < 0).any()
-    entry_day = 0 if execution_price == "close" else 1
+    # `next_open`: the day-0 short instruction is QUEUED and filled on day 1.
+    entry_day = 1
     reb_day = entry_day + 1
     assert (w[entry_day:, short_col] < 0).all()
     assert w[reb_day, short_col] < w[entry_day, short_col]   # MORE short, not covered

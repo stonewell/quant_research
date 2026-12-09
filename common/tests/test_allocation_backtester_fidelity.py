@@ -250,7 +250,9 @@ def test_fidelity_borrow_fee_short_positions():
 def test_fidelity_suspension_volume_zero_blocking():
     """B1.3: Volume <= 0 or NaN blocks rebalance fills and logs to suspension_report."""
     universe, idx = _build_synthetic_universe(n_days=10)
-    universe["S0"].loc[idx[2], "Volume"] = 0.0
+    # The fill lands on idx[3] (`close` retired 2026-12-08), so the halt has to
+    # sit on the EXECUTION bar to refuse it.
+    universe["S0"].loc[idx[3], "Volume"] = 0.0
 
     tw = pd.DataFrame(np.nan, index=idx, columns=list(universe.keys()))
     tw.iloc[2] = [0.5, 0.5, 0.0, 0.0]
@@ -265,7 +267,7 @@ def test_fidelity_suspension_volume_zero_blocking():
 def test_fidelity_china_st_limit_blocking():
     """B1.3: Under china_trading=True, ST stocks have 5% limit band and block limit locks."""
     idx = pd.bdate_range("2021-01-04", periods=6)
-    # Day 0 -> Day 1 jumps +5% and closes at high (limit up)
+    # idx[1] opens +5% over idx[0]'s close and never trades off its high
     df_st = pd.DataFrame(
         {
             "Open": [10.0, 10.5, 10.5, 10.5, 10.5, 10.5],
@@ -276,14 +278,21 @@ def test_fidelity_china_st_limit_blocking():
         },
         index=idx,
     )
+    # Signal on idx[0] so the fill lands on idx[1], the bar that opens ON the
+    # ST limit (+5% over idx[0]'s close) with High == Open (`close` retired
+    # 2026-12-08: the band is tested on the execution bar).
     tw_st = pd.DataFrame(np.nan, index=idx, columns=["600000.SH"])
-    tw_st.iloc[1] = [1.0]
+    tw_st.iloc[0] = [1.0]
 
     res = run_allocation_backtest(
         {"600000.SH": df_st}, tw_st, china_trading=True, name_map={"600000.SH": "ST浦发"}
     )
-    # Fill is refused on limit-up ceiling
-    assert res["rebalance_report"].empty
+    # The fill is REFUSED on the limit-up ceiling (`open_limit_up`), and the
+    # queued order is only honoured on a later session that is not locked -- so
+    # no record may be dated the locked bar.
+    assert str(idx[1].date()) not in set(res["rebalance_report"]["date"])
+    assert list(res["deferral_report"]["reason"]) == ["open_limit_up"]
+    assert not res["rebalance_report"].empty
 
 
 def test_fidelity_minimal_metrics_scalar_parity():
@@ -350,7 +359,7 @@ def test_walkforward_multiprocessing_parity():
         china_trading=False,
         us_trading=False,
         hk_trading=False,
-        execution_price="close",
+        execution_price="next_open",
         market_impact=False,
         market_impact_gamma=1.0,
         max_volume_participation=None,

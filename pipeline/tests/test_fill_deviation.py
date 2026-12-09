@@ -37,6 +37,32 @@ if _REPO_ROOT not in sys.path:
 
 import pytest
 
+@pytest.fixture(autouse=True)
+def _synthetic_operator_cost_basis(monkeypatch):
+    """(2026-12-08, `BASE_VERSION 3.0.0`) supply the mandatory stop anchor for held symbols.
+
+    `main()` now REFUSES to issue a ticket when a HELD symbol has no operator weighted cost
+    (`OperatorCostBasisRequiredError`), because the engine derives its stop anchor from
+    `params["entry_cost_basis"]`. This module's fixtures carry lots but no cost map. Rather
+    than relaxing the gate, this harness supplies a SYNTHETIC basis equal to each held
+    symbol's LAST CLOSE -- the anchor the pre-3.0.0 reference-price path used -- so the
+    behaviour these tests pin is unchanged. The gate itself (refusal, named symbols, empty
+    book no-op) is pinned in `pipeline/tests/test_live_cost_basis_injection.py`.
+    """
+    import scripts.run_live_strategy as _rls
+
+    def _fill(held, cost_basis, *, last_prices=None, portfolio_value=None):
+        for symbol in list(held or {}):
+            if symbol in (cost_basis or {}):
+                continue
+            price = (last_prices or {}).get(symbol)
+            if price:
+                cost_basis[symbol] = float(price)
+
+    monkeypatch.setattr(_rls, "assert_operator_cost_basis_covers_held_book", _fill)
+
+
+
 import common.cli_utils as cli_utils
 from scripts.run_live_strategy import (
     DEFAULT_PRICE_LIMIT_PCT,
@@ -382,6 +408,13 @@ def _live_args(tmp_path, extra=None):
 def _run_main(tmp_path, out_name, extra=None):
     out_dir = tmp_path / out_name
     out_dir.mkdir()
+    # (2026-12-08) A held leg needs a current-batch start from the run archive; declare the
+    # book FLAT on an old session (`account_state.json` only, so `holding_bars` is
+    # untouched). Contract pinned in `test_live_peak_window_batch_start.py`.
+    (out_dir / "2000-01-03").mkdir(parents=True, exist_ok=True)
+    (out_dir / "2000-01-03" / "account_state.json").write_text(
+        json.dumps({"as_of_date": "2000-01-03", "holdings": {}}), encoding="utf-8"
+    )
     from scripts.run_live_strategy import main as live_main
 
     live_main(_live_args(tmp_path, extra) + ["--output-dir", str(out_dir)])

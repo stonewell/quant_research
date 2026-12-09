@@ -47,6 +47,32 @@ import numpy as np
 import pandas as pd
 import pytest
 
+@pytest.fixture(autouse=True)
+def _synthetic_operator_cost_basis(monkeypatch):
+    """(2026-12-08, `BASE_VERSION 3.0.0`) supply the mandatory stop anchor for held symbols.
+
+    `main()` now REFUSES to issue a ticket when a HELD symbol has no operator weighted cost
+    (`OperatorCostBasisRequiredError`), because the engine derives its stop anchor from
+    `params["entry_cost_basis"]`. This module's fixtures carry lots but no cost map. Rather
+    than relaxing the gate, this harness supplies a SYNTHETIC basis equal to each held
+    symbol's LAST CLOSE -- the anchor the pre-3.0.0 reference-price path used -- so the
+    behaviour these tests pin is unchanged. The gate itself (refusal, named symbols, empty
+    book no-op) is pinned in `pipeline/tests/test_live_cost_basis_injection.py`.
+    """
+    import scripts.run_live_strategy as _rls
+
+    def _fill(held, cost_basis, *, last_prices=None, portfolio_value=None):
+        for symbol in list(held or {}):
+            if symbol in (cost_basis or {}):
+                continue
+            price = (last_prices or {}).get(symbol)
+            if price:
+                cost_basis[symbol] = float(price)
+
+    monkeypatch.setattr(_rls, "assert_operator_cost_basis_covers_held_book", _fill)
+
+
+
 from common.overnight_derisk import (
     DECISION_SPEC_VERSION,
     DEFAULT_BASELINE_WINDOW,
@@ -898,6 +924,14 @@ def test_stage2_triggered_downsize_turns_a_held_winner_into_a_sell(tmp_path, mon
         state_file = tmp_path / f"state_{tag}.json"
         state_file.write_text(json.dumps({"holding_bars": {"600000.SH": 60}}), encoding="utf-8")
         out_dir = tmp_path / tag
+        # (2026-12-08) Held leg: declare a FLAT prior session so the current-batch start is
+        # resolvable (`account_state.json` only, so `holding_bars` is untouched). Contract
+        # pinned in `test_live_peak_window_batch_start.py`.
+        _seed_dir = out_dir / "2000-01-03"
+        _seed_dir.mkdir(parents=True, exist_ok=True)
+        (_seed_dir / "account_state.json").write_text(
+            json.dumps({"as_of_date": "2000-01-03", "holdings": {}}), encoding="utf-8"
+        )
         runner.main(
             _r6_stage2_args(universe_file, out_dir, enable=enable)
             + [

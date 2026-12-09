@@ -263,22 +263,26 @@ class RunDeployRequest(BaseModel):
             "与 Stage-1 门禁保持同一口径"
         ),
     )
-    #: (Phase B, 2026-11-30) THE WEB DEFAULT IS OFF (reverted 2026-11-30, AGENTS Rule 9).
+    #: (Phase B 2026-11-30; flipped to True 2026-12-08, `BASE_VERSION 3.0.0`.)
     #:
-    #: `run_live_strategy.py` grew `--use-operator-cost-basis` as an opt-in Phase-B PARITY
-    #: repair (the backtest anchors stops on the fill price; live used the decision-day
-    #: reference). It shipped default-OFF there. The web layer briefly made it default-ON
-    #: at the operator's request, but that flip had no walkforward ablation behind it, so
-    #: Rule 9 sends it back to opt-in: `False` is the MODEL default again, and a client
-    #: that omits the field gets the pre-toggle behaviour.
+    #: `run_live_strategy.py` grew `--use-operator-cost-basis` as a Phase-B PARITY repair
+    #: (the backtest anchors stops on the fill price; live used the decision-day
+    #: reference), shipped default-OFF. The blend engine then made the operator cost a
+    #: MANDATORY model input: `generate_weights` raises for a held symbol with no positive
+    #: `params["entry_cost_basis"]`, so there is no reference-price arm left to fall back
+    #: to. The web/model default therefore flips to `True` (the round either uses the
+    #: operator's weighted cost or refuses to issue a ticket).
     #:
-    #: `False` -> the flag is NOT appended at all, so the child argv is byte-identical to
-    #: the pre-toggle one (the fallback path). The child's global kill-switch
-    #: `LIVETRADING_DISABLE_OPERATOR_COST_BASIS=1` still wins over `true`.
+    #: `True` -> the flag IS appended (and the child now treats it as the default anyway).
+    #: A client that still sends `false` keeps working; the child ignores the token and
+    #: the only way to stop using the cost basis is the global kill-switch
+    #: `LIVETRADING_DISABLE_OPERATOR_COST_BASIS=1`, which makes the child REFUSE TO ISSUE
+    #: A TICKET rather than re-anchor on the reference price.
     use_operator_cost_basis: bool = Field(
-        False,
+        True,
         description=(
-            "成本锚使用操作员维护的加权成交价（默认关闭；开启后止损/回撤判定以真实成本为锚）"
+            "成本锚使用操作员维护的加权成交价（默认开启，已为强制模型输入；"
+            "持仓标的缺少成本时本轮拒绝出票）"
         ),
     )
 

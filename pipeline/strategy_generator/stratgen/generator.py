@@ -112,10 +112,55 @@ class GeneratedStrategySpec:
     component_templates: list = None
 
 
+def _reference_entry_cost_basis(universe: dict) -> dict:
+    """`{symbol: date-indexed Close}` for the RESEARCH/SEARCH cost-basis arm.
+
+    (2026-12-08, `BASE_VERSION 3.1.0`) `BaseBlendAllocationStrategy` no longer
+    self-derives the risk-stop anchor from a bar's close: every symbol it considers
+    held must arrive with `params["entry_cost_basis"][sym]` (a scalar, or -- as here
+    -- a date-indexed `pandas.Series` resolved on the anchor bar). A candidate with no
+    basis raises, so every research caller that does not supply one scores `-inf`.
+
+    This search path has NO operator ledger (nobody has filled these lots yet), so the
+    arm is chosen EXPLICITLY, not silently: `reference` -- the decision-day close.
+    That is the ablation arm whose `entry_cost_basis` equals the value the pre-3.1
+    kernel self-derived (`curr_p` on the anchor bar), so candidate scores and the
+    winning template/params are bit-identical to the old behaviour.
+
+    It is deliberately NOT `next_open`: that is the LIVE/deliverable execution mode
+    (`backtester/run_backtest.py` runs it against the real operator's fill price),
+    never the search convention. `Series` (not one scalar) so `_lookup_entry_cost_basis`
+    can track each bar's own close, matching the old per-bar ffill exactly -- including
+    a bar whose close is missing, which falls back to the same prior priced bar.
+    """
+    basis = {}
+    for symbol, frame in universe.items():
+        if isinstance(frame, pd.DataFrame) and not frame.empty and "Close" in frame.columns:
+            basis[symbol] = frame["Close"]
+    return basis
+
+
+def _params_with_reference_cost_basis(universe: dict, params: dict) -> dict:
+    """`params` with the explicit `reference` cost-basis arm merged in (shallow copy).
+
+    Never mutates the caller's dict: the winning `params` are persisted to
+    `strategy.json`, and a {symbol: Series} map must not leak into that artifact.
+    An `entry_cost_basis` the caller already supplied (e.g. a live/next-open replay
+    driving this module) is preserved verbatim -- an explicit input always wins.
+    """
+    if not isinstance(params, dict) or params.get("entry_cost_basis"):
+        return params
+    merged = dict(params)
+    merged["entry_cost_basis"] = _reference_entry_cost_basis(universe)
+    return merged
+
+
 def _portfolio_score(universe: dict, template, params: dict, config: GeneratorConfig) -> dict:
     """Backtest `params` using the allocation backtester."""
     try:
-        target_weights = template.generate_weights(universe, params)
+        target_weights = template.generate_weights(
+            universe, _params_with_reference_cost_basis(universe, params)
+        )
         if target_weights.empty:
             return {"sharpe_ratio": float("-inf"), "total_rebalances": 0, "total_turnover": 0.0}
 
@@ -340,8 +385,13 @@ class StrategyGenerator:
         params = result["params"]
         res = result["res"]
 
-        # Generate the final weights for output
-        target_weights = template.generate_weights(universe, params)
+        # Generate the final weights for output. Same explicit `reference` cost-basis
+        # arm as every candidate score above (see _reference_entry_cost_basis) -- this
+        # call is unguarded, so a blend winner without it would abort the whole search
+        # instead of just losing one candidate.
+        target_weights = template.generate_weights(
+            universe, _params_with_reference_cost_basis(universe, params)
+        )
         explanation = template.explain_weights(params)
 
         # Duck-typed rather than isinstance-checked against

@@ -50,19 +50,22 @@ def test_china_trading_auto_upgrades_min_shares():
 
 
 def test_china_trading_limit_up_blocks_buy():
-    """A stock locked at limit-up (+10% on Main Board closing at High) cannot be bought."""
+    """A stock locked at limit-up (+10% on Main Board opening at High) cannot be bought."""
     idx = pd.bdate_range("2023-01-01", periods=3)
-    # Day 0: 10.0, Day 1: limit up to 11.0 (+10%), closing at High
+    # idx[1] is flat at 10.0; idx[2] OPENS at 11.0 (+10% over idx[1]'s close) and
+    # never trades off that print -- the one-word board a fill cannot cross.
+    # `close` was retired 2026-12-08, so the band is tested on the EXECUTION bar
+    # (idx[2] for the idx[1] instruction).
     df = pd.DataFrame({
-        "Open": [10.0, 10.5, 11.0],
-        "High": [10.0, 11.0, 11.0],
-        "Low": [10.0, 10.5, 11.0],
-        "Close": [10.0, 11.0, 11.0],
+        "Open": [10.0, 10.0, 11.0],
+        "High": [10.0, 10.0, 11.0],
+        "Low": [10.0, 10.0, 11.0],
+        "Close": [10.0, 10.0, 11.0],
         "Volume": [100000.0] * 3,
     }, index=idx)
     universe = {"600000.SH": df}
 
-    # Attempt to BUY on day 1
+    # Attempt to BUY on day 1 (fills on day 2)
     target_weights = pd.DataFrame(np.nan, index=idx, columns=["600000.SH"])
     target_weights.iloc[1] = [0.50]
 
@@ -79,21 +82,22 @@ def test_china_trading_limit_up_blocks_buy():
 def test_china_trading_limit_down_blocks_sell():
     """A stock locked at limit-down (-10% closing at Low) cannot be sold."""
     idx = pd.bdate_range("2023-01-01", periods=4)
-    # Day 0: bought at 10.0
-    # Day 1: stable at 10.0
-    # Day 2: limit down to 9.0 (-10%), closing at Low
+    # idx[0]: bought at 10.0 (fills idx[1]).
+    # idx[2]: the exit instruction; its EXECUTION bar idx[3] opens at 9.0
+    # (-10% over idx[2]'s close) and never trades off that print.
+    # `close` was retired 2026-12-08, so the band is tested on the execution bar.
     df = pd.DataFrame({
-        "Open": [10.0, 10.0, 9.5, 9.0],
-        "High": [10.0, 10.0, 9.5, 9.0],
-        "Low": [10.0, 10.0, 9.0, 9.0],
-        "Close": [10.0, 10.0, 9.0, 9.0],
+        "Open": [10.0, 10.0, 10.0, 9.0],
+        "High": [10.0, 10.0, 10.0, 9.0],
+        "Low": [10.0, 10.0, 10.0, 9.0],
+        "Close": [10.0, 10.0, 10.0, 9.0],
         "Volume": [100000.0] * 4,
     }, index=idx)
     universe = {"600000.SH": df}
 
     target_weights = pd.DataFrame(np.nan, index=idx, columns=["600000.SH"])
-    target_weights.iloc[0] = [0.50]  # Buy on day 0
-    target_weights.iloc[2] = [0.0]   # Attempt to Sell on day 2 (limit-down)
+    target_weights.iloc[0] = [0.50]  # Buy (fills day 1)
+    target_weights.iloc[2] = [0.0]   # Attempt to Sell (exec bar day 3: limit-down)
 
     res_china = run_allocation_backtest(universe, target_weights, min_shares=100, china_trading=True)
     trades = res_china["rebalance_report"]
@@ -104,17 +108,20 @@ def test_china_trading_limit_down_blocks_sell():
 
 def test_china_trading_t_plus_one_settlement():
     """Shares bought today cannot be sold on the same day."""
-    idx = pd.bdate_range("2023-01-01", periods=3)
+    # FOUR bars: each instruction fills one session later (`close` retired
+    # 2026-12-08) -- the buy on idx[2], the sell on idx[3], i.e. on a DIFFERENT
+    # session, which is exactly what T+1 requires.
+    idx = pd.bdate_range("2023-01-01", periods=4)
     df = pd.DataFrame({
-        "Open": [10.0, 10.0, 10.0],
-        "High": [10.0, 10.0, 10.0],
-        "Low": [10.0, 10.0, 10.0],
-        "Close": [10.0, 10.0, 10.0],
-        "Volume": [100000.0] * 3,
+        "Open": [10.0, 10.0, 10.0, 10.0],
+        "High": [10.0, 10.0, 10.0, 10.0],
+        "Low": [10.0, 10.0, 10.0, 10.0],
+        "Close": [10.0, 10.0, 10.0, 10.0],
+        "Volume": [100000.0] * 4,
     }, index=idx)
     universe = {"600000.SH": df}
 
-    # Target: Buy on day 1, then sell on day 2
+    # Target: Buy (exec day 2), then sell (exec day 3)
     target_weights = pd.DataFrame(np.nan, index=idx, columns=["600000.SH"])
     target_weights.iloc[1] = [0.50]
     target_weights.iloc[2] = [0.0]

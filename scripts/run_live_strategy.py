@@ -187,6 +187,7 @@ from scripts.live_paths import DEFAULT_STRATEGY_KEY, default_live_output_dir
 from scripts.live_preflight import (
     LiveDumpPreflightError,
     PRIOR_STATE_LOG_PREFIX,
+    VOIDED_TICKET_MARKERS,
     apply_prior_state_selection,
     assert_account_state_version_parity,
     assert_dump_version_parity,
@@ -2247,16 +2248,19 @@ def parse_args(args: Optional[List[str]] = None):
         "--use-operator-cost-basis",
         action="store_true",
         help=(
-            "(Phase B, 2026-11-30) Re-anchor each held position's lifecycle `entry_price` on the "
-            "operator's persistent weighted cost basis (`account_state.entry_cost_basis`) instead "
-            "of the decision-day reference price. This is a Rule 11 PARITY repair -- the backtest "
-            "anchors stops on the real fill price -- not a new strategy. `entry_streak` / "
-            "`peak_price` / `held_bars` / `breakdown_streak` are NOT reset, and the peak is never "
-            "lifted to the cost (`peak_below_cost=true` records that case). The cost map survives "
-            "deploys (inherited from the previous round) and is dropped for a fully liquidated "
-            "symbol. DEFAULT OFF = byte-identical to the reference-price behaviour; flipping the "
-            "default requires its own Rule 9 ablation. Kill-switch: "
-            "LIVETRADING_DISABLE_OPERATOR_COST_BASIS=1 overrides even when set."
+            "(Phase B 2026-11-30; DEFAULT ON since `BASE_VERSION 3.0.0`, 2026-12-08) Kept only "
+            "for invocation compatibility: the operator's persistent weighted cost basis "
+            "(`account_state.entry_cost_basis`) is now a MANDATORY model input -- it re-anchors "
+            "each held position's lifecycle `entry_price` AND is injected as "
+            "`params['entry_cost_basis']` into the strategy engine, which refuses to derive a "
+            "stop anchor from a close the operator never paid. A missing cost for a HELD symbol "
+            "aborts the round (`OperatorCostBasisRequiredError`) instead of falling back to the "
+            "reference price. `entry_streak` / `peak_price` / `held_bars` / `breakdown_streak` are "
+            "NOT reset, and the peak is never lifted to the cost (`peak_below_cost=true` records "
+            "that case). The cost map survives deploys (inherited from the previous round) and is "
+            "dropped for a fully liquidated symbol. Kill-switch: "
+            "LIVETRADING_DISABLE_OPERATOR_COST_BASIS=1 now REFUSES TO ISSUE A TICKET (it never "
+            "falls back to the reference price)."
         ),
     )
     parser.add_argument(
@@ -3332,24 +3336,24 @@ def lot_round_nearest_enabled(requested: Optional[bool] = None) -> bool:
 
 
 def operator_cost_basis_enabled(requested: Optional[bool] = None) -> bool:
-    """Whether the operator weighted cost may RE-ANCHOR `entry_price` (default OFF).
+    """Whether the operator weighted cost IS the anchor (now DEFAULT ON / mandatory).
 
-    (Phase B, 2026-11-30) Same two-gate shape as the other opt-in switches in this
-    file: **env kill-switch > CLI flag > OFF**.
+    (Phase B 2026-11-30 shipped this as an opt-in parity repair; 2026-12-08
+    `BASE_VERSION 3.0.0` made the operator cost a MANDATORY model input, so the
+    default flips and the switch can no longer select the reference-price behaviour.)
 
-      * `LIVETRADING_DISABLE_OPERATOR_COST_BASIS=1` wins over everything, including an
-        explicit `--use-operator-cost-basis`, so a persisted invocation can be
-        neutralised without editing it;
-      * otherwise the CLI request decides; `None` / `False` both mean OFF and the
-        ticket stays byte-identical to the decision-day-reference behaviour.
+    `requested` (`--use-operator-cost-basis` / `RunDeployRequest.use_operator_cost_basis`)
+    is accepted ONLY for invocation/serialisation compatibility: a persisted argv or a
+    client that still sends `False` keeps working, and both values resolve to the same
+    answer. There is no reference-price arm left to fall back to -- the engine refuses to
+    derive a stop anchor from a close the operator never paid.
 
-    This is a PARITY repair, not a new strategy (AGENTS Rule 11): the backtest
-    anchors stops on the real fill price, while live used the reference price of the
-    decision day. Flipping the default needs its own Rule 9 ablation.
+    The env kill-switch `LIVETRADING_DISABLE_OPERATOR_COST_BASIS=1` still wins, but its
+    meaning changed: it returns `False` and the caller therefore REFUSES TO ISSUE A
+    TICKET (`OperatorCostBasisRequiredError`), instead of silently re-anchoring on the
+    reference price.
     """
-    if _env_truthy(_DISABLE_OPERATOR_COST_BASIS_ENV):
-        return False
-    return bool(requested)
+    return not operator_cost_basis_kill_switch_active()
 
 
 def resolve_deleverage_locked_max_cut(requested: Optional[float] = None) -> Optional[float]:
@@ -3619,6 +3623,502 @@ def prune_operator_cost_basis(
         return cleaned
     held = {str(symbol) for symbol in held_symbols}
     return {symbol: price for symbol, price in cleaned.items() if symbol in held}
+
+
+# ---- (2026-12-08) PEAK WINDOW START: the CURRENT batch's own first session -------------
+# `entry_cost_basis_source_date` is the date the COST ROW was recorded, not the date the
+# current position batch was opened. The cost table is persistent and UNBOUNDED in time
+# (`resolve_operator_cost_basis`: "Removing it is the ONLY way to change it"); it is
+# dropped only when the symbol disappears from the previous round's delivered book
+# (`prune_operator_cost_basis`). A PARTIAL reduction (the 2026-11-30 `300394` leg went
+# 200 -> 100 and never reached 0), a bookkeeping residue, an unknown book
+# (`held_symbols=None` -> prune deliberately keeps every number) or a later cost RE-ENTRY
+# therefore all leave a `source_date` that has nothing to do with this batch's entry.
+# Cutting the trailing-stop peak window there mixes the PREVIOUS batch's high into `peak`,
+# which arms the chandelier stop at a level this position never paid for and exits it at a
+# loss it never had.
+#
+# RULE (owner decision, 2026-12-08): the window starts at the symbol's most recent
+# 0 -> positive transition -- the first session AFTER the last archived book that shows a
+# ZERO quantity or omits the symbol. The cost-record date is NOT a window start and NOT a
+# fallback. When that transition cannot be established (unreadable archive, or the walk
+# reaches the oldest archived session while the symbol was positive all along) the round
+# REFUSES to ticket (`BatchStartUndeterminedError`) rather than guess: a peak window
+# anchored on an unverifiable date is exactly the silent mis-stop this rule removes.
+
+
+def _coerce_book_shares(raw: Any) -> Optional[Dict[str, float]]:
+    """`{symbol: shares}` from a raw JSON object, or `None` when it is not one.
+
+    A value that cannot be parsed keeps the symbol OUT of the map (missing == 0 shares in
+    a delivered book), never a fabricated 0.0 that would fake a flat session.
+    """
+    if not isinstance(raw, dict):
+        return None
+    out: Dict[str, float] = {}
+    for symbol, shares in raw.items():
+        try:
+            out[str(symbol).strip()] = float(shares)
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+def _read_archived_book(run_dir: str) -> Optional[Dict[str, float]]:
+    """The book one archived round carried, or `None` when that round is unreadable.
+
+    Three readable sources, in decreasing authority:
+      1. `post_holdings.json` (`{symbol: shares}`, `{}` = flat) -- the DELIVERED book;
+      2. `account_state.json::holdings` -- the optional block `load_holdings` accepts;
+      3. `holdings.json` -- the book the round was GIVEN (pre-trade). Weaker than the
+         delivered book but still literal evidence the symbol was held that session, and
+         the ONLY book older rounds / operator saves carry (the web layer writes it next
+         to the run dir, `StorageManager.save_holdings`).
+
+    A round with NONE of them is UNKNOWN, not flat -- returning `{}` there would date a
+    batch start on a bookkeeping gap.
+    """
+    post_path = os.path.join(run_dir, POST_HOLDINGS_FILENAME)
+    if os.path.exists(post_path):
+        try:
+            with open(post_path, "r", encoding="utf-8") as handle:
+                book = _coerce_book_shares(json.load(handle))
+        except (OSError, ValueError, TypeError):
+            book = None
+        if book is not None:
+            return book
+    state_path = os.path.join(run_dir, "account_state.json")
+    if os.path.exists(state_path):
+        try:
+            with open(state_path, "r", encoding="utf-8") as handle:
+                state = json.load(handle)
+        except (OSError, ValueError, TypeError):
+            state = None
+        if isinstance(state, dict) and isinstance(state.get("holdings"), dict):
+            return _coerce_book_shares(state["holdings"])
+    input_path = os.path.join(run_dir, "holdings.json")
+    if os.path.exists(input_path):
+        try:
+            with open(input_path, "r", encoding="utf-8") as handle:
+                return _coerce_book_shares(json.load(handle))
+        except (OSError, ValueError, TypeError):
+            return None
+    return None
+
+
+def _archived_voided_ticket(run_dir: str) -> Tuple[bool, set]:
+    """`(whole_ticket_voided, voided_symbols)` from the `VT2`/`VT4` marker files.
+
+    Same markers and same fail-closed reading as `scripts/live_preflight.py`
+    (`VOIDED_TICKET_MARKERS` / `_read_voided_ticket_info`): a marker without a parsable
+    `voided_symbols` key voids the WHOLE round. A voided leg never executed, so its share
+    count did not change on that session -- the backtrace carries it forward instead of
+    dating a batch start on a book the round did not trade.
+    """
+    for marker in VOIDED_TICKET_MARKERS:
+        marker_path = os.path.join(run_dir, marker)
+        if not os.path.exists(marker_path):
+            continue
+        try:
+            with open(marker_path, "r", encoding="utf-8") as handle:
+                payload = json.load(handle)
+        except (OSError, ValueError, TypeError):
+            return True, set()
+        if not isinstance(payload, dict) or "voided_symbols" not in payload:
+            return True, set()
+        raw = payload.get("voided_symbols")
+        if isinstance(raw, dict):
+            values = list(raw.keys())
+        elif isinstance(raw, list):
+            values = raw
+        else:
+            values = []
+        return False, {str(value).strip().upper() for value in values}
+    return False, set()
+
+
+def _iter_archived_run_dirs(output_dir: Optional[str], as_of_date: Optional[str]):
+    """`(run_date, run_dir)` of archived rounds STRICTLY BEFORE `as_of_date`, newest first.
+
+    Two layouts are recognised because both exist in this repo: the web archive
+    `<root>/<strategy>/<universe>/<YYYY-MM-DD>/[<HHMMSS>/]` (`derive_session_root`, same
+    layout `live_preflight.list_prior_state_candidates` walks) and the flat
+    `<parent>/<YYYY-MM-DD>/` layout `resolve_holding_bars` scans. Instances inside one date
+    dir are yielded newest-first; today's own run is never included.
+    """
+    if not output_dir or not as_of_date:
+        return
+    date_re = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+    instance_re = re.compile(r"^\d{6}$")
+    roots: List[str] = []
+    session_root = derive_session_root(output_dir)
+    if session_root:
+        roots.append(session_root)
+    # `resolve_holding_bars` also treats the output dir ITSELF as a candidate archive root
+    # (a run dir that holds dated subdirectories instead of being one); keep that shape so
+    # a book archive is found whatever the operator's `--output-dir` looks like.
+    absolute_output = os.path.abspath(str(output_dir))
+    if absolute_output not in roots:
+        roots.append(absolute_output)
+    parent = os.path.dirname(absolute_output)
+    if parent and parent not in roots:
+        roots.append(parent)
+    for root in roots:
+        if not os.path.isdir(root):
+            continue
+        try:
+            date_dirs = sorted(
+                (
+                    name
+                    for name in os.listdir(root)
+                    if date_re.match(name) and name < str(as_of_date)
+                ),
+                reverse=True,
+            )
+        except OSError:
+            continue
+        if not date_dirs:
+            continue
+        for run_date in date_dirs:
+            date_dir = os.path.join(root, run_date)
+            if not os.path.isdir(date_dir):
+                continue
+            if (
+                os.path.exists(os.path.join(date_dir, POST_HOLDINGS_FILENAME))
+                or os.path.exists(os.path.join(date_dir, "account_state.json"))
+                or os.path.exists(os.path.join(date_dir, "holdings.json"))
+            ):
+                yield run_date, date_dir
+            try:
+                instances = sorted(
+                    (name for name in os.listdir(date_dir) if instance_re.match(name)),
+                    reverse=True,
+                )
+            except OSError:
+                instances = []
+            for instance in instances:
+                instance_dir = os.path.join(date_dir, instance)
+                if os.path.isdir(instance_dir):
+                    yield run_date, instance_dir
+        return
+
+
+def resolve_current_batch_start_dates(
+    symbols: Iterable[str],
+    output_dir: Optional[str],
+    as_of_date: Optional[str],
+) -> Dict[str, str]:
+    """`{symbol: first session of the CURRENT holding batch}` -- 0 -> positive transition.
+
+    Walks the archived delivered books newest-first ONCE for all symbols (one JSON read per
+    round, not per symbol) and STOPS each symbol at the first round whose book shows a ZERO
+    quantity or omits it (the delivered book is complete, so absent == flat). The earliest
+    archived session after that boundary is the batch start. A symbol already flat in the
+    newest archived round was opened by THIS round, so its batch start is `as_of_date`.
+
+    FAIL-CLOSED (raises `BatchStartUndeterminedError`, naming EVERY affected symbol at
+    once) in exactly two situations, because neither can produce an honest window:
+
+      1. the archive is missing / unreadable / structurally unparsable;
+      2. the walk reaches the OLDEST archived session while the symbol was positive in
+         every one of them -- no 0 -> positive boundary exists, so "held since the archive
+         began" is indistinguishable from a stale book.
+
+    The cost-record date is never used as a substitute (see the block comment above).
+    """
+    clean_symbols: List[str] = []
+    for symbol in symbols or []:
+        text = str(symbol).strip()
+        if text and text not in clean_symbols:
+            clean_symbols.append(text)
+    if not clean_symbols:
+        return {}
+    if not output_dir or not as_of_date:
+        raise BatchStartUndeterminedError(
+            {symbol: "归档不可读" for symbol in clean_symbols}, as_of_date, []
+        )
+    pending = set(clean_symbols)
+    batch_start: Dict[str, str] = {}
+    resolved: Dict[str, str] = {}
+    sessions_seen: List[str] = []
+    archive_broken = False
+    for run_date, run_dir in _iter_archived_run_dirs(output_dir, as_of_date):
+        if not pending:
+            break
+        if run_date not in sessions_seen:
+            sessions_seen.append(run_date)
+        whole_voided, voided_symbols = _archived_voided_ticket(run_dir)
+        if whole_voided:
+            # Whole ticket voided: the round traded nothing, so the book did not change.
+            continue
+        book = _read_archived_book(run_dir)
+        if book is None:
+            archive_broken = True
+            break
+        still_pending: set = set()
+        for symbol in pending:
+            if symbol.upper() in voided_symbols:
+                # This leg's own ticket was voided: its quantity carried forward.
+                still_pending.add(symbol)
+                continue
+            if float(book.get(symbol, 0.0) or 0.0) > 0.0:
+                batch_start[symbol] = run_date
+                still_pending.add(symbol)
+            else:
+                resolved[symbol] = batch_start.get(symbol) or str(as_of_date)
+        pending = still_pending
+    if not sessions_seen and not resolved:
+        raise BatchStartUndeterminedError(
+            {symbol: "归档不可读" for symbol in clean_symbols}, as_of_date, []
+        )
+    if archive_broken or pending:
+        reason = "归档不可读" if archive_broken else "未找到零仓位边界"
+        raise BatchStartUndeterminedError(
+            {symbol: reason for symbol in sorted(pending)}, as_of_date, sessions_seen
+        )
+    return resolved
+
+
+def resolve_current_batch_start_date(
+    symbol: str,
+    output_dir: Optional[str],
+    as_of_date: Optional[str],
+) -> str:
+    """Single-symbol view of :func:`resolve_current_batch_start_dates`."""
+    text = str(symbol).strip()
+    return resolve_current_batch_start_dates([text], output_dir, as_of_date)[text]
+
+
+def build_live_book_entry(
+    cost: float,
+    closes: Optional[pd.Series],
+    batch_start_date: Optional[str] = None,
+) -> Dict[str, float]:
+    """`{"cost": cost, "peak": peak}` for ONE held leg -- the only place the window is cut.
+
+    PEAK SEMANTICS (disclosed): a broker ledger has no "peak price" concept; the engine's
+    trailing stop needs the highest close the position has traded through, reconstructed as
+    the max close from the CURRENT BATCH's first session (`batch_start_date`, resolved from
+    the archived books) to today. DISCLOSED LIMITS: a high printed before that batch began
+    is deliberately not observable here (it belonged to an earlier position), and the window
+    is only as good as the archive it came from.
+
+    A missing close frame degrades to `cost` (no peak information -> the fixed-percent leg
+    still works), and a call with NO batch start (a harness / direct caller -- the live path
+    always resolves one or refuses to ticket) degrades to `max(cost, today's close)`.
+    `peak` is deliberately NOT raised to `cost` when the window exists; that would invent a
+    level the asset never printed (`annotate_lifecycle_state_with_cost_basis` keeps the same
+    rule for `peak_price`).
+    """
+    today_close = (
+        float(closes.iloc[-1]) if closes is not None and not closes.empty else None
+    )
+    window_start: Optional[pd.Timestamp] = None
+    if batch_start_date:
+        try:
+            window_start = pd.Timestamp(batch_start_date)
+        except (TypeError, ValueError):
+            window_start = None
+    peak: Optional[float] = None
+    if window_start is not None and closes is not None and not closes.empty:
+        try:
+            window = closes.loc[closes.index >= window_start]
+        except TypeError:  # tz-aware frame vs naive date: no window, use the fallback
+            window = None
+        if window is not None and not window.empty:
+            peak = float(window.max())
+    if peak is None or not np.isfinite(peak) or peak <= 0:
+        peak = max(float(cost), today_close) if today_close is not None else float(cost)
+    return {"cost": float(cost), "peak": float(peak)}
+
+
+class BatchStartUndeterminedError(RuntimeError):
+    """(2026-12-08) The CURRENT batch's first session could not be established.
+
+    WHY THIS EXISTS (defect it closes): the trailing-stop `peak` window used to start at
+    `entry_cost_basis_source_date` -- the date the cost ROW was recorded, which outlives a
+    partial reduction or a re-entry and can sit before the current batch's real entry. The
+    window then swallowed the PREVIOUS batch's high and armed the chandelier stop at a level
+    this position never paid for. The window start now comes ONLY from the archived books
+    (most recent 0 -> positive transition); when that transition cannot be established the
+    run REFUSES to ticket instead of guessing from the cost date or today's close.
+
+    Same reporting shape as `assert_operator_cost_basis_covers_held_book`: EVERY affected
+    symbol is listed in one message with its own reason, plus the `as_of` date, the scanned
+    archive range and the operator remedy. Raised before `generate_weights`, i.e. before any
+    ticket/book artifact exists, and it propagates as a non-zero exit.
+    """
+
+    def __init__(
+        self,
+        reasons: Dict[str, str],
+        as_of_date: Optional[str] = None,
+        scanned: Optional[Sequence[str]] = None,
+    ) -> None:
+        self.reasons = dict(reasons)
+        self.as_of_date = str(as_of_date) if as_of_date else None
+        self.scanned = tuple(scanned or ())
+        if self.scanned:
+            scanned_range = f"{self.scanned[-1]} .. {self.scanned[0]} ({len(self.scanned)} 个交易日)"
+        else:
+            scanned_range = "无（未找到可读的运行归档）"
+        lines = [
+            "[FATAL] 无法确定当前持仓批次的建仓日（峰值窗口起点）:",
+            f"  as_of={self.as_of_date or '<unknown>'} 回溯范围={scanned_range}",
+        ]
+        for symbol, reason in self.reasons.items():
+            lines.append(f"  - {symbol}: {reason}")
+        lines.append(
+            "  补救路径: 在交易页面重新录入该标的的持仓数量、建仓日期与加权成本 "
+            "(entry_cost_basis / entry_cost_basis_source_date)。"
+        )
+        super().__init__("\n".join(lines))
+
+
+class OperatorCostBasisRequiredError(RuntimeError):
+    """(2026-12-08, `BASE_VERSION 3.0.0`) NO ticket may be produced without the cost.
+
+    WHY THIS EXISTS (defect it closes): until `BASE_VERSION 3.0.0` the live path treated
+    the operator's weighted fill cost as an OPTIONAL alternative to the decision-day
+    reference price, and the run printed an `[INFO]` line and carried on whenever the
+    numbers were missing. The blend engine now refuses to derive a stop anchor from a
+    close the operator never paid (`pipeline/research/blend/blend_base.py` raises
+    `ValueError: no operator cost basis for held symbol ...`), so continuing was a run
+    whose stop ladder measured something nobody bought at.
+
+    Two situations raise it, and both mean "refuse to issue a ticket", never "fall back
+    to the reference price":
+
+      1. a POSITION-CARRYING symbol has no positive finite `entry_cost_basis`;
+      2. the env kill-switch `LIVETRADING_DISABLE_OPERATOR_COST_BASIS=1` is set -- from
+         2026-12-08 on, "disable the cost anchor" IS "refuse to ticket" (the anchor is a
+         mandatory model input, not a presentation option).
+
+    Cash-proxy legs (`BIL` / `511880` / `GC001`) and non-trading bookkeeping legs are
+    never checked: they carry no stop ladder.
+    """
+
+
+def operator_cost_basis_kill_switch_active() -> bool:
+    """True when `LIVETRADING_DISABLE_OPERATOR_COST_BASIS=1` disables the anchor.
+
+    (2026-12-08, `BASE_VERSION 3.0.0`) Kept as a separate predicate because the switch's
+    MEANING changed: it no longer selects the reference-price behaviour (nothing does any
+    more), it makes the run refuse to issue a ticket. Reading it through one named helper
+    keeps "which environment variable turned this off" in a single place.
+    """
+    return _env_truthy(_DISABLE_OPERATOR_COST_BASIS_ENV)
+
+
+def held_symbols_for_cost_basis(
+    raw_holdings: Optional[Dict[str, Any]],
+    cash_proxy: str = "BIL",
+) -> Dict[str, float]:
+    """`{symbol: raw ledger value}` for the positions that actually carry risk.
+
+    ONLY genuinely held, non-cash legs are returned -- the caller must never hand the
+    whole universe to `generate_weights` as a cost map (that would be an anchor demand
+    for symbols with no position at all, and a `0.0`-weight symbol has no stop ladder).
+
+    "Held" is the same predicate the run already uses everywhere else: a POSITIVE,
+    finite ledger value. A `0` / `None` / negative entry is a bookkeeping remnant, not a
+    position. Cash-proxy legs (`cash_proxy`, `BIL`, `511880`, `GC001`, i.e.
+    `resolve_cash_proxy_target_symbols`) are excluded by construction: they are the
+    risk-free sweep, never a stopped risk position.
+    """
+    if not isinstance(raw_holdings, dict):
+        return {}
+    cash_like = resolve_cash_proxy_target_symbols(raw_holdings.keys(), cash_proxy)
+    held: Dict[str, float] = {}
+    for raw_symbol, value in raw_holdings.items():
+        if raw_symbol in cash_like:
+            continue
+        symbol = str(raw_symbol).strip()
+        if not symbol or symbol.upper() == "CASH":
+            continue
+        try:
+            numeric = float(value)
+        except (TypeError, ValueError):
+            continue
+        if numeric > 0 and np.isfinite(numeric):
+            held[symbol] = numeric
+    return held
+
+
+def _describe_held_position_for_error(
+    ledger_value: float,
+    last_price: Optional[float],
+    portfolio_value: Optional[float],
+) -> str:
+    """One human-readable `持股 / 权重` clause for the fail-closed message.
+
+    The ledger value is either a share count or a fractional weight (both are accepted by
+    `resolve_holdings_weights_and_shares`), so the clause reports the reading it used and
+    converts the OTHER one with the last close when a price is available. The numbers are
+    diagnostics only -- nothing downstream consumes this string.
+    """
+    parts: List[str] = []
+    price = float(last_price) if last_price and last_price > 0 else None
+    nav = float(portfolio_value) if portfolio_value and portfolio_value > 0 else None
+    # Same shape test the holdings resolver applies per item: `<= 1.0` and non-integral
+    # means "the operator typed weights", anything else is a share count.
+    is_weight = (ledger_value <= 1.0) and (not float(ledger_value).is_integer())
+    if is_weight:
+        parts.append(f"权重 {ledger_value:.4%}")
+        if price and nav:
+            parts.append(f"约 {int(round(ledger_value * nav / price))} 股")
+    else:
+        shares = int(round(ledger_value))
+        parts.append(f"持仓 {shares} 股")
+        if price and nav:
+            parts.append(f"约 {shares * price / nav:.4%} NAV")
+    if price:
+        parts.append(f"最新收盘 {price:.4f}")
+    return "，".join(parts)
+
+
+def assert_operator_cost_basis_covers_held_book(
+    held: Optional[Dict[str, float]],
+    cost_basis: Optional[Dict[str, float]],
+    *,
+    last_prices: Optional[Dict[str, float]] = None,
+    portfolio_value: Optional[float] = None,
+) -> None:
+    """FAIL CLOSED unless every HELD symbol has a positive finite operator cost.
+
+    Called right before `generate_weights`: the engine (`BASE_VERSION 3.0.0`) raises at the
+    anchor bar for exactly this population, so refusing here keeps the failure BEFORE any
+    ticket artifact, and reports every missing symbol at once instead of the engine's
+    first-bar/first-symbol abort.
+
+    An EMPTY book is a valid state and injects nothing (no position => no anchor demand).
+    """
+    cleaned = _clean_entry_cost_basis(cost_basis)
+    missing = sorted(
+        symbol for symbol in (held or {}) if symbol not in cleaned
+    )
+    if not missing:
+        return
+    lines = [
+        "[FATAL/COST BASIS] 拒绝出票：以下持仓标的缺少操作员加权成本 (entry_cost_basis)，"
+        "引擎拒绝用参考价代替真实成本锚 (BASE_VERSION 3.0.0)：",
+    ]
+    for symbol in missing:
+        lines.append(
+            "  - "
+            + symbol
+            + ": "
+            + _describe_held_position_for_error(
+                float((held or {}).get(symbol) or 0.0),
+                (last_prices or {}).get(symbol),
+                portfolio_value,
+            )
+        )
+    lines.append(
+        "补救路径：在 web 页面「当前实盘持仓」表重新提交上述标的的加权成交成本 "
+        "(`account_state.entry_cost_basis`)，然后重跑本轮。成本不再有参考价回落路径。"
+    )
+    raise OperatorCostBasisRequiredError("\n".join(lines))
 
 
 def r1_derisk_enforcement_enabled(requested: Optional[bool] = None) -> bool:
@@ -7866,49 +8366,59 @@ def main(cli_args: Optional[List[str]] = None):
         if isinstance(ps.get("lifecycle_states"), dict):
             lifecycle_states_raw = dict(ps["lifecycle_states"])
 
-    # ---- (Phase B, 2026-11-30) OPERATOR COST-BASIS ANCHOR (default OFF) ----------
+    # ---- (Phase B 2026-11-30 / `BASE_VERSION 3.0.0` 2026-12-08) COST-BASIS ANCHOR ----
     # Rule 11 parity: the backtest anchors stop-losses on the REAL fill price, while
     # live used the decision-day reference price (`entry_prices`, itself hydrated from
-    # the previous round). With the switch ON the anchor becomes the operator's
-    # persistent weighted cost (`account_state.entry_cost_basis`), which is INHERITED
-    # from the previous round without any time bound -- an unchanged operator number
-    # must never change. OFF leaves `entry_prices` exactly as read above.
+    # the previous round). The anchor is now the operator's persistent weighted cost
+    # (`account_state.entry_cost_basis`), which is INHERITED from the previous round
+    # without any time bound -- an unchanged operator number must never change.
+    #
+    # (2026-12-08) The anchor is NO LONGER OPTIONAL. The blend engine
+    # (`pipeline/research/blend/blend_base.py`, `BASE_VERSION 3.0.0`) raises at the
+    # anchor bar for a held symbol with no positive cost, and the `generate_weights`
+    # call site below injects the resolved map as `params["entry_cost_basis"]`. The old
+    # "switch on but no cost -> print INFO, keep the reference price" fallback is
+    # DELETED: falling back to a price the operator never paid is exactly the defect
+    # the engine change closed. There are now only two outcomes -- the cost map is
+    # used, or the round refuses to issue a ticket.
     #
     # `source` / `source_date` are resolved here (not per symbol) because the map is
     # authored as a whole; the per-state provenance is written by the annotation
     # helper, and the map itself is re-persisted at the end of the round (pruned to
     # the delivered book, so a fully liquidated symbol's cost cannot leak to a re-open).
+    operator_cost_basis_kill_switch = operator_cost_basis_kill_switch_active()
     operator_cost_basis_active = operator_cost_basis_enabled(
-        bool(getattr(args, "use_operator_cost_basis", False))
+        bool(getattr(args, "use_operator_cost_basis", True))
     )
-    operator_cost_basis: Dict[str, float] = {}
-    operator_cost_basis_source: Optional[str] = None
-    operator_cost_basis_source_date: Optional[str] = None
-    if operator_cost_basis_active:
-        (
-            operator_cost_basis,
-            operator_cost_basis_source,
-            operator_cost_basis_source_date,
-        ) = resolve_operator_cost_basis(account_state)
-        if operator_cost_basis:
-            print(
-                f"[INFO/COST BASIS] 启用操作员加权成本锚 (source={operator_cost_basis_source}"
-                + (
-                    f", entered_on={operator_cost_basis_source_date}"
-                    if operator_cost_basis_source_date
-                    else ""
-                )
-                + f"): {len(operator_cost_basis)} 个标的的 entry_price 换锚；"
-                "不重置 entry_streak / peak_price / held_bars / breakdown_streak。"
+    if operator_cost_basis_kill_switch:
+        # "Disabled" now means "refuse to ticket", never "fall back to the reference
+        # price": with `BASE_VERSION 3.0.0` the cost is a mandatory model input, so a
+        # round that cannot supply it must not produce an order plan at all.
+        raise OperatorCostBasisRequiredError(
+            "[FATAL/COST BASIS] 拒绝出票：环境变量 "
+            f"{_DISABLE_OPERATOR_COST_BASIS_ENV}=1 禁用了操作员加权成本锚，而 "
+            "BASE_VERSION 3.0.0 已将该成本设为模型的强制输入（引擎不会再用参考价推导止损锚）。"
+            "移除该环境变量后重跑；如需更正视同成本，请在页面重新提交加权成交成本。"
+        )
+    (
+        operator_cost_basis,
+        operator_cost_basis_source,
+        operator_cost_basis_source_date,
+    ) = resolve_operator_cost_basis(account_state)
+    if operator_cost_basis:
+        print(
+            f"[INFO/COST BASIS] 启用操作员加权成本锚 (source={operator_cost_basis_source}"
+            + (
+                f", entered_on={operator_cost_basis_source_date}"
+                if operator_cost_basis_source_date
+                else ""
             )
-        else:
-            # The switch is ON but there is no recorded cost: NOTHING is substituted.
-            # Falling back to the reference price is exactly what must not happen.
-            operator_cost_basis_active = False
-            print(
-                "[INFO/COST BASIS] --use-operator-cost-basis 已启用，但 account_state 无 "
-                "entry_cost_basis；本轮继续使用参考价锚（不回落、不清空）。"
-            )
+            + f"): {len(operator_cost_basis)} 个标的的 entry_price 换锚；"
+            "不重置 entry_streak / peak_price / held_bars / breakdown_streak。"
+        )
+    # (NO fallback branch on purpose: an empty map is legal for an EMPTY book -- the held
+    # population is checked fail-closed right before `generate_weights`, where the book
+    # is known. A held symbol without a cost aborts the round there.)
 
     health_report = {}
     if args.health_report_file and os.path.exists(args.health_report_file):
@@ -8602,6 +9112,70 @@ def main(cli_args: Optional[List[str]] = None):
     _gen_params["market"] = clock_ctx.market
     if vaa_canary_bars is not None:
         _gen_params["chan_vaa_canary_bars"] = vaa_canary_bars
+    # ---- (2026-12-08, `BASE_VERSION 3.0.0`/`3.3.0`) OPERATOR COST -> MODEL LAYER -----
+    # THE user/operator cost must reach the MODEL, not just the lifecycle states: the
+    # blend engine refuses to derive a stop anchor from a close nobody paid. As of
+    # `BASE_VERSION 3.3.0` the live path hands the engine THE REAL BOOK, not a cost map:
+    # `risk_book_source="caller_book"` + `params["live_book"] = {sym: {"cost", "peak"}}`.
+    # The engine then runs NO historical risk-state transition and seeds the decision
+    # bar from this book only. Two deliberate properties:
+    #
+    #   1. ONLY the actually-held, non-cash legs are injected. The whole universe would
+    #      be an anchor demand for symbols with no position, and the model already knows
+    #      a zero-weight symbol has no stop ladder;
+    #   2. the population is checked BEFORE `generate_weights` so a missing cost names
+    #      every offending symbol, with its book line, instead of aborting at the
+    #      engine's decision bar. Empty book => `live_book={}`, nothing raised.
+    #
+    # Transient side channel like the three keys above: `params` itself stays untouched
+    # (`effective_params.json` must not grow a live-only map). `held_symbols` and
+    # `entry_cost_basis` are NO LONGER written on the live path -- `live_book` replaces
+    # both (its keys are the sole held population, its `cost` the anchor).
+    _held_cost_population = held_symbols_for_cost_basis(raw_user_holdings, cash_proxy)
+    assert_operator_cost_basis_covers_held_book(
+        _held_cost_population,
+        operator_cost_basis,
+        last_prices={
+            sym: float(frame["Close"].dropna().iloc[-1])
+            for sym, frame in universe.items()
+            if isinstance(frame, pd.DataFrame)
+            and "Close" in frame.columns
+            and not frame["Close"].dropna().empty
+        },
+        portfolio_value=getattr(args, "portfolio_value", None),
+    )
+    _live_book: Dict[str, Dict[str, float]] = {}
+    # (2026-12-08) The peak window must start at the CURRENT batch's first session, never
+    # at a cost row that outlived an earlier batch (partial reduction / residue / later
+    # re-entry). Resolved ONCE for the whole book from the run archive; a symbol whose
+    # 0 -> positive boundary cannot be established ABORTS the round before any artifact
+    # (`BatchStartUndeterminedError`: unreadable archive or no boundary in the archive).
+    _batch_start_dates = resolve_current_batch_start_dates(
+        _held_cost_population, getattr(args, "output_dir", None), as_of_date
+    )
+    for _symbol in _held_cost_population:
+        if _symbol not in operator_cost_basis:
+            # Production cannot reach this branch: the gate above aborts first. A
+            # harness that supplies the basis separately must not turn it into a
+            # KeyError.
+            continue
+        _cost = float(operator_cost_basis[_symbol])
+        _frame = universe.get(_symbol)
+        _closes = None
+        if isinstance(_frame, pd.DataFrame) and "Close" in _frame.columns:
+            _closes = pd.to_numeric(_frame["Close"], errors="coerce").dropna()
+        # PEAK SEMANTICS (disclosed): a broker ledger has no "peak price" concept. The
+        # window starts at this batch's first session (`_batch_start_dates`), so a high
+        # printed by an EARLIER batch can never arm this batch's trailing stop. The
+        # cost-record date is deliberately NOT part of the window, and the only fallback
+        # left is "no close frame" (see `build_live_book_entry`).
+        _live_book[_symbol] = build_live_book_entry(
+            _cost,
+            _closes,
+            _batch_start_dates.get(_symbol),
+        )
+    _gen_params["risk_book_source"] = "caller_book"
+    _gen_params["live_book"] = _live_book
     sparse_weights = template.generate_weights(universe, _gen_params)
     rebalances = latest_rebalance_rows(sparse_weights)
     if rebalances.empty:

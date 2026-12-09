@@ -44,6 +44,33 @@ from pipeline.research_strategy.rs.config import StrategyConfig
 from pipeline.research_strategy.rs.strategy import STRATEGY_CLASS_MAP, instantiate_strategy_from_config_entry
 
 
+@pytest.fixture(autouse=True)
+def _synthetic_operator_cost_basis(monkeypatch):
+    """Supply the `BASE_VERSION 3.0.0` mandatory stop anchor for held symbols.
+
+    These fixtures predate the operator-cost-basis contract: the engine used to
+    derive the stop anchor from the anchor bar's close. `entry_cost_basis` is now
+    MANDATORY for a held symbol, so the harness supplies a SYNTHETIC basis (each
+    symbol's first close) -- the ENGINE IS NOT RELAXED: a held symbol with no basis
+    still raises `ValueError` (pinned by `test_blend_entry_cost_basis.py`).
+    """
+    from pipeline.research.blend.blend_base import BaseBlendAllocationStrategy
+
+    orig = BaseBlendAllocationStrategy.generate_weights
+
+    def _wrapped(self, universe, params=None):
+        p = dict(params or {})
+        if not p.get("entry_cost_basis"):
+            p["entry_cost_basis"] = {
+                sym: float(df["Close"].dropna().iloc[0])
+                for sym, df in (universe or {}).items()
+                if df is not None and not df.empty and len(df["Close"].dropna())
+            }
+        return orig(self, universe, p)
+
+    monkeypatch.setattr(BaseBlendAllocationStrategy, "generate_weights", _wrapped)
+
+
 def create_mock_universe(n_days: int = 300) -> dict:
     """Creates a deterministic synthetic universe for offline testing."""
     dates = pd.bdate_range("2020-01-01", periods=n_days)

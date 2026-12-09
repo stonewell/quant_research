@@ -4796,16 +4796,18 @@ class ExecutionService:
         #: appended after `edited` (still last), and ONLY forwarded when supplied
         #: (`None` = the child keeps its 20:00 default and argv is unchanged).
         intraday_publish_after: Optional[str] = None,
-        #: (Phase B, 2026-11-30) Forwarded LAST, and ONLY when true: `False` reproduces the
-        #: pre-toggle Stage-2 argv byte for byte (the documented fallback).  The SERVICE
-        #: default is `False` on purpose -- direct/batch callers keep their old behaviour;
-        #: the WEB default lives on `models.RunDeployRequest.use_operator_cost_basis` (also
-        #: `False` since the 2026-11-30 Rule 9 revert, so the checkbox is opt-in),
-        #: and `server.py` re-lists this keyword EXPLICITLY (a model field that is not
-        #: re-listed there is silently dropped -- the trap that lost `cash`).  The child's
-        #: `LIVETRADING_DISABLE_OPERATOR_COST_BASIS=1` kill-switch still wins over `True`;
-        #: see `_get_subprocess_env` (it starts from `os.environ`, so the web host's
-        #: environment reaches the child unchanged).
+        #: (Phase B, 2026-11-30; default flipped 2026-12-08 by `BASE_VERSION 3.0.0`)
+        #: Forwarded LAST, and ONLY when true: `False` reproduces the pre-toggle Stage-2
+        #: argv byte for byte.  The SERVICE default stays `False` so direct/batch callers
+        #: keep their old argv; the WEB default lives on
+        #: `models.RunDeployRequest.use_operator_cost_basis` (now `True` -- the operator
+        #: cost became a MANDATORY model input, so the child uses it whether or not the
+        #: token is present), and `server.py` re-lists this keyword EXPLICITLY (a model
+        #: field that is not re-listed there is silently dropped -- the trap that lost
+        #: `cash`). The child's `LIVETRADING_DISABLE_OPERATOR_COST_BASIS=1` kill-switch
+        #: still wins over `True`, and now makes the child REFUSE TO ISSUE A TICKET
+        #: (never re-anchor on the reference price); see `_get_subprocess_env` (it starts
+        #: from `os.environ`, so the web host's environment reaches the child unchanged).
         use_operator_cost_basis: bool = False,
     ) -> Dict[str, Any]:
         """Execute Stage 2 Live Deployment.
@@ -5199,11 +5201,14 @@ class ExecutionService:
         # stages judge the same 5m availability axis.
         if publish_after:
             cmd.extend([INTRADAY_PUBLISH_AFTER_FLAG, publish_after])
-        # (Phase B, 2026-11-30) Operator-maintained weighted cost basis as the lifecycle
-        # anchor. Appended LAST and ONLY for `True`, so `False`/unsupplied keeps the child
-        # argv byte-identical to the pre-toggle one and the round is trivially rollback-able.
-        # The child decides `env kill-switch > this flag > OFF`; no argv token is invented
-        # for the "off" request (a hypothetical `--no-use-operator-cost-basis` does not exist).
+        # (Phase B, 2026-11-30; 2026-12-08 `BASE_VERSION 3.0.0`) Operator-maintained
+        # weighted cost basis as the model/lifecycle anchor. Appended LAST and ONLY for
+        # `True`, so `False`/unsupplied keeps the child argv byte-identical to the
+        # pre-toggle one. The child now uses the cost basis REGARDLESS of this token (it
+        # is a mandatory model input), so the token is compatibility-only; the child's
+        # env kill-switch still wins and now REFUSES TO ISSUE A TICKET. No argv token is
+        # invented for the "off" request (a hypothetical `--no-use-operator-cost-basis`
+        # does not exist).
         if use_operator_cost_basis:
             cmd.append("--use-operator-cost-basis")
 

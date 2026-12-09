@@ -35,6 +35,31 @@ from pipeline.research.blend import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _synthetic_operator_cost_basis(monkeypatch):
+    """Supply the `BASE_VERSION 3.0.0` mandatory stop anchor for held symbols.
+
+    `entry_cost_basis` is now MANDATORY for a held symbol, so this module supplies a
+    SYNTHETIC basis (each symbol's first close -- the same basis for every arm, so the
+    churn/incumbent assertions still test the throttle). The ENGINE IS NOT RELAXED: a
+    held symbol with no basis still raises `ValueError`
+    (pinned by `test_blend_entry_cost_basis.py`).
+    """
+    orig = BaseBlendAllocationStrategy.generate_weights
+
+    def _wrapped(self, universe, params=None):
+        p = dict(params or {})
+        if not p.get("entry_cost_basis"):
+            p["entry_cost_basis"] = {
+                sym: float(df["Close"].dropna().iloc[0])
+                for sym, df in (universe or {}).items()
+                if df is not None and not df.empty and len(df["Close"].dropna())
+            }
+        return orig(self, universe, p)
+
+    monkeypatch.setattr(BaseBlendAllocationStrategy, "generate_weights", _wrapped)
+
+
 def _build_synthetic_bar_df(dates, base_price, daily_ret=0.001):
     n = len(dates)
     closes = [base_price * ((1.0 + daily_ret) ** i) for i in range(n)]
@@ -146,7 +171,30 @@ def test_live_runner_limit_down_double_freeze_and_limit_prices(tmp_path):
 
     state_file = str(tmp_path / "account_state.json")
     with open(state_file, "w") as f:
-        json.dump({}, f)
+        # (`BASE_VERSION 3.0.0`) the held leg needs an operator cost before ANY order
+        # math (else `OperatorCostBasisRequiredError`). 80.0 sits BELOW the limit-down
+        # print this fixture forces (0.90 x prev close), so the -8% hard stop cannot
+        # preempt the limit-down freeze path under test -- the cost is deliberately not
+        # the decision-day close, which the mock moves.
+        json.dump({"entry_cost_basis": {"600000.SH": 80.0}}, f)
+
+    # (2026-12-08) The peak window of the trailing stop starts at the CURRENT batch's first
+    # session, read back from the run archive (`resolve_current_batch_start_dates`); the
+    # live runner REFUSES to ticket when no 0 -> positive boundary can be read there. This
+    # fixture pins the limit-down / limit-up order path, so it plants the minimal archive:
+    # 600000.SH is FLAT on 2024-05-08 and held from 2024-05-09 on -- the most recent
+    # 0 -> positive transition is 2024-05-09, one session before `as_of=2024-05-10`, so the
+    # window covers the mocked limit-down bar itself. (The gate's own contract, including
+    # both fail-closed cases, is pinned in `pipeline/tests/test_live_peak_window_batch_start.py`.)
+    for _archive_day, _archive_book in (
+        ("2024-05-08", {"600000.SH": 0}),  # explicit FLAT book: the boundary
+        ("2024-05-09", {"600000.SH": 1000}),  # 0 -> positive on the session before `as_of`
+    ):
+        _archive_dir = tmp_path / _archive_day
+        _archive_dir.mkdir(parents=True, exist_ok=True)
+        (_archive_dir / "post_holdings.json").write_text(
+            json.dumps(_archive_book), encoding="utf-8"
+        )
 
     cmd_args = [
         "--strategy", "equal_weight",

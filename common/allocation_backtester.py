@@ -103,26 +103,29 @@ DEFERRAL_REPORT_COLUMNS = [
     "target_weight",
 ]
 
-# Task B3.1. `close` is the pre-B3.1 engine: the signal row of date T fills at
-# T's close. The other three queue the signal at T's close and fill at the next
-# session's execution price (open / VWAP / intraday TWAP).
-EXECUTION_PRICE_MODES = ("close", "next_open", "next_vwap", "intraday_twap")
+# Task B3.1, RETIRED `close` (2026-12-08 owner ruling). The signal printed at
+# date T's close is queued and filled at the NEXT session's execution price
+# (open / VWAP / intraday TWAP). `execution_price="close"` -- the pre-B3.1
+# signal-day fill -- is no longer a mode: it raises the explicit retirement
+# error in `_build_execution_price_plan`, never silently degrading to `next_open`.
+EXECUTION_PRICE_MODES = ("next_open", "next_vwap", "intraday_twap")
+
+RETIRED_EXECUTION_PRICE_MODES = ("close",)
+_CLOSE_RETIRED_MESSAGE = (
+    "execution_price='close' has been retired; use 'next_open' (or another next_* mode)"
+)
 
 # Task (Phase C, 2026-11-30) `--cost-anchor`: which price a NEW position's
 # lifecycle `entry_price` is anchored on.
 #
-#   `reference` (DEFAULT pending `CA1` Rule 9 adjudication; AGENTS Rules 9 & 11
-#               parity with live default `--use-operator-cost-basis=False`) --
-#               the DECISION-DAY close, i.e. the same number the live default
-#               uses (`account_state.entry_prices`), keeping pre-Phase-C
-#               backtest behavior unchanged until `CA1` adjudicates empirical
-#               value.
-#   `fill`      (OPT-IN arm for `next_*` execution modes) -- the price the entry
-#               order is actually filled at: `close` mode anchors on the signal
-#               bar's close (which IS the fill price in that mode), a `next_*`
-#               mode anchors on the next session's execution price, i.e. the
-#               price the queued order fills at. This mirrors live's opt-in
-#               `run_live_strategy.py --use-operator-cost-basis`.
+#   `fill`      (DEFAULT since 2026-12-08, owner ruling) -- the price the entry
+#               order is actually filled at: the next session's execution price,
+#               i.e. the price the queued order fills at. This mirrors live's
+#               opt-in `run_live_strategy.py --use-operator-cost-basis`, which is
+#               what the blend risk-control stop anchor is defined to use.
+#   `reference` (ABLATION arm) -- the DECISION-DAY close, i.e. the same number the
+#               live default uses (`account_state.entry_prices`), reproducing the
+#               pre-Phase-C backtest behavior bit for bit.
 #
 # Both arms are labelled in the artifacts: `run_allocation_backtest` returns
 # `cost_anchor` / `entry_anchor_source`, and every BUY lifecycle record carries
@@ -384,11 +387,12 @@ def _build_execution_price_plan(
     fills it claims to describe.
 
     Returns `(next_day_execution, opens_arr, exec_price_arr)`:
-      * `next_day_execution` is False only for `execution_price == "close"`;
-      * `opens_arr` is the raw (never forward-filled) Open matrix, built only for
-        the `next_*` modes (the board-limit reference point);
+      * `next_day_execution` is ALWAYS True since `execution_price="close"` was
+        retired (2026-12-08): every mode fills on the session AFTER the signal;
+      * `opens_arr` is the raw (never forward-filled) Open matrix (the
+        board-limit reference point);
       * `exec_price_arr` is the per-bar, per-symbol fill price for the chosen
-        mode (`None` in `close` mode, where the close series IS the fill price).
+        mode.
 
     Every validation / `ValueError` message below is the pre-extraction one: a
     caller that asked for a mode the data cannot price still fails loud, never
@@ -397,26 +401,27 @@ def _build_execution_price_plan(
     # ------------------------------------------------------------------ #
     # (B3.1) EXECUTION-PRICE PLANNING -- signal date vs. fill date
     # ------------------------------------------------------------------ #
-    # Default `close` keeps the historical engine untouched: every line below
-    # is skipped, so the numbers are bit-identical to pre-B3.1 (pinned by
-    # `test_execution_price_close_mode_is_bit_identical`).
+    # `close` is RETIRED (2026-12-08 owner ruling): the signal-day fill was the
+    # pre-B3.1 engine, and keeping it as a mode means every new result carries a
+    # different signal/fill-date convention that the default no longer shares.
+    # Checked BEFORE the generic mode validation so the diagnosis is the
+    # retirement, not "unknown mode".
+    if execution_price in RETIRED_EXECUTION_PRICE_MODES:
+        raise ValueError(_CLOSE_RETIRED_MESSAGE)
     if execution_price not in EXECUTION_PRICE_MODES:
         raise ValueError(
             f"execution_price must be one of {list(EXECUTION_PRICE_MODES)}, got {execution_price!r}."
         )
-    next_day_execution = execution_price != "close"
+    next_day_execution = True
 
     # Raw (NOT forward-filled) Open matrix: a day with no open print must not be
     # filled, so NaN has to survive into the execution step. It is also the
-    # board-limit test's reference point for every `next_*` mode (the board
-    # state is a property of the bar, not of the chosen fill price). Built only
-    # for the `next_*` modes so the default path allocates nothing extra.
-    opens_arr = None
-    if next_day_execution:
-        opens = pd.DataFrame({
-            sym: (df["Open"] if "Open" in df.columns else df["Close"]) for sym, df in universe.items()
-        })
-        opens_arr = opens.reindex(index=common_idx, columns=symbols).to_numpy(dtype=float)
+    # board-limit test's reference point (the board state is a property of the
+    # bar, not of the chosen fill price).
+    opens = pd.DataFrame({
+        sym: (df["Open"] if "Open" in df.columns else df["Close"]) for sym, df in universe.items()
+    })
+    opens_arr = opens.reindex(index=common_idx, columns=symbols).to_numpy(dtype=float)
 
     exec_price_arr = None
     if execution_price == "next_open":
@@ -461,7 +466,7 @@ def _build_execution_price_plan(
                 "`VWAP` column, or `Amount` + `Volume` (VWAP = Amount / Volume). Missing for "
                 f"{sorted(vwap_missing)}. Refusing to fall back to another price -- a VWAP-mode "
                 "backtest measured at the open/close would misreport execution quality. "
-                "Modes usable without extra data: 'close', 'next_open'."
+                "Modes usable without extra data: 'next_open'."
             )
         exec_price_arr = (
             pd.DataFrame(vwap_cols).reindex(index=common_idx, columns=symbols).to_numpy(dtype=float)
@@ -473,7 +478,7 @@ def _build_execution_price_plan(
                 "`intraday_data={symbol: DataFrame}` -- this engine only receives DAILY OHLCV, so "
                 "there is no intraday print to average. Refusing to fall back to the daily "
                 "open/close (that would silently be a different mode). Load 5m data (see "
-                "common/intraday_features.load_intraday_5m_universe) or use 'close'/'next_open'/"
+                "common/intraday_features.load_intraday_5m_universe) or use 'next_open'/"
                 "'next_vwap'."
             )
         twap_cols = {}
@@ -506,24 +511,21 @@ def _build_execution_price_plan(
 
 
 def _entry_anchor_matrix(
-    closes_arr: np.ndarray,
     exec_price_arr: Optional[np.ndarray],
-    next_day_execution: bool,
 ) -> np.ndarray:
     """(Phase C) The price a BUY *signalled* on each bar is actually FILLED at.
 
-    `close` mode: the signal bar's close, because that bar's close IS the fill.
-    `next_*` modes: the NEXT bar's execution price -- the signal printed at T's
-    close is queued and filled on T+1, which is the element `_execute_pending`
-    prices that fill from. The last bar has no successor, so its row stays NaN
-    ("no fill bar"); a NaN cell leaves the kernel's own anchor in place.
+    Every execution mode now fills on the session AFTER the signal (`close` was
+    retired 2026-12-08), so the anchor is the NEXT bar's execution price -- the
+    signal printed at T's close is queued and filled on T+1, which is the
+    element `_execute_pending` prices that fill from. The last bar has no
+    successor, so its row stays NaN ("no fill bar"); a NaN cell leaves the
+    kernel's own anchor in place.
 
     This is the ONE place the signal-date -> fill-date shift is expressed, so the
     anchor and the ledger cannot disagree about which bar a queued order belongs
     to. It never prices anything itself -- `_build_execution_price_plan` does.
     """
-    if not next_day_execution:
-        return np.array(closes_arr, dtype=float, copy=True)
     if exec_price_arr is None:
         raise ValueError(
             "internal: a next_* execution mode must supply `exec_price_arr` before the "
@@ -540,7 +542,7 @@ def build_entry_anchor_prices(
     index: pd.Index,
     symbols: Optional[Iterable[str]] = None,
     *,
-    execution_price: str = "close",
+    execution_price: str = "next_open",
     intraday_data: Optional[Dict[str, pd.DataFrame]] = None,
 ) -> pd.DataFrame:
     """Public (Phase C) builder for callers that run `simulate_position_lifecycle`
@@ -551,16 +553,12 @@ def build_entry_anchor_prices(
     measure their stops against different bases.
 
     Returns a per-(date, symbol) frame of the price a BUY signalled on that bar
-    fills at (`_entry_anchor_matrix`). For `execution_price="close"` that is the
-    close series itself, so passing the frame through is a no-op in value terms
-    -- the `fill` arm still runs the same code path in every execution mode.
+    fills at (`_entry_anchor_matrix`), i.e. the NEXT session's execution price.
+    `execution_price="close"` was retired (2026-12-08) and raises.
     """
     cols = list(symbols) if symbols is not None else list(universe.keys())
     raw_closes = pd.DataFrame({sym: df["Close"] for sym, df in universe.items() if sym in cols})
     aligned_idx = raw_closes.index.intersection(index) if not raw_closes.empty else index
-    closes = raw_closes.reindex(index=aligned_idx, columns=cols)
-    if execution_price == "close":
-        return closes.reindex(index=index, columns=cols)
     _, _, exec_price_arr = _build_execution_price_plan(
         universe=universe,
         common_idx=aligned_idx,
@@ -569,10 +567,66 @@ def build_entry_anchor_prices(
         intraday_data=intraday_data,
     )
     return pd.DataFrame(
-        _entry_anchor_matrix(closes.to_numpy(dtype=float), exec_price_arr, True),
+        _entry_anchor_matrix(exec_price_arr),
         index=aligned_idx,
         columns=cols,
     ).reindex(index=index, columns=cols)
+
+
+def build_entry_cost_basis_prices(
+    universe: Dict[str, pd.DataFrame],
+    index: Optional[pd.Index] = None,
+    symbols: Optional[Iterable[str]] = None,
+    *,
+    execution_price: str = "next_open",
+    intraday_data: Optional[Dict[str, pd.DataFrame]] = None,
+) -> pd.DataFrame:
+    """(CA2, 2026-12-08) Public builder for the blend kernel's
+    `params["entry_cost_basis"]` side channel.
+
+    Returns a per-(date, symbol) frame of the EXECUTION PRICE ON THAT BAR -- the
+    price a queued entry is booked at when it lands on that date: the same
+    `exec_price_arr` the ledger fills from, so under `next_open` a row holds
+    that session's OPEN. Fed through `DataFrame.to_dict("series")` it becomes
+    `{symbol: Series}` -- the Series form `BaseBlendAllocationStrategy`
+    (BASE_VERSION 3.1.0) resolves per bar.
+
+    `execution_price="close"` was RETIRED (2026-12-08) and raises. The
+    `--cost-anchor reference` ablation arm wants the DECISION-DAY CLOSE, but
+    that is a cost-anchor convention, not an execution mode: its caller builds
+    the close matrix itself rather than routing it through here.
+
+    WHY NOT `build_entry_anchor_prices` DIRECTLY: that builder is SIGNAL-date
+    indexed (`A[T]` = the fill price of a BUY signalled at T, i.e. `T+1`'s
+    execution price) because the lifecycle layer anchors a BUY on the bar the
+    BUY decision is emitted. The blend kernel demands its anchor on the first
+    bar it OBSERVES the position held, one bar AFTER the rebalance row, so the
+    fill lands on that very bar: `next_open` -> that bar's open (exact).
+
+    `index=None` means "use the symbols' own aligned calendar" (the union of the
+    universe frames' dates), which is what a caller must pass when it needs the
+    basis BEFORE `generate_weights` -- the weights index does not exist yet.
+    A date with no execution price (missing Open print, or a mode whose data is
+    absent) stays NaN: no fill bar is never fabricated from a close.
+    """
+    cols = list(symbols) if symbols is not None else list(universe.keys())
+    raw_closes = pd.DataFrame({
+        sym: df["Close"]
+        for sym, df in universe.items()
+        if sym in cols and isinstance(df, pd.DataFrame) and not df.empty
+    })
+    if raw_closes.empty:
+        return pd.DataFrame(index=index, columns=cols, dtype=float)
+    aligned_idx = raw_closes.index if index is None else raw_closes.index.intersection(index)
+    _, _, exec_price_arr = _build_execution_price_plan(
+        universe=universe,
+        common_idx=aligned_idx,
+        symbols=cols,
+        execution_price=execution_price,
+        intraday_data=intraday_data,
+    )
+    basis = pd.DataFrame(exec_price_arr, index=aligned_idx, columns=cols)
+    return basis.reindex(index=index if index is not None else aligned_idx, columns=cols)
 
 
 def run_allocation_backtest(
@@ -591,7 +645,7 @@ def run_allocation_backtest(
     sec_fee_pct: float = 0.0000278,
     name_map: Optional[Dict[str, str]] = None,
     minimal_metrics: bool = False,
-    execution_price: str = "close",
+    execution_price: str = "next_open",
     intraday_data: Optional[Dict[str, pd.DataFrame]] = None,
     market_impact: bool = False,
     impact_gamma: float = 1.0,
@@ -605,7 +659,7 @@ def run_allocation_backtest(
     lifecycle_config: Optional[Any] = None,
     lifecycle_records: Optional[List[Dict[str, Any]]] = None,
     enable_market_breadth: bool = True,
-    cost_anchor: str = "reference",
+    cost_anchor: str = "fill",
 ) -> dict:
     """
     Simulates portfolio equity curve given daily target weights.
@@ -688,18 +742,17 @@ def run_allocation_backtest(
     `test_minimal_metrics_equivalence`). It is a reporting-overhead switch,
     not an approximation. Default False = pre-B1.2 behaviour, unchanged.
 
-    EXECUTION-PRICE MODE (task B3.1): `execution_price` chooses WHEN a rebalance
-    signal is filled, and therefore separates SIGNAL date from FILL date.
+    EXECUTION-PRICE MODE (task B3.1): `execution_price` chooses AT WHICH PRICE
+    a rebalance signal is filled, and the fill always lands on the session AFTER
+    the signal. `execution_price="close"` -- the pre-B3.1 signal-day fill -- was
+    RETIRED on 2026-12-08 and now raises an explicit `ValueError`.
 
-    * `"close"` (default): the signal row dated T is filled at T's CLOSE. This
-      is the pre-B3.1 engine, bit-for-bit; `rebalance_report["date"]`,
-      `actual_weights` and `equity_curve` all refer to that same day T.
-    * `"next_open"`: the signal row dated T is only QUEUED at T's close and is
-      filled at the OPEN of the next session T+1. The fill is booked on T+1 --
-      `rebalance_report["date"]` is the EXECUTION date (T+1, never the signal
-      date), the rebalance-day `actual_weights` row is T+1 (marked at T+1's
-      close) and T's own row shows the untouched, merely drifted book.
-      `equity_curve` is marked at every day's close in every mode, so the
+    * `"next_open"` (DEFAULT): the signal row dated T is only QUEUED at T's
+      close and is filled at the OPEN of the next session T+1. The fill is
+      booked on T+1 -- `rebalance_report["date"]` is the EXECUTION date (T+1,
+      never the signal date), the rebalance-day `actual_weights` row is T+1
+      (marked at T+1's close) and T's own row shows the untouched, merely
+      drifted book. `equity_curve` is marked at every day's close, so the
       overnight gap between T's close and T+1's open lands in the equity curve
       exactly once, BEFORE the fill. A day-0 signal fills at day 1's open (day
       0 is then all cash).
@@ -716,10 +769,10 @@ def run_allocation_backtest(
     exactly the distortion these modes exist to expose.
 
     `rebalance_report["portfolio_equity"]` is the pre-trade mark used for
-    sizing -- the day's CLOSE in `close` mode, the execution-day OPEN (or VWAP
-    / TWAP mark) in the `next_*` modes, i.e. the portfolio value at the moment
-    the trade was sized, so `weight_change x portfolio_equity` reconciles with
-    the notional actually filled.
+    sizing -- the execution-day OPEN (or VWAP / TWAP mark), i.e. the portfolio
+    value at the moment the trade was sized, so
+    `weight_change x portfolio_equity` reconciles with the notional actually
+    filled.
 
     Deferral (顺延): an order that cannot be filled on its execution day is
     neither dropped nor filled at a price that never traded. It stays queued
@@ -747,9 +800,8 @@ def run_allocation_backtest(
     A queued order never touches the ledger, so `cash >= 0`,
     `equity[t] == cash + holdings@close` and `sum(actual_w) <= 1` hold on every
     day of every mode. DISCLOSED: a BUY capped by available cash on its
-    execution day is FINAL for that instruction (same rule as `close` mode) --
-    it is not requeued, so a cash-starved instruction cannot re-buy day after
-    day as cash trickles in.
+    execution day is FINAL for that instruction -- it is not requeued, so a
+    cash-starved instruction cannot re-buy day after day as cash trickles in.
 
     MARKET IMPACT + LIQUIDITY CAP (task B3.2) -- OFF BY DEFAULT. Both features
     are gated on explicit arguments, so the default configuration is the
@@ -798,11 +850,11 @@ def run_allocation_backtest(
     tradable session through the very same pending-order machinery B3.1
     introduced (no second state machine), and every capped attempt is traced in
     `deferral_report` with `reason == "volume_participation_cap"`. Works in
-    every `execution_price` mode: in the `next_*` modes a capped order keeps its
-    queue slot, and in `close` mode a capped order is retried at the next
-    session's CLOSE. A capped order is re-sized from scratch on each attempt
-    (the residual is `target_weight - current_weight` at that session's mark),
-    so it converges without needing a stored share count.
+    every `execution_price` mode: a capped order keeps its queue slot and is
+    retried on the next session's execution price. A capped order is re-sized
+    from scratch on each attempt (the residual is `target_weight -
+    current_weight` at that session's mark), so it converges without needing a
+    stored share count.
     DISCLOSED: the budget uses TODAY's volume, which is only fully known at the
     session's close -- a retrospective capacity check, not a pre-trade forecast
     (the same convention the task specifies). A `Volume <= 0` / missing bar is a
@@ -998,15 +1050,12 @@ def run_allocation_backtest(
 
     `cost_anchor` (Phase C, 2026-11-30, one of `COST_ANCHOR_MODES`): which price a
     NEW position's lifecycle `entry_price` is anchored on -- see that constant's
-    block comment. `reference` (DEFAULT pending `CA1` Rule 9 adjudication; parity
-    with live default `--use-operator-cost-basis=False`, AGENTS Rules 9 & 11)
-    leaves the kernel's decision-day close as the anchor, preserving pre-Phase-C
-    numbers bit for bit until `CA1` adjudicates empirical value. `fill` is the
-    opt-in arm for `next_*` execution modes: it hands `simulate_position_lifecycle`
-    the price the entry order is actually filled at, so the hard-stop /
-    ATR-trailing ladder is measured against what was paid (`close` mode: the
-    signal bar's close, which IS the fill; `next_*` modes: the next session's
-    execution price, i.e. the bar the queue fills on).
+    block comment. `fill` (DEFAULT since 2026-12-08, owner ruling) hands
+    `simulate_position_lifecycle` the price the entry order is actually filled at,
+    so the hard-stop / ATR-trailing ladder is measured against what was paid
+    (the next session's execution price, i.e. the bar the queue fills on).
+    `reference` is the ABLATION arm: the kernel's decision-day close, preserving
+    pre-Phase-C numbers bit for bit.
 
     DISCLOSED APPROXIMATION: the anchor is the price the order WILL fill at, taken
     from the same matrix the ledger fills from -- it is computed before the ledger
@@ -1111,9 +1160,7 @@ def run_allocation_backtest(
     # `--cost-anchor fill` can anchor a new position's `entry_price` on the price
     # its order is actually filled at. The derivation itself lives in
     # `_build_execution_price_plan` (one implementation shared by the ledger and
-    # the anchor). Default `close` still keeps the historical engine untouched:
-    # every line in the helper is skipped, so the numbers stay bit-identical to
-    # pre-B3.1 (pinned by `test_execution_price_close_mode_is_bit_identical`).
+    # the anchor).
     next_day_execution, opens_arr, exec_price_arr = _build_execution_price_plan(
         universe=universe,
         common_idx=common_idx,
@@ -1125,10 +1172,12 @@ def run_allocation_backtest(
     # ------------------------------------------------------------------ #
     # (Phase C) COST ANCHOR -- which price a NEW position is anchored on
     # ------------------------------------------------------------------ #
-    # See `COST_ANCHOR_MODES`. `reference` is the NO-OP arm (the kernel's own
-    # decision-day close), which is why `entry_anchor_prices=None` is passed
-    # through untouched: an ablation arm that also changed the code path would
-    # not be comparable to the pre-Phase-C numbers it is supposed to reproduce.
+    # See `COST_ANCHOR_MODES`. `fill` is the DEFAULT since 2026-12-08 (owner
+    # ruling): the anchor is the price the entry order is actually filled at.
+    # `reference` is the ABLATION arm (the kernel's own decision-day close),
+    # which is why `entry_anchor_prices=None` is passed through untouched: an
+    # ablation arm that also changed the code path would not be comparable to
+    # the pre-Phase-C numbers it is supposed to reproduce.
     if cost_anchor not in COST_ANCHOR_MODES:
         raise ValueError(
             f"cost_anchor must be one of {list(COST_ANCHOR_MODES)}, got {cost_anchor!r}."
@@ -1136,7 +1185,7 @@ def run_allocation_backtest(
     entry_anchor_prices: Optional[pd.DataFrame] = None
     if cost_anchor == "fill":
         entry_anchor_prices = pd.DataFrame(
-            _entry_anchor_matrix(closes.to_numpy(dtype=float), exec_price_arr, next_day_execution),
+            _entry_anchor_matrix(exec_price_arr),
             index=common_idx,
             columns=symbols,
         )
@@ -2080,11 +2129,13 @@ def run_allocation_backtest(
 
         return n_fills, notional
 
-    # Day 0: Initial allocation. In `close` mode this is the historical
-    # day-0 close entry, untouched. In a `next_*` mode there is nothing to fill
-    # yet (day 0's signal can only be a CLOSE signal, and no earlier close
-    # exists), so no order is built here and the row is queued below instead --
-    # `day0_orders` staying empty makes every later block on this path inert.
+    # Day 0: Initial allocation. There is nothing to fill yet (day 0's signal
+    # can only be a CLOSE signal, and no earlier close exists), so no order is
+    # built here and the row is queued below instead -- `day0_orders` staying
+    # empty makes every later block on this path inert.
+    # UNREACHABLE since `execution_price="close"` was retired (2026-12-08): the
+    # historical day-0 close-entry block is kept verbatim below as the record of
+    # that path, and `next_day_execution` is now always True.
     day0_trades = []
     day0_orders = []
     if not next_day_execution:
@@ -2321,8 +2372,11 @@ def run_allocation_backtest(
         # 3. (B3.2) CLOSE-MODE CARRIED RESIDUALS, before today's own signal.
         #    A participation-capped order from an earlier session is retried at
         #    TODAY's close through the same `_execute_pending` the `next_*`
-        #    modes use -- same queue, same trace, no second state machine. Inert
-        #    unless the cap is enabled (`pending_target` stays None otherwise).
+        #    modes use -- same queue, same trace, no second state machine.
+        #    UNREACHABLE since `execution_price="close"` was retired (2026-12-08);
+        #    kept verbatim as the record of that path (`next_day_execution` is
+        #    now always True, so the `next_*` residual retry below is the only
+        #    live one).
         if (not next_day_execution and max_volume_participation is not None
                 and pending_target is not None):
             n_carry, _carry_notional = _execute_pending(t)

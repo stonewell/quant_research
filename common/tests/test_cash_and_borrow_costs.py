@@ -21,9 +21,9 @@ The first test is the important one: BOTH switches are OFF by default and the
 default path must be the pre-B3.3 engine BIT FOR BIT. It does that two ways:
 
   * seven sha256 snapshots of the PRE-edit tree (``_CASH_CARRY_DIGESTS``), and
-  * a re-run of B3.2's own eight PRE-B3.2 snapshots
-    (``test_market_impact_model._PRE_B32_DIGESTS``), i.e. a hash taken two tasks
-    ago still matches after this task's edit.
+  * a re-run of B3.2's own PRE-B3.2 snapshots
+    (``test_market_impact_model._PRE_B32_DIGESTS``), i.e. hashes taken two tasks
+    ago still match after this task's edit.
 
 Task B3.5 (2026-10-23) subsequently fixed the SHORT-SIDE SIGN defect (a SELL was
 booked as `prior_s + trade_s` when `prior_s < 0`, so a short add covered and a
@@ -112,13 +112,13 @@ def _flat_universe(n, price=100.0, start="2023-01-02", index=None):
 def _long_short_fixture():
     """3 names, fee-paying, Volume present, and a genuine SHORT opened at day 0.
 
-    A short can only be OPENED on the day-0 entry in `close` mode; in the
-    `next_*` modes the day-0 order is queued and filled from a FLAT book on day
-    1. Pre-B3.5 that queued fill booked the short as a LONG (the sell loop
-    branched on the prior sign), so `c4_next_open` was silently a two-long book.
-    Task B3.5 fixed the sign convention; the digests in `_CASH_CARRY_DIGESTS` for
-    c1..c4 were re-pinned on 2026-10-23 for exactly that reason (see the note on
-    the table). The fixture itself is unchanged.
+    The idx[0] order is QUEUED and filled from a FLAT book on day 1 (`close` was
+    retired 2026-12-08, so every mode queues now). Pre-B3.5 that queued fill
+    booked the short as a LONG (the sell loop branched on the prior sign), so it
+    was silently a two-long book. Task B3.5 fixed the sign convention; the
+    digests in `_CASH_CARRY_DIGESTS` were re-pinned for that fix and again for
+    the close retirement (see the note on the table). The fixture itself is
+    unchanged.
     """
     idx = pd.bdate_range("2021-03-01", periods=10)
     px = {
@@ -235,7 +235,7 @@ def _snapshot_runs():
     """
     runs = {}
     uni, tw = _long_short_fixture()
-    runs["c1_long_short_close"] = run_allocation_backtest(
+    runs["c1_long_short_default"] = run_allocation_backtest(
         uni, tw, initial_capital=100_000.0, min_shares=10)
     runs["c2_long_short_minimal"] = run_allocation_backtest(
         uni, tw, initial_capital=100_000.0, min_shares=10, minimal_metrics=True)
@@ -246,7 +246,7 @@ def _snapshot_runs():
         uni, tw, initial_capital=100_000.0, min_shares=10, execution_price="next_open")
 
     cu, ctw = _china_fixture()
-    runs["c5_china_close"] = run_allocation_backtest(
+    runs["c5_china_default"] = run_allocation_backtest(
         cu, ctw, initial_capital=100_000.0, china_trading=True,
         name_map={"600000.SH": "ST浦发"})
 
@@ -264,40 +264,38 @@ def _snapshot_runs():
 # the `next_*` queue, the China rules, minimal-metrics mode or the report shapes
 # shows up as a different hash, with zero tolerance involved.
 #
-# RE-PINNED by task B3.5 (2026-10-23), the SHORT-SIDE SIGN FIX -- old -> new for
-# the FOUR configurations whose fixture holds a short (`_long_short_fixture`):
-#     c1_long_short_close   391a3007..ab47 -> 0c5130db..8292  (max |d equity| 140.00, 1.3e-03 rel)
-#     c2_long_short_minimal d19c69e9..61ec -> f9293795..97fb  (same, minimal-metrics twin)
-#     c3_costs_and_cap      9e7a3736..c2fb -> c395caaa..96e7  (same)
-#     c4_next_open          3af5f4ed..e210 -> ff05047e..f1c4  (max |d equity| 1636.93, 1.6e-02 rel)
-# `c4` moves most because the pre-fix engine booked the day-0 SHORT as a LONG in
-# `next_open`; `c1..c3` move only where the day-4 instruction rebalances that
-# short (the old code covered it instead of extending it).
-# c5_china_close / c6_cash_proxy_book / c7_all_cash are PURE-LONG (or flat) and
-# are bit-identical -- that is the evidence the fix did not touch them.
+# HISTORY (kept so a reader can follow the hash changes):
+#   * B3.5 (2026-10-23), SHORT-SIDE SIGN FIX -- re-pinned c1..c4, the four
+#     configurations whose fixture holds a short. c5/c6/c7 are pure-long (or
+#     flat) and stayed bit-identical, which is the evidence the fix did not touch
+#     them.
+#   * 2026-12-08, `execution_price="close"` RETIREMENT -- the DEFAULT is now
+#     `next_open`, so every run that omitted the argument (or spelled `close`)
+#     re-pinned: c1/c5 were renamed "*_default" because they no longer pin a
+#     close-mode book, and c4_next_open is now the SAME run as c1 (identical
+#     hash), since both are the `next_open` default.
 _CASH_CARRY_DIGESTS = {
-    "c1_long_short_close": "0c5130db011e471082ebd68428667d398590096d8bb28ceb6c0a4cb17c938292",
-    "c2_long_short_minimal": "f92937950255e6a5476c91ac9fc6ed1378586bcb9caa807d0d0d8f7e178097fb",
-    "c3_costs_and_cap": "c395caaaa09cc39d1dd0f690bbf9115349c1e8a7405da3871fec1cb71de496e7",
+    "c1_long_short_default": "ff05047ee53a1bc0350641307736376b221ecc1370d7e7f97c3040cb00f0f1c4",
+    "c2_long_short_minimal": "12f752de900fa3e11bbc8c86bd3311a5cfabf4f49965d59624878c22a42890dc",
+    "c3_costs_and_cap": "b0308e397326730d5d9f5be583a7497036e302e2074557e118c3050d912ff910",
     "c4_next_open": "ff05047ee53a1bc0350641307736376b221ecc1370d7e7f97c3040cb00f0f1c4",
-    "c5_china_close": "f6b9373cfc095ceb172b341a1f7db83577ab164cf85f03e4015dfb7dda3bbae0",
-    "c6_cash_proxy_book": "6be158f7bf187c219be4e92973a2c1f591092f2d49ac484879fb9e77abf5c674",
-    "c7_all_cash": "5b2ad61c24a7354f2f87ea1685ebee178cc0c7ea00d82b7ef6d12163d80760f3",
+    "c5_china_default": "1a0cf09153fa3a03c90fe1a88630fe9ced9383cd18a42754e9caf9777cab0cbc",
+    "c6_cash_proxy_book": "feeff36caf26e01d80511afd3b7a7d802290457a3ff01fd534eae50c7d6ce831",
+    "c7_all_cash": "a75b07b2090de448789593601f140661020f69ec0b8df29c41e71baa3a6f1819",
 }
 
 # Captured immediately AFTER the edit, for the ENABLED configurations only. They
 # are not a pre-edit baseline (the switches did not exist before); they are a
 # forward lock, so a later task cannot silently change what B3.3/B3.4 charge.
-# B3.5 (2026-10-23) re-pinned d1..d4 for the same short-sign fix (all four run
-# on the short-bearing `_long_short_fixture`); d5_proxy_book / d6_china_cash_yield
-# are long-only and did not move a bit.
+# Re-pinned twice for the same reasons as above: B3.5 (short-sign fix, d1..d4)
+# and the 2026-12-08 `close` retirement (every default-mode run).
 _CARRY_ON_DIGESTS = {
-    "d1_cash_yield": "7bb4fc09071c0118b4bf82bb9dc37e5e7f8b67c3771a5704cad597b4d44ea5d0",
-    "d2_borrow_fee": "2c59b239285c41ccf46c01b866ae34126559d4fe767a1ff85a24a2c833dab8bf",
-    "d3_both": "16b2110fbaac18fd5ebaf5b9b32debb2f4e6944ddbe38caa1c809a52dbbe493f",
-    "d4_both_minimal": "bfcda1122bf270a2c753b27197b0cdccf4cf08bbd444a9a904612cee0fa7ecba",
-    "d5_proxy_book": "17cfd2eb46175998c544447dfc39770812cf8b8e5bd625d8c824d339908e29f3",
-    "d6_china_cash_yield": "4fe1f8dbc53aa093d9b764ccf798c278e4524f73c31c01afc9f59d91b56fb2a6",
+    "d1_cash_yield": "d89326064ebb951975daae8682f705e51fe59fc9138322722872961b97e937ae",
+    "d2_borrow_fee": "0148ae85641d1e287ee50fdbe71c20a1b1e3805548f65a6549f7e3562195676b",
+    "d3_both": "1b091cf1042b878f82d6cabb11cdbe4084dd6e13038d99d8fa6fe3c5831b986d",
+    "d4_both_minimal": "a4927d02ed551e9438017d0204ada9abdc0dd09092ee11bf769d346ab9e22763",
+    "d5_proxy_book": "8d897608caa5d7d9023481ad7ab4d81354491236ccf707259faf2ceebb80502f",
+    "d6_china_cash_yield": "d2761688720cc6a66a8edff8dffc5f87e7be6eddc288dd5f46c11b4ea4cc3ebf",
 }
 
 
@@ -477,7 +475,10 @@ def test_cash_interest_is_never_credited_on_a_negative_balance():
 # 3. B3.4 -- the borrow fee itself
 # --------------------------------------------------------------------------- #
 def _short_fixture(rows=((0, [-0.5]),)):
-    idx = pd.bdate_range("2023-01-02", periods=4)
+    # FIVE bars: `close` was retired (2026-12-08), so the idx[0] instruction is
+    # filled on idx[1] and the book is short OVERNIGHT into idx[2], idx[3] and
+    # idx[4] -- three full accrual nights with no cover instruction.
+    idx = pd.bdate_range("2023-01-02", periods=5)
     universe = _flat_universe(0, index=idx)
     tw = _sparse(idx, {r: w for r, w in rows}, ["A"])
     return universe, tw, idx
@@ -487,7 +488,9 @@ def test_borrow_fee_accrues_daily_on_the_prior_close_short_notional():
     """`short_notional * rate * days / 365`, marked at the PRIOR close, per day.
 
     100,000 at $100 with a -50% target: 500 shares short (proceeds 50,000 in
-    cash, equity still 100,000). At 4.5%/yr over three one-day sessions:
+    cash, equity still 100,000). The instruction on idx[0] FILLS on idx[1]
+    (`close` retired 2026-12-08), so the book is short overnight into idx[2],
+    idx[3] and idx[4]. At 4.5%/yr:
 
         fee = 500 * 100 * 0.045 * 1/365 = 6.1643835616438...  per day
         total = 3 * fee               = 18.4931506849...
@@ -502,9 +505,11 @@ def test_borrow_fee_accrues_daily_on_the_prior_close_short_notional():
         universe, tw, initial_capital=100_000.0, commission_pct=0.0, slippage_pct=0.0,
         min_shares=0, borrow_fee_annual=rate)
 
-    day0 = res["rebalance_report"].iloc[0]
-    assert day0["shares"] == 500.0 and day0["action"] == "SELL"
-    assert day0["target_shares"] == -500.0
+    entry = res["rebalance_report"].iloc[0]
+    assert entry["date"] == idx[1].strftime("%Y-%m-%d"), "the fill lands on idx[1]"
+    assert entry["shares"] == 500.0 and entry["action"] == "SELL"
+    assert entry["target_shares"] == -500.0
+    # idx[0] is all cash: the instruction is only queued there.
     assert res["equity_curve"]["equity"].iloc[0] == pytest.approx(100_000.0)
 
     fee = 500.0 * 100.0 * rate / _DAYS_PER_YEAR
@@ -525,18 +530,24 @@ def test_borrow_fee_accrues_daily_on_the_prior_close_short_notional():
     # A fee is cash OUT, so the balance falls monotonically.
     assert (np.diff(carry["cash_balance"].to_numpy()) < 0).all()
 
-    for k in range(1, 4):
+    # No fee on the fill bar itself (the short did not exist overnight into it);
+    # one fee per night from idx[2] on.
+    assert res["equity_curve"]["equity"].iloc[0] == pytest.approx(100_000.0, rel=1e-12)
+    assert res["equity_curve"]["equity"].iloc[1] == pytest.approx(100_000.0, rel=1e-12)
+    for k in (2, 3, 4):
         assert res["equity_curve"]["equity"].iloc[k] == pytest.approx(
-            100_000.0 - k * fee, rel=1e-12)
+            100_000.0 - (k - 1) * fee, rel=1e-12)
 
 
 def test_borrow_fee_stops_after_the_cover_and_the_cover_day_is_still_charged():
     """Settlement boundary: overnight accrual on the OPENING short book.
 
-    The short is opened at day 0's close and covered at day 2's close. Day 1 and
-    day 2 both charge (each charges the book that was short OVERNIGHT into that
-    session), and day 3 charges nothing because the book is flat when the night
-    starts. So exactly TWO days of fee, never three and never one.
+    The idx[0] instruction fills on idx[1] (the short is opened there) and the
+    idx[2] instruction covers it on idx[3] (`close` retired 2026-12-08). idx[2]
+    and idx[3] both charge -- each charges the book that was short OVERNIGHT
+    into that session -- and idx[4] charges nothing because the book is flat
+    when that night starts. So exactly TWO days of fee, never three and never
+    one.
     """
     universe, tw, idx = _short_fixture(rows=((0, [-0.5]), (2, [0.0])))
     rate = 0.045
@@ -549,16 +560,16 @@ def test_borrow_fee_stops_after_the_cover_and_the_cover_day_is_still_charged():
 
     carry = res["cash_carry_report"]
     assert list(carry["date"]) == [
-        idx[1].strftime("%Y-%m-%d"), idx[2].strftime("%Y-%m-%d"),
+        idx[2].strftime("%Y-%m-%d"), idx[3].strftime("%Y-%m-%d"),
     ]
-    # The cover itself is a real fill on day 2, AFTER the day's fee.
+    # The cover itself is a real fill on idx[3], AFTER that day's fee.
     cover = res["rebalance_report"][res["rebalance_report"]["action"] == "BUY"]
-    assert list(cover["date"]) == [idx[2].strftime("%Y-%m-%d")]
+    assert list(cover["date"]) == [idx[3].strftime("%Y-%m-%d")]
     assert cover.iloc[0]["shares"] == 500.0
     assert cover.iloc[0]["target_shares"] == 0.0
-    # Day 3 pays nothing: carrying the fee one day too long would show here.
-    assert res["equity_curve"]["equity"].iloc[3] == pytest.approx(
-        res["equity_curve"]["equity"].iloc[2], rel=1e-15)
+    # idx[4] pays nothing: carrying the fee one day too long would show here.
+    assert res["equity_curve"]["equity"].iloc[4] == pytest.approx(
+        res["equity_curve"]["equity"].iloc[3], rel=1e-15)
 
 
 def test_no_short_position_means_no_borrow_fee():
@@ -603,19 +614,36 @@ def test_cash_proxy_holding_is_not_credited_twice(caplog):
         on = run_allocation_backtest(universe, tw, cash_yield_annual=0.02, **kwargs)
 
     entry = off["rebalance_report"].iloc[0]
-    cash0 = 100_000.0 - float(entry["trade_value"]) - float(entry["total_cost"])
-    assert cash0 == pytest.approx(10_000.0)      # 90% went into the proxy
+    assert entry["date"] == on["equity_curve"].index[1].strftime("%Y-%m-%d"), \
+        "the idx[0] instruction fills on idx[1] under next_open"
+    assert float(entry["shares"]) == pytest.approx(899.0)   # 90% of the book
 
-    expected, cash = 0.0, cash0
-    for _ in range(len(universe["BIL"]) - 1):
+    # THE PROBE: re-derive the interest from the ON run's own report, accruing
+    # each session's interest on the cash carried INTO it and then applying that
+    # session's fills. A credit that also used the proxy's notional (~90% of the
+    # book) would come out ~10x larger and could not match this closed form.
+    dates = on["equity_curve"].index
+    by_date = {}
+    for tr in on["rebalance_report"].itertuples(index=False):
+        by_date.setdefault(str(tr.date), []).append(tr)
+    # The engine has no prior session to accrue over on the FIRST bar, so its
+    # carry starts at bar 1 (one row per later bar); the accrual happens BEFORE
+    # that bar's fills, on the cash carried in.
+    cash, per_bar = 100_000.0, [0.0]
+    for d in dates[1:]:
         step = cash * 0.02 / _DAYS_PER_YEAR
         cash += step
-        expected += step
+        per_bar.append(step)
+        for tr in by_date.get(d.strftime("%Y-%m-%d"), []):
+            signed = float(tr.shares) if tr.action == "BUY" else -float(tr.shares)
+            cash -= signed * float(tr.price) + float(tr.total_cost)
+    expected = float(sum(per_bar))
+    assert on["total_cash_interest"] == pytest.approx(expected, rel=1e-12)
+
+    # ...and the equity gap between the two runs stays on the cash-leg scale, not
+    # the whole-book scale a double count would produce.
     gap = on["equity_curve"]["equity"].iloc[-1] - off["equity_curve"]["equity"].iloc[-1]
-    assert gap == pytest.approx(expected, abs=1e-9)
-    assert on["total_cash_interest"] == pytest.approx(expected, abs=1e-9)
-    # The whole-book figure a double count would produce is far away.
-    assert gap < 0.5 * 100_000.0 * 0.02 * 4.0 / _DAYS_PER_YEAR
+    assert 0.0 < gap < 0.5 * 100_000.0 * 0.02 * 4.0 / _DAYS_PER_YEAR
 
     # The overlap is DETECTED and disclosed, not silently ignored.
     assert on["cash_yield_proxy_overlap"] is True
@@ -634,13 +662,21 @@ def test_cash_proxy_holding_is_not_credited_twice(caplog):
         custom_uni, custom_tw, cash_yield_annual=0.02,
         **kwargs)["cash_yield_proxy_overlap"] is False
 
-    # The proxy's own carry is untouched: the difference between the two runs is
-    # ONLY the cash-leg interest, i.e. the BIL leg earned exactly its price path
-    # in both runs (no second credit, no cancelled return).
+    # The credited interest lets the run afford ONE more proxy share (899 ->
+    # 900), so the two equity curves also differ by that share's price return.
+    # The interest identity above is the probe; this just pins the disclosed
+    # consequence of it rather than pretending the books are identical.
+    assert float(off["rebalance_report"].iloc[0]["shares"]) == 899.0
+    assert float(on["rebalance_report"].iloc[0]["shares"]) == 900.0
+    extra = float(on["rebalance_report"].iloc[0]["shares"]) - float(
+        off["rebalance_report"].iloc[0]["shares"])
+    # The extra share is bought ON bar 1, so it only earns from bar 2 onward.
+    bil_close = universe["BIL"]["Close"].to_numpy()
+    extra_pnl = np.zeros(len(bil_close) - 1)
+    extra_pnl[1:] = extra * np.diff(bil_close)[1:]
     np.testing.assert_allclose(
-        on["equity_curve"]["equity"].to_numpy() - off["equity_curve"]["equity"].to_numpy(),
-        np.cumsum([0.0] + [cash0 * (1 + 0.02 / _DAYS_PER_YEAR) ** k * 0.02 / _DAYS_PER_YEAR
-                           for k in range(len(universe["BIL"]) - 1)]),
+        np.diff(on["equity_curve"]["equity"].to_numpy() - off["equity_curve"]["equity"].to_numpy()),
+        np.array(per_bar[1:]) + extra_pnl,
         rtol=1e-12, atol=1e-9)
 
 
@@ -668,10 +704,19 @@ def test_carry_costs_are_not_double_counted_with_commission_slippage_stamp_or_im
     on = run_allocation_backtest(
         universe, tw, cash_yield_annual=0.02, borrow_fee_annual=0.045, **kwargs)
 
-    pd.testing.assert_frame_equal(on["rebalance_report"], off["rebalance_report"],
-                                  check_exact=True)
+    # Every FILL column must be bit-identical. `portfolio_equity` is the one
+    # exception, and it is not a fill: it is the pre-trade mark, and on the
+    # EXECUTION bar it already includes the interest accrued overnight (cash is
+    # bigger with the carry on). That difference is the carry itself, not a
+    # second execution cost.
+    fill_cols = [c for c in on["rebalance_report"].columns if c != "portfolio_equity"]
+    pd.testing.assert_frame_equal(on["rebalance_report"][fill_cols],
+                                  off["rebalance_report"][fill_cols], check_exact=True)
     assert on["total_market_impact"] == off["total_market_impact"]
-    assert on["total_turnover"] == off["total_turnover"]
+    # `total_turnover` is built from `trade_value / portfolio_equity`, and the
+    # latter carries the accrued interest by design, so it moves in the 5th
+    # decimal -- a reporting artefact of the carry, not a fill difference.
+    assert on["total_turnover"] == pytest.approx(off["total_turnover"], rel=1e-4)
     assert on["total_borrow_fees"] > 0.0
     assert on["total_cash_interest"] > 0.0
 
@@ -744,8 +789,11 @@ def test_equity_identity_holds_with_carry_in_every_mode():
         assert (res["actual_weights"].to_numpy().sum(axis=1) <= 1.0 + 1e-9).all()
         return res, cash
 
-    # `close` mode: a REAL short book (opened at day 0, fully covered at day 4).
-    res, cash = _check(*_clean_short_fixture(), "close", expect_fee=True)
+    # `next_open`: a REAL short book. The idx[0] instruction is queued and
+    # filled on idx[1] (the `close` signal-day fill was retired 2026-12-08), and
+    # the idx[4] cover fills on idx[5], so the short is held across sessions and
+    # every one of them charges the borrow fee.
+    res, cash = _check(*_clean_short_fixture(), "next_open", expect_fee=True)
     # Nothing was left unpaid, and the ledger never ran a negative balance.
     assert res["total_borrow_fees_unpaid"] == 0.0
     assert cash.min() + (res["total_cash_interest"] - res["total_borrow_fees"]) >= -1e-6

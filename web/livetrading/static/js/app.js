@@ -1946,13 +1946,15 @@
         return !!(el.inputNavOverride && el.inputNavOverride.checked);
     }
 
-    // (Phase B, 2026-11-30) Stage-2 lifecycle cost anchor: `true` -> the backend appends
-    // `--use-operator-cost-basis` (stops/peak-drawdown/breakdown anchored on the operator's
-    // weighted fill price). The checkbox ships UNTICKED (reverted 2026-11-30, AGENTS Rule 9),
-    // so a missing element reads as `false` too -- nothing silently turns the behaviour on,
-    // and `false` leaves the child argv byte-identical to the reference-price path.
+    // (Phase B, 2026-11-30; default ON since `BASE_VERSION 3.0.0`, 2026-12-08) Stage-2 cost
+    // anchor: `true` -> the backend appends `--use-operator-cost-basis`. The operator's
+    // weighted fill price is a MANDATORY model input now (the strategy engine refuses to
+    // derive a stop anchor from a close nobody paid), so the checkbox ships CHECKED and
+    // DISABLED and a missing element reads as `true` too -- a payload can never be the thing
+    // that silently drops the cost basis. `false` would only reproduce the legacy argv; the
+    // child uses the cost basis regardless.
     function getOperatorCostBasisInput() {
-        if (!el.inputUseOperatorCostBasis) return false;
+        if (!el.inputUseOperatorCostBasis) return true;
         return !!el.inputUseOperatorCostBasis.checked;
     }
 

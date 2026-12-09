@@ -44,6 +44,32 @@ import sys
 
 import pytest
 
+@pytest.fixture(autouse=True)
+def _synthetic_operator_cost_basis(monkeypatch):
+    """(2026-12-08, `BASE_VERSION 3.0.0`) supply the mandatory stop anchor for held symbols.
+
+    `main()` now REFUSES to issue a ticket when a HELD symbol has no operator weighted cost
+    (`OperatorCostBasisRequiredError`), because the engine derives its stop anchor from
+    `params["entry_cost_basis"]`. This module's fixtures carry lots but no cost map. Rather
+    than relaxing the gate, this harness supplies a SYNTHETIC basis equal to each held
+    symbol's LAST CLOSE -- the anchor the pre-3.0.0 reference-price path used -- so the
+    behaviour these tests pin is unchanged. The gate itself (refusal, named symbols, empty
+    book no-op) is pinned in `pipeline/tests/test_live_cost_basis_injection.py`.
+    """
+    import scripts.run_live_strategy as _rls
+
+    def _fill(held, cost_basis, *, last_prices=None, portfolio_value=None):
+        for symbol in list(held or {}):
+            if symbol in (cost_basis or {}):
+                continue
+            price = (last_prices or {}).get(symbol)
+            if price:
+                cost_basis[symbol] = float(price)
+
+    monkeypatch.setattr(_rls, "assert_operator_cost_basis_covers_held_book", _fill)
+
+
+
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
@@ -413,6 +439,13 @@ def test_main_writes_the_delivered_weights_and_the_post_holdings_sidecar(tmp_pat
 
     out_dir = os.path.join(str(tmp_path), "archive", "equal_weight", "univ")
     os.makedirs(out_dir, exist_ok=True)
+    # (2026-12-08) A held leg needs a current-batch start from the run archive; declare the
+    # book FLAT on an old session (`account_state.json` only, so `holding_bars` is
+    # untouched). Contract pinned in `test_live_peak_window_batch_start.py`.
+    _seed_dir = os.path.join(out_dir, "2000-01-03")
+    os.makedirs(_seed_dir, exist_ok=True)
+    with open(os.path.join(_seed_dir, "account_state.json"), "w", encoding="utf-8") as f:
+        json.dump({"as_of_date": "2000-01-03", "holdings": {}}, f)
     universe_file = os.path.join(str(tmp_path), "univ.txt")
     with open(universe_file, "w", encoding="utf-8") as f:
         f.write("600000.SH\n600036.SH\n")

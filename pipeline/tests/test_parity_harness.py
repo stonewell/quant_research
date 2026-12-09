@@ -685,7 +685,7 @@ def test_json_report_contract(tmp_path, capsys):
         }
 
     replay = payload["meta"]["replay"]
-    assert replay["execution_price"] == "close"
+    assert replay["execution_price"] == "next_open"
     assert replay["seed_date"] == "2026-10-21"
     assert replay["fills"], "the replay must report at least one fill"
     assert any(f["action"] == "SELL" for f in replay["fills"])
@@ -868,21 +868,24 @@ def test_lifecycle_path_parity_multi_day():
 # --------------------------------------------------------------------------- #
 # OG1: execution_price parameter & --execution-price CLI flag
 # --------------------------------------------------------------------------- #
-def test_execution_price_default_close_is_bitwise_identical():
-    """Default execution_price ('close') and explicit execution_price='close'
-    must produce bitwise-identical parity reports."""
+def test_execution_price_default_is_next_open_and_close_is_retired():
+    """Default execution_price ('next_open') and explicit 'next_open' must
+    produce bitwise-identical parity reports, and 'close' is a RETIREMENT."""
     report_default = ph.run_parity(FIXTURES / ALIGNED, env={})
-    report_close = ph.run_parity(FIXTURES / ALIGNED, execution_price="close", env={})
+    report_next = ph.run_parity(FIXTURES / ALIGNED, execution_price="next_open", env={})
 
-    assert report_close.meta["replay"]["execution_price"] == "close"
-    assert report_default.to_dict() == report_close.to_dict()
+    assert report_next.meta["replay"]["execution_price"] == "next_open"
+    assert report_default.to_dict() == report_next.to_dict()
+
+    with pytest.raises(ph.ParityConfigError, match="has been retired"):
+        ph.run_parity(FIXTURES / ALIGNED, execution_price="close", env={})
 
 
 def test_execution_price_next_open_reflected_in_meta_and_cli(tmp_path):
     """execution_price='next_open' via API and --execution-price CLI flag must
     be reflected in meta['replay']['execution_price'], and invalid modes rejected."""
     parser = ph._build_arg_parser()
-    assert parser.parse_args([]).execution_price == "close"
+    assert parser.parse_args([]).execution_price == "next_open"
     assert parser.parse_args(["--execution-price", "next_open"]).execution_price == "next_open"
     with pytest.raises(SystemExit):
         parser.parse_args(["--execution-price", "bad_mode"])

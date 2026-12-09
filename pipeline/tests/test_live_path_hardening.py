@@ -53,6 +53,35 @@ _AS_OF_FIRST = "2024-05-09"   # PENDING_ENTRY confirmation day 1
 _AS_OF_SECOND = "2024-05-10"  # entry signal gone -> cancellation
 
 
+@pytest.fixture(autouse=True)
+def _synthetic_operator_cost_basis(monkeypatch):
+    """(2026-12-08, `BASE_VERSION 3.0.0`) supply the mandatory stop anchor for held symbols.
+
+    `main()` now REFUSES to issue a ticket when a HELD symbol has no operator weighted cost
+    (`OperatorCostBasisRequiredError`), because the engine derives its stop anchor from
+    `params["entry_cost_basis"]`. The fixtures here predate that contract: they hold lots
+    (600000.SH, 601857.SH, ...) with no cost map, because this module pins the freshness /
+    PENDING_ENTRY / stale-price / thrust-attribution paths, not the anchor.
+
+    Rather than relaxing the gate, this harness supplies a SYNTHETIC basis equal to each
+    held symbol's LAST CLOSE -- exactly the anchor the pre-3.0.0 reference-price path used --
+    so every assertion below keeps its original meaning. The gate itself (refusal, the named
+    missing symbols, the empty-book no-op) is pinned in `test_live_cost_basis_injection.py`,
+    so bypassing it here cannot hide a regression in it.
+    """
+    import scripts.run_live_strategy as _rls
+
+    def _fill(held, cost_basis, *, last_prices=None, portfolio_value=None):
+        for symbol in list(held or {}):
+            if symbol in (cost_basis or {}):
+                continue
+            price = (last_prices or {}).get(symbol)
+            if price:
+                cost_basis[symbol] = float(price)
+
+    monkeypatch.setattr(_rls, "assert_operator_cost_basis_covers_held_book", _fill)
+
+
 def _write_universe(tmp_path, symbols):
     path = str(tmp_path / "universe.txt")
     with open(path, "w") as f:
@@ -67,6 +96,29 @@ def _write_json(tmp_path, name, payload):
     return path
 
 
+def _seed_flat_prior_archive(output_dir, day="2000-01-03"):
+    """Declare a FLAT prior session so the live run can resolve the peak-window start.
+
+    (2026-12-08) `run_live_strategy` now cuts the trailing-stop `peak` window at the
+    current batch's first session, read back from the run archive
+    (`resolve_current_batch_start_dates`), and REFUSES to ticket when no boundary can be
+    found. These fixtures pin unrelated behaviour (freshness / PENDING_ENTRY / stale price
+    / thrust attribution), so they declare the book flat on an old date: the batch visibly
+    starts at `as_of` and the archive is readable. Only `account_state.json` is written --
+    a `post_holdings.json` here would also feed `resolve_holding_bars` and change
+    `holding_bars`. The resolver's own contract (including both fail-closed cases) is
+    pinned in `test_live_peak_window_batch_start.py`.
+    """
+    absolute = os.path.abspath(str(output_dir))
+    base = os.path.basename(absolute)
+    is_date_dir = len(base) == 10 and base[4] == "-" and base[7] == "-"
+    root = os.path.dirname(absolute) if is_date_dir else absolute
+    seed_dir = os.path.join(root, day)
+    os.makedirs(seed_dir, exist_ok=True)
+    with open(os.path.join(seed_dir, "account_state.json"), "w", encoding="utf-8") as f:
+        json.dump({"as_of_date": day, "holdings": {}}, f)
+
+
 def _live_args(
     tmp_path,
     universe_file,
@@ -76,6 +128,7 @@ def _live_args(
     strategy="equal_weight",
     out_dir=None,
 ):
+    _seed_flat_prior_archive(str(out_dir if out_dir is not None else tmp_path))
     cmd = [
         "--strategy", strategy,
         "--universe-file", universe_file,

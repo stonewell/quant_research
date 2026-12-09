@@ -24,6 +24,35 @@ from common.financial_api import BaoStockDataProvider
 from common.structural_factors import _run_cyq_recurrence, cyq_chip_distribution
 
 
+@pytest.fixture(autouse=True)
+def _synthetic_operator_cost_basis(monkeypatch):
+    """Supply the `BASE_VERSION 3.0.0` mandatory stop anchor for held symbols.
+
+    `entry_cost_basis` is now MANDATORY for a held symbol, so this module supplies a
+    SYNTHETIC basis (each symbol's first close -- identical between the Turn/no-Turn
+    universes, which share their closes, so the bit-identity assertion still tests the
+    Turn column and nothing else). The ENGINE IS NOT RELAXED: a held symbol with no
+    basis still raises `ValueError`
+    (pinned by `pipeline/research_strategy/tests/test_blend_entry_cost_basis.py`).
+    """
+    from pipeline.research.blend.blend_base import BaseBlendAllocationStrategy
+
+    orig = BaseBlendAllocationStrategy.generate_weights
+
+    def _wrapped(self, universe, params=None):
+        p = dict(params or {})
+        if not p.get("entry_cost_basis"):
+            p["entry_cost_basis"] = {
+                sym: float(df["Close"].dropna().iloc[0])
+                for sym, df in (universe or {}).items()
+                if df is not None and not df.empty and len(df["Close"].dropna())
+            }
+        return orig(self, universe, p)
+
+    monkeypatch.setattr(BaseBlendAllocationStrategy, "generate_weights", _wrapped)
+
+
+
 class _MockResultData:
     """Minimal BaoStock ResultData double supporting cursor pagination."""
 

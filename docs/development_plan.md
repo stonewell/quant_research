@@ -906,6 +906,16 @@ flowchart TD
 > - **（2026-12-06 `AB2`/`AB3` 闭环计数补记，只追加、不回改任何历史数字）**：`§2.41` **`AB2`**（方案 A 2021–2026 697 日 OOS + `N=20` 2,643 日 18 折 + 10 年 `MarketDB` 1,229 日 OOS 18 折终审）经 `@review`（`#139`）独立审计 `APPROVE` 后闭环勾选 `[x]`；**`AB3`**（范式 D）因 10 年完整周期（含 2021–2023 熊市）全面跑输 `B0`（`D1/D2` `SR=+0.570/+0.597` vs `B0` `+0.680`），依 Rule 9 🔴 NO-GO 负结果闭环勾选 `[x]`（零源码改动、零生产写库）；**`AB4`**（范式 C）保持 `[ ]` 挂起待业主裁决（`§2.41` 更新为 `共 4 项 = 3 [x] + 1 [ ]`）。按机械口径 `^\| \*\*`[^`]+`\*\* \| `\[(x| )\]`` 逐行实测，本文件任务行总数 **153** 不变（`[x]` **125 → 127**，`[ ]` **28 → 26**，三式互洽：127 + 26 = 153）。
 > - **（2026-12-06 `AB4` 闭环计数补记，只追加、不回改任何历史数字）**：`§2.41` **`AB4`**（范式 C `blend_base.py:1906` 后置有界纯公式 Alpha Tilt）按业主裁决以**默认关闭实验开关**（`blend_enable_post_vol_alpha_tilt=False`, `blend_post_vol_alpha_tilt_gamma=0.20`）工程化落地：`BaseBlendAllocationStrategy.BASE_VERSION` `2.7.0 → 2.8.0`，重跑 `--dump-strategies`（`CFSB` 仍锁定 `regime_ic_ir_hybrid`），新增 `test_ab4_post_vol_alpha_tilt.py` 并通过版本与策略全绿回归（`docs/version.md` §85），闭环勾选 `[x]`（`§2.41` 更新为 `共 4 项 = 4 [x] + 0 [ ]`）。按机械口径 `^\| \*\*`[^`]+`\*\* \| `\[(x| )\]`` 逐行实测，本文件任务行总数 **153** 不变（`[x]` **127 → 128**，`[ ]` **26 → 25**，三式互洽：128 + 25 = 153）。
 > - **（2026-12-06 `ML9` 立项计数补记，只追加、不回改任何历史数字）**：`§2.38` 净新增 **`ML9` `[ ]`**（10 年期 `MarketDB` 分趋势专精因子挖掘 `ML8` `OnlineCausalCJM` 与熊市因果仓位门控，Tier P2 高优先级，规模 L，前置 `ML8`、`AB2`；纯台账登记、未开工）。按机械口径 `^\| \*\*`[^`]+`\*\* \| `\[(x| )\]`` 逐行实测，本文件任务行总数 **153 → 154**（`[x]` **128** 保持不变，`[ ]` **25 → 26**，三式互洽：128 + 26 = 154；`§2.38` 现行 **8 行 = 7 `[x]` + 1 `[ ]`**）。
+> - **（2026-12-08 `RB1` / `CD1` 立项计数补记，只追加、不回改任何历史数字）**：新增两张独立子表
+>   —— `§2.42` 登记 **`RB1` `[ ]`**（非 blend 时序策略族风控锚改由外部成本基准提供，Tier P2，规模 L，
+>   前置 `CA1` 已闭环、`docs/version.md §86–§93` 为 blend 侧对照）与 `§2.43` 登记 **`CD1` `[ ]`**
+>   （实盘 `caller_book` 下引擎 5 bar 止损冷却无写入点，Tier P2，规模 M，前置 `PT1`/`PT1.1` 已闭环）。
+>   两项均**仅登记、不执行**，触发条件为 **owner 决定开工**；纯台账录入、零代码改动、零配置改动、
+>   零版本轴变动、零 `--dump-strategies`。按机械口径 `^\| \*\*`[^`]+`\*\* \| `\[(x| )\]`` 逐行实测：
+>   本次编辑前本文件 **154 行 = 129 `[x]` + 25 `[ ]`**，编辑后 **156 行 = 129 `[x]` + 27 `[ ]`**
+>   （`[x]` 不变，`[ ]` 25 → 27，增量恰为净新增的 `RB1` 与 `CD1` 2 行，三式互洽：129 + 27 = 156；
+>   `§2.42` 合计 **1 行 = 0 `[x]` + 1 `[ ]`**、`§2.43` 合计 **1 行 = 0 `[x]` + 1 `[ ]`**）。
+>   上句「129 `[x]` / 25 `[ ]`」为本次编辑前的实测快照，与更早各条计数补记的历史数字并存、互不覆盖。
 
 ### 2.3 《SuperTrend 自适应趋势跟踪与切面止损体系方案》原子任务表（`S1.1`–`S4.2`，共 7 个任务）（当前优先级：**Tier P5 孵化池**，不影响现有系统）
 
@@ -3745,7 +3755,7 @@ Track MS 确立**零存量污染、零 `BASE_VERSION = 2.0.0` 变更、零 58 �
 
 ---
 
-### 2.38 2026-11-27 ML1 Alpha Mining 宽截面实证复盘衍生优化队列（`ML2`–`ML4`，共 3 项 = 0 `[x]` + 3 `[ ]`） **（2026-11-27 源码深审扩充补记）**：依据全模块白盒源码审计扩充净新增 `ML5`–`ML7` 三项，本表现行 **6 项 = 0 `[x]` + 6 `[ ]`**（标题原数字为初登留痕、不回改）。 **（2026-11-27 趋势条件化中期挖掘扩充补记）**：依据 `docs/alpha_mining_enhancement_research.md` 新增 `ML8`，本表现行 **7 项 = 0 `[x]` + 7 `[ ]`**（前述历史数字留痕、不回改）。 **（2026-12-06 `ML9` 登记补记）**：基于 `AB2` 10 年实证新增 `ML9` `[ ]`，本表现行 **8 项 = 7 `[x]` + 1 `[ ]`**（前述历史数字留痕、不回改）。
+### 2.38 2026-11-27 ML1 Alpha Mining 宽截面实证复盘衍生优化队列（`ML2`–`ML4`，共 3 项 = 0 `[x]` + 3 `[ ]`） **（2026-11-27 源码深审扩充补记）**：依据全模块白盒源码审计扩充净新增 `ML5`–`ML7` 三项，本表现行 **6 项 = 0 `[x]` + 6 `[ ]`**（标题原数字为初登留痕、不回改）。 **（2026-11-27 趋势条件化中期挖掘扩充补记）**：依据 `docs/alpha_mining_enhancement_research.md` 新增 `ML8`，本表现行 **7 项 = 0 `[x]` + 7 `[ ]`**（前述历史数字留痕、不回改）。 **（2026-12-06 `ML9` 登记补记）**：基于 `AB2` 10 年实证新增 `ML9` `[ ]`，本表现行 **8 项 = 7 `[x]` + 1 `[ ]`**（前述历史数字留痕、不回改）。 **（2026-12-07 `ML9` Rule-9 负结果闭环补记）**：本表现行 **8 项 = 8 `[x]` + 0 `[ ]`**（前述历史数字留痕、不回改）。
 
 > **编号与 Rule 8 交叉对照说明（2026-11-27 登记，只追加、零生产代码改动）**：
 > 编号取新编号 `ML2`、`ML3`、`ML4`，与既有 `ML1`（§2.23）同族顺延，与所有既有任务族（`L2.*`、`M*`、`MS*`、`NV*`、`LV*`、`AT*`、`HY*`、`W*`、`S*`、`D*`、`R*`、`C*`、`WU*`、`WV*`、`ZR*`、`CQ*`、`AF*`、`CL*`、`PT*`、`VT*`、`TV*`）**零碰撞、不重编号**。登记前已执行 `grep -n -E '\bML[0-9]+\b' docs/development_plan.md docs/development_plan_archive.md docs/version.md`，确认 `ML1` 为已闭环底座，`ML2`–`ML4` 为净新增编号。
@@ -3767,7 +3777,7 @@ Track MS 确立**零存量污染、零 `BASE_VERSION = 2.0.0` 变更、零 58 �
 | **`ML6`** | `[x]` | Stage 1 协同池边际增益 GP 搜索（AlphaGen / Sequential Residual-IC GP）与无量纲强类型终端体系<br>（Tier P2，优先级 **中高**，2026-11-27 源码深审新增，`ML1`/`ML4` 衍生） | `ml/alpha_mining/amine/gp.py`<br>`ml/alpha_mining/amine/fitness.py`<br>`ml/alpha_mining/amine/config.py`<br>`ml/alpha_mining/tests/` | 1. **协同池边际残差搜索（AlphaGen 范式）**：将 `gp.py:714-728` + `fitness.py:303` 仅对照 3 个固定种子因子的孤立单因子贪心搜索，升级为 Sequential Marginal-Residual GP——每选中 1 条因子即对标签做横截面回归取残差并实时将已入选因子并入 `active_library` 惩罚共线性，直接最大化组合边际增量；同时增加发现期前后两半段 IC 同号一致性门槛（允许返回 `< top_k` 宁缺毋滥）；<br>2. **无量纲终端与强类型语法体系**：以尺度不变无量纲相对原语（`intraday_ret` / `hl_range` / `close_pos` / `vwap_dev` / `log_vol_ratio` / `log_adv20`）或 `PRICE`/`RATIO`/`VOL` 强类型约束替代裸绝对价格水平终端，并在树生成/变异/交叉阶段拦截可化简恒等子树。 | `ml/alpha_mining/tests/test_gp.py`<br>`ml/alpha_mining/tests/test_fitness.py`（100% 离线，残差边际协同与强类型无量纲约束单测） | **L** | `ML4` |
 | **`ML7`** | `[x]` | benchmark.py A 股真实交易制度拟真、Newey-West HAC 修正与多折 Rolling Walk-Forward + 单次 ERS/DSR 终审<br>（Tier P2/P3，优先级 **中**，2026-11-27 源码深审新增，`ML1`/`ML2`/`ML4`/`ML5` 衍生） | `ml/alpha_mining/amine/benchmark.py`<br>`ml/alpha_mining/amine/purged_cv.py`<br>`ml/alpha_mining/run_alpha_mining.py`<br>`ml/alpha_mining/tests/` | 1. **A 股真实交易制度与门禁闭环（Rule 11）**：在 `benchmark.py:172-178` 与 CLI 暴露并支持 `china_trading=True`、`min_shares=100` 整手、5bps 卖出印花税与 20 万 / 100 万两档资金压测；在 `evaluate_rule9_gate` 强制补齐 `beats_ew_universe_sharpe` 与 `annual_turnover_le_24x`（`MS28` 红线）两项硬门禁；<br>2. **重叠标签 HAC 修正与多折 Rolling WF + 单次 ERS/DSR**：对 `k > 1` 重叠持有期 RankIC $t$-stat（`benchmark.py:390`）升级为 Newey-West（lag=`holding_period-1`）HAC 自相关修正；将 `purged_cv.py:324-397` / `benchmark.py:268-280` 单段 190 天 Holdout 扩展为多窗口 Rolling Walk-Forward 外推拼接，并在全量 OOS 净值上执行单次 ERS（Rule 4）与 DSR 多重检验校正，消除 9.24 单期脉冲偶然性。 | `ml/alpha_mining/tests/test_benchmark.py`<br>`ml/alpha_mining/tests/test_purged_cv.py`（100% 离线，A 股 100 股整手、HAC 统计量与多折 Rolling WF 单测） | **M** | `ML2`、`ML4`、`ML5` |
 | **`ML8`** | `[x]` | 趋势条件化前瞻中期因子挖掘（CJM 连续跳跃模型软状态切片 + 前瞻条件化 GP 专精池 + 双频动态择时）<br>（Tier P2/P3，优先级 **中高**，2026-11-27 深度研究立项，设计详见 `docs/alpha_mining_enhancement_research.md`） | `ml/alpha_mining/amine/regime_cjm.py`（新增纯 numpy CJM）<br>`ml/alpha_mining/amine/gp.py`<br>`ml/alpha_mining/amine/fitness.py`<br>`ml/alpha_mining/amine/labels.py`<br>`ml/alpha_mining/amine/combiner.py`<br>`ml/alpha_mining/amine/benchmark.py`<br>`docs/alpha_mining_enhancement_research.md`<br>`ml/alpha_mining/tests/` | 1. **CJM 在线因果趋势状态机与单向滤波**：实现纯 numpy 连续跳跃模型（CJM，Bekaert et al.），基于指数均线、行业宽度与横截面离散度实时在线因果推断 $K \le 3 \sim 4$ 宏观状态后验概率 $p_{t,r}$，严禁倒序后向平滑偷看未来；<br>2. **前瞻条件化中期 GP 专精挖掘**：将持有期扩展至 $k=20\text{–}60$d，采用状态加权适应度评估器在各宏观状态子空间专精挖掘（进攻动量库 vs 防御低波库）；扩展时间窗至 `(10,20,40,60,120,240)` 并引入信息离散度、52周高点距离、VCP 等无量纲中期结构原语；标签采用波动率归一化行业超额收益，并施加跨 $\ge 2$ 独立历史片段同号门槛；<br>3. **软概率状态插值与控换手执行**：利用因果软概率插值组合模型分数，联动 `MS14` 拥挤度防崩盘刹车与 `ML2` Rank Hysteresis 中期缓冲带，控制全周期年化换手率 $\le 24\text{x/yr}$；<br>4. **Rule 9/10/11 准出门禁与因果探针**：建立 3 臂 Rolling Walk-Forward 消融（静态对照 vs 硬切片对照 vs CJM 软概率条件化）与 Leave-One-Episode-Out 跨片段检验；植入 `< 1e-12` 未来篡改因果零泄漏探针；严格落实 A 股 100 股整手、5bps 印花税与单次 ERS/DSR 终审。 | `ml/alpha_mining/tests/test_regime_cjm.py`<br>`ml/alpha_mining/tests/test_conditional_mining.py`（100% 离线，在线因果滤波零泄漏与 CJM 跳跃惩罚单测） | **L** | `ML2`、`ML5`、`ML6`、`ML7` |
-| **`ML9`** | `[ ]` | 10 年期 `MarketDB` 分趋势专精因子挖掘（`ML8` `OnlineCausalCJM`）与熊市因果仓位门控（Rule 8/9/10 两阶段验证）<br>（Tier P2，优先级 **高**，2026-12-06 `AB2` 10 年实证衍生，仅登记待立项） | `ml/alpha_mining/amine/regime_cjm.py`<br>`ml/alpha_mining/amine/strategy.py`<br>`ml/alpha_mining/amine/benchmark.py`<br>`data/cache_research_ms28_200k.duckdb`（只读隔离副本） | 1. 基于 `data/cache_research_ms28_200k.duckdb` 已缓存 10 年期 `MarketDBDataProvider`（`2016-08-31`–`2026-12-03`, 100 股，只读隔离副本）解决 `2021–2024` 样本不足导致的 `CJM-k20` 种子敏感性；<br>2. 在 `OnlineCausalCJM`（严格因果单向滤波，零前瞻 `< 1e-12`）推断的牛/震荡/熊状态上分别挖掘专精因子池，并新增**熊市因果仓位缩放/现金避险门控**（根治 `AB2` 10 年测试中无择时纯多头 `AM0` 硬扛 2022 熊市导致 `MaxDD=26.53%, SR=+0.345` 的结构缺陷）；<br>3. 严格执行 Phase 1 只读 3 种子 + 18 折 / 6-Gate + 单次 ERS + Top-5 LOO + Rule 10 熊市降仓隔离探针 → Phase 2 准入固化（关联 `ML8`、`AB2`/`AB3`、`L2.*` 防双重计分）。 | `ml/alpha_mining/tests/`（Phase 2 新增熊市门控与零泄漏单测） | **L** | `ML8`、`AB2` |
+| **`ML9`** | `[x]` | 10 年期 `MarketDB` 分趋势专精因子挖掘（`ML8` `OnlineCausalCJM`）与熊市因果仓位门控（Rule 8/9/10 两阶段验证）<br>（Tier P2，优先级 **高**，2026-12-06 `AB2` 10 年实证衍生；**2026-12-07 Rule-9 🔴 NO-GO 负结果闭环**） | `ml/alpha_mining/amine/regime_cjm.py`<br>`ml/alpha_mining/amine/strategy.py`<br>`ml/alpha_mining/amine/benchmark.py`<br>`data/cache_research_ms28_200k.duckdb`（只读隔离副本） | 1. 基于 `data/cache_research_ms28_200k.duckdb` 已缓存 10 年期 `MarketDBDataProvider`（`2016-08-31`–`2026-12-03`, 100 股，只读隔离副本）解决 `2021–2024` 样本不足导致的 `CJM-k20` 种子敏感性；<br>2. 在 `OnlineCausalCJM`（严格因果单向滤波，零前瞻 `< 1e-12`）推断的牛/震荡/熊状态上分别挖掘专精因子池，并新增**熊市因果仓位缩放/现金避险门控**（根治 `AB2` 10 年测试中无择时纯多头 `AM0` 硬扛 2022 熊市导致 `MaxDD=26.53%, SR=+0.345` 的结构缺陷）；<br>3. 严格执行 Phase 1 只读 3 种子 + 18 折 / 6-Gate + 单次 ERS + Top-5 LOO + Rule 10 熊市降仓隔离探针 → Phase 2 准入固化（关联 `ML8`、`AB2`/`AB3`、`L2.*` 防双重计分）。<br>▶ **2026-12-07 Rule-9 🔴 NO-GO 负结果闭环（零生产代码改动、零版本轴变动，`@review` `#8` `APPROVE`，详见 `docs/alpha_mining_enhancement_research.md` §九）**：<br>- **8 臂 × 3 种子（`42/101/2026`）10Y 因果 OOS（`1,219` 日 / 18 子折，`cache_research_ms28_200k.duckdb` MD5 `bf884724273ac2622ea3a6086b5176d0` 与 `market.duckdb` `95cb20c556488b25768cdcd2518722c8` 均不变）**：静态 `AM0_static_k20` 夺冠（均值 `SR=0.918, std=0.070, CAGR=+18.68%, MaxDD=30.36%, AnnTO=5.57x, 18f 15/18, t=+3.22, DSR(M=8)=0.714, ERS=1.00/trusted`, 0/25/50 bps `1.018/0.960/0.898`, 100k/200k/1M `1.085/1.031/0.996`，但 Gate-4 Top-5 LOO 因 `300394.SZ` `-38.72% > 35%` 未过），显著压制 `AM0_static_k10`（`SR=0.085`）以及全部 CJM / 门控臂（`CJM_soft_no_gate` `0.749`、`CJM_hard_no_gate` `0.682`、`CJM_soft_bear_gate` `0.696 / MaxDD 16.20%`、`CJM_hard_bear_gate` `0.628`、`AM0_k10_bear_gate` `-0.089`、`best_gated_min_exp_0` `0.660`）；<br>- **Rule 10 探针全部 `ADJUDICATED`**：Probe A 零泄漏 `0.0 < 1e-12` (`ADJUDICATED_PASS`)；Probe B 熊市门控触发 `36/122`（`k=10`）与 `17/61`（`k=20`）次调仓（例 `2022-04-25` `sum_w: 0.7500 -> 0.1880`），熊市回撤降约 70% 但滞后 V 型反弹且稀释全周期 Sharpe；Probe C 熊牛因子池 Jaccard `0.042` 但 `state_0` 活跃熊市 OOS RankIC 偏弱（`+0.023 / -0.021 / -0.002`, `|t_hac| <= 0.62`）。依 Rule 9 否决进入 Phase 2，以负结果闭环。 | `ml/alpha_mining/tests/`（Phase 1 只读闭环，无新增生产代码与单测） | **L** | `ML8`、`AB2` |
 
 > **2026-11-27 实证因子线索、高危反转警示与算子/筛选器工程漏洞留痕（供 `ML2`–`ML4` 开发参考，只追加）**：
 > 1. **有真实信号线索（4 条无量纲干净因子原语，供 `ML2` 单独提纯做低换手研究）**：
@@ -3881,6 +3891,139 @@ Track MS 确立**零存量污染、零 `BASE_VERSION = 2.0.0` 变更、零 58 �
 | **`AB2`** | `[x]` | Phase 1 — Stage 1B 18 折因果 WF 黄金标准与 6-Gate 准出终审<br>（Tier P2，优先级 **中**） | `2016–2026` 隔离库只读 18 折 WF<br>6-Gate 准出审计脚本 | 1. 范围与配置：`2016–2026` 隔离库、`N=100`、100 万 RMB，同步检验 **范式 D** 与 **范式 C**，零生产代码改动；<br>2. 预注册 $M=6$ 准出硬门禁：$\Delta\text{SR} \ge +0.15$、$\ge 14/18$ 胜折、$t \ge 2.0$、$\text{DSR} \ge 0.95$、单次 ERS `trusted=True`、0/25/50 bps 均正超额、年化换手 $\le 24\times$（目标 $\le 12\times$）、LOO 最大夏普跌幅 $< 35\%$；<br>3. 范式 C 须额外通过 `N=20` 200k RMB 18 折零退化回归；<br>4. 未过门禁严格按 Rule 9 负结果闭环，不得合并进入生产路径。<br>**2026-12-06 双轨实证闭环（`@review` `#139` `APPROVE`，零源码改动）**：<br>- **方案 A（`2024-01-03`–`2026-11-20` `697` 日 OOS + `2025–2026` `456` 日盲测 + `N=20` `2,643` 日 18 折）**：`D2_inv_vol_60d` 领跑全量/盲测（`SR=+1.419/+1.501, CAGR=+12.36%, MaxDD=4.98%, 10折 t=+1.74, ERS=1.00/trusted, LOO -17.61%`）；`C1` 在 `N=20`（`200k RMB, 2016-01-04–2026-11-20, 2,643日`）18 折显著正增益（`SR +1.087 vs +0.975, 12/18, t=+2.07`）。<br>- **10 年期 `MarketDB` 18 折（`2016-08-31`–`2026-12-03`，扣减 `AM0` `1,244` 日初始训练窗后对齐 `1,229` 日因果 OOS `2021-11-10`–`2026-12-03`）**：`B0` `SR=+0.680, MaxDD=9.54%`、`AM0` `SR=+0.345, MaxDD=26.53%`、`D1` `SR=+0.570`、`D2` `SR=+0.597`（`18f t=-0.38/-0.47`）、**`C1(γ=0.20)` 冠军 `SR=+0.886, CAGR=+6.84%, MaxDD=6.43%, Calmar=1.06, AnnTO=11.68x, ERS=1.00/trusted, LOO -13.97%, 0/25/50 bps & 100k/200k/1M 全胜`**（但 18 折 `10/18, t=+0.72` 未达 `>=14/18, t>=2.0`）。MD5 校验不变：`cache.duckdb` `6e9ff3ec0c42817595e0158667d63a36`，`cache_research_ms28_200k.duckdb` `bf884724273ac2622ea3a6086b5176d0`，`market.duckdb` `f3f25bd7e5bbeefb40f6244feb8c1e86`。详见 `docs/alpha_mining_enhancement_research.md` §八。 | **L** | `AB1` |
 | **`AB3`** | `[x]` | Phase 2A — 范式 D（`CFSB` + `AlphaMining` Book-of-Books + `OrderNettingEngine`）工程化与 Rule-11 实盘 Parity 落地<br>（Tier P3，优先级 **低**；**Rule-9 🔴 NO-GO 负结果闭环**） | `common/strategy_spec.py`（`alpha_mining_spec`）<br>`ml/alpha_mining/`（Stage-0 导出器）<br>`AlphaMiningStrategy`（`am_*` 前缀化） | **Rule-9 🔴 NO-GO 负结果闭环（2026-12-06，零生产代码改动）**：尽管 `D2` 在 `2024–2026` 上行窗口领先，但在 10 年期 `MarketDB` 完整周期（含 `2021–2023` 熊市）中，无择时纯多头 `AM0`（`SR=+0.345, MaxDD=26.53%`）拖累 `D1/D2`（`SR=+0.570/+0.597, MaxDD=15.95%/13.16%`, `18f dSR=-0.075/-0.076, t=-0.38/-0.47`），全面跑输基线 `B0`（`SR=+0.680, MaxDD=9.54%`），依 Rule 9 否决工程化合并。 | **M** | `AB2`（范式 D 未通过 6-Gate） |
 | **`AB4`** | `[x]` | Phase 2B — 范式 C（`blend_base.py:1906` 后置有界纯公式 Alpha Tilt）工程化落地<br>（Tier P3，优先级 **低**；**默认关闭实验开关落地**） | `pipeline/research/blend/blend_base.py`<br>`pipeline/research_strategy/rs/config.py`<br>`pipeline/research_strategy/tests/test_ab4_post_vol_alpha_tilt.py`<br>`docs/version.md` §85 | **2026-12-06 工程化闭环（默认关闭实验开关）**：<br>1. `StrategyConfig` 新增 `blend_enable_post_vol_alpha_tilt: bool = False` 与 `blend_post_vol_alpha_tilt_gamma: float = 0.20`（校验 `[0.0, 0.5]`）；<br>2. `blend_base.py` 新增纯 `numpy`/`pandas` 严格因果 `_compute_post_vol_alpha_tilt_z` 并升级 `BASE_VERSION 2.7.0 -> 2.8.0`（各子类 `version` 不变，OFF 时零开销且与 `2.7.0` 逐位一致）；<br>3. 重跑 `--dump-strategies` 校验 `CFSB` 仍锁定 `blend_weighting_mode="regime_ic_ir_hybrid"`；同步更新版本单测、`test_ab4_post_vol_alpha_tilt.py` 与 `docs/version.md` §85。 | **M** | `AB2` |
+
+---
+
+### 2.42 非 blend 时序策略族风控锚改由外部成本基准提供（`RB1`，共 1 项 = 0 `[x]` + 1 `[ ]`，2026-12-08 登记，仅登记不执行）
+
+> **编号与 Rule 8 交叉对照说明（2026-12-08 登记，只追加、零生产代码改动、零配置改动）**：
+> 编号取新族 `RB`（`RB` = Risk Book，与实盘参数键 `risk_book_source` 同源语汇），
+> 与既有 `L2.*`、`M*`、`MS*`、`NV*`、`LV*`、`AT*`、`HY*`、`W*`、`S*`、`D*`、`R*`、`C*`、`WU*`、
+> `WV*`、`ZR*`、`CQ*`、`AF*`、`CL*`、`PT*`、`VT*`、`TV*`、`ML*`、`CA*`、`OG*`、`AB*` 族零碰撞、
+> 不重编号。登记前已执行
+> `grep -nE '\b(RB|CD)[0-9]*\b' docs/development_plan.md docs/development_plan_archive.md docs/version.md`，
+> 三份文档零命中（退出码 `1`），确认 `RB1` / `CD1` 为净新增编号；`§2.42` / `§2.43` 亦为首个空闲小节。
+>
+> **Rule 8 交叉引用（只列实际检索到的编号）**：
+> - `CA1`（§2.39，`[x]`）：`--cost-anchor` 的 `fill` vs `reference` 两臂 18 折消融已按预注册规则
+>   裁决为「无结论」，双端默认保持 `"reference"` 与 `--use-operator-cost-basis=False`。
+>   本项**不得**重开该两臂裁决，只沿用其口径供给成本 —— 研究搜索路径落显式 `reference` 收盘臂。
+> - `ML2`–`ML8`（§2.38，`[x]`）：已提供「按类 bump `version` + 重跑 `--dump-strategies` +
+>   `docs/version.md` 留痕」的 Rule 7 先例（`AlphaMiningStrategy.version` `1.1.0 → 1.2.0`），
+>   本项的版本轴义务沿用同一写法。
+> - `ZR1`（§2.30，`[x]`）：修的是零请求语义与前置值可观测性，不覆盖「风控锚取自哪个价」，与本项正交。
+> - `PT1` / `PT1.1`（§2.35，`[x]`）：解剖的是再入场冷却的锚定谓词与写入点，同属「状态来源」议题，
+>   但不涉及成本基准；本项与其互不阻塞。
+> - `docs/version.md` §86–§93（blend 层实现留痕，**不是**任务行）：`BaseBlendAllocationStrategy`
+>   `BASE_VERSION` `2.8.0 → 3.4.0` 已把入场/止损锚改为外部成本基准（3.0.0 必填、3.1.0 起接受按日
+>   `Series`）、把状态来源显式化为 `risk_book_source`（3.3.0）、并在 `caller_book` 下恢复确认窗口
+>   （3.4.0）。`docs/development_plan.md` 内**没有**对应任务行（`CA2` 仅见于 `docs/version.md §87`，
+>   本文件零命中），故 blend 侧不构成本项的待办前置。
+> - 未检索到任何已完成任务覆盖「非 blend 时序策略族以收盘价自算 `entry_price` 作风控锚」这一机制本身：
+>   `pipeline/research_strategy/rs/` 全目录对 `risk_book_source` / `entry_cost_basis` 零命中，
+>   本项为净新增。
+
+> **缺陷（同类缺陷已在 blend 层修复，非 blend 族未修）**：
+> `pipeline/research_strategy/rs/` 下的时序策略族在自己的日循环里以 `entry_price = close[...]` 自算风控锚，
+> 止损 / 止盈 / 跟踪启动全部以该值为基准；实盘成交价与当日收盘价不同时，止损线锚在从未成交过的价格上。
+> 候选文件（**先盘点再动手，盘点清单需 owner 过目**）：`timing_aspects.py`、`strategy.py`、
+> `chan_lesson_strategies.py`、`wyckoff_chan_strategy.py`、`chan_vp_hybrid_strategy.py`、
+> `chan_similar_strategies.py`、`bollinger_strategy.py`。抽样已命中同模式：
+> `timing_aspects.py:319`（`close_arr[entry_idx]`）、`strategy.py:666`、`chan_advanced_strategies.py:452/457/462`、
+> `chan_similar_strategies.py:135/322/519`、`chan_vp_hybrid_strategy.py:128`、`wyckoff_chan_strategy.py:115`。
+> 该抽样**只用于说明盘点必须逐类展开**，既不是完整清单，也不授权直接开改。
+
+> **契约（与 blend 对齐，不得自创第二套）**：
+> - 实盘：`params["risk_book_source"] == "caller_book"` + `params["live_book"]`（券商成本与峰值），
+>   成本缺失即抛错；
+> - 回测 / 研究：`params["entry_cost_basis"]`（`next_open` 成交价，标量或按日 `Series`）；
+>   研究搜索路径由调用方显式注入 `reference` 收盘臂，**不**由策略类自行回退；
+> - 缺失即抛错，**绝不回退收盘价**；仅「历史模拟持仓、券商账本未声明」一类可回落 `reference`
+>   （与 `blend_base.py:1690-1712` 的分支判定同义）。
+
+> **纪律**：
+> Rule 7 —— 这些类**没有共享 `BASE_VERSION`**，每个被改策略类各自 bump 自身 `version`，
+> 并同步版本断言、`--dump-strategies` 重打、`docs/version.md` 中文变更记录；
+> Rule 9 —— 本项属语义变更，会移动止损触发点与结果，**不是**无影响重构，必须离线消融后才允许合入生产路径；
+> Rule 11 —— 回测与实盘两条成本供给路径须在同一合成夹具上同源验证。
+
+| 任务编号 | 状态 | 任务名称 | 涉及核心文件与符号 | 核心交付内容与验收标准 | 配套离线单测 | 规模 | 前置依赖 |
+| :--- | :---: | :--- | :--- | :--- | :--- | :---: | :--- |
+| **`RB1`** | `[ ]` | 非 blend 时序策略族风控锚改由外部成本基准提供（止损/止盈/跟踪锚与收盘价解耦）<br>（Tier P2，优先级 **中**，2026-12-08 登记，**仅登记、不执行**） | `pipeline/research_strategy/rs/timing_aspects.py`（`:319`）<br>`pipeline/research_strategy/rs/strategy.py`（`:666`）<br>`pipeline/research_strategy/rs/chan_lesson_strategies.py`<br>`pipeline/research_strategy/rs/wyckoff_chan_strategy.py`（`:115`）<br>`pipeline/research_strategy/rs/chan_vp_hybrid_strategy.py`（`:128`）<br>`pipeline/research_strategy/rs/chan_similar_strategies.py`（`:135/322/519`）<br>`pipeline/research_strategy/rs/bollinger_strategy.py`<br>对照组（已修）：`pipeline/research/blend/blend_base.py:1690-1712` | 1. **先盘点后动工**：逐类定位 `entry_price = close[...]` 赋值点，产出「策略类 × 行号 × 现值来源 × 是否持股期有效」清单交 **owner 过目**，清单裁定范围后才允许写代码；不得按抽样清单直接开改。<br>2. **契约**：实盘 `risk_book_source="caller_book"` + `live_book`（成本与峰值，缺成本抛错）；回测/研究 `entry_cost_basis`（`next_open` 成交价，标量或按日 `Series`）；研究搜索路径显式注入 `reference` 收盘臂（`CA1` 口径）；缺失即抛错，不回退收盘价。<br>3. **Rule 10 判别性探针**：构造「成本与收盘价刻意不同」的合成夹具，必须给出至少一个具名标的的「按收盘锚不触发 / 按成本锚触发」的止损 bar 与两侧数值；两臂逐位相同 = UNADJUDICATED，不得当作 closure。<br>4. **边界语义**：缺成本必抛错、空仓不抛错；`caller_book` 下**不回放历史风控**、只在决策 bar 判一次（与 `blend_base.py:1536-1547`、`docs/version.md §92` 同源）。<br>5. **Rule 7**：每个被改策略类**各自** bump `version`（这些类无共享 `BASE_VERSION`），同步 `pipeline/research_strategy/tests/test_blend_strategy_versioning.py` / `common/tests/test_strategy_versioning.py` 断言、重跑 `--dump-strategies`、追加 `docs/version.md` 中文变更记录。<br>6. **Rule 9**：属语义变更，须离线消融证明非退化后才可合入；未过门禁保持 `[ ]` 或按负结果结案。<br>7. **不得**改任何既有阈值（`asset_stop_cooldown_bars`、`entry_threshold`、`hard_stop_loss_pct`），不碰 blend 侧代码，不把 `entry_cost_basis` 泄漏进 `strategy.json`（`docs/version.md §89` 已定）。 | 以 `pipeline/research_strategy/tests/test_blend_entry_cost_basis.py` 为模板新增非 blend 夹具（成本 ≠ 收盘价的止损触发断言、缺成本抛错、空仓不抛错、`caller_book` 单 bar 判定、Rule 11 双路径一致 `< 1e-12`）；100% 离线合成数据 | **L** | `CA1`（已闭环，口径基准）、`docs/version.md §86–§93`（blend 侧已修，可作对照）；**无硬阻塞前置**，触发条件为 **owner 决定开工** |
+
+> **状态**：`[ ]` **未开始** —— **仅登记、不执行**；触发条件为 **owner 决定开工**，
+> 且开工前须先交付第 1 条盘点清单供其过目。本轮零代码改动、零配置改动、零版本轴变动。
+
+---
+
+### 2.43 实盘 `caller_book` 下引擎 5 bar 止损冷却无写入点（`CD1`，共 1 项 = 0 `[x]` + 1 `[ ]`，2026-12-08 登记，仅登记不执行）
+
+> **编号说明**：`CD` = Cooldown，与 `RB` 同批登记、同批 grep 验证（见 §2.42 顶部），零碰撞、不重编号。
+>
+> **Rule 8 交叉引用（只列实际检索到的编号）**：
+> - `PT1` / `PT1.1`（§2.35，`[x]`）：实盘冷却锚定的唯一谓词 `should_anchor_reentry_cooldown` 与写入点
+>   `run_live_strategy.py:11867`（`cooldown_remaining = reentry_cooldown_bars`）出自该项交付。
+>   本项不改该谓词、不重开「部分减仓是否锚定冷却」的裁决，只补「止损冷却另有 5 bar 状态来源」。
+> - `L2.22` / `L2.24` / `L2.25`（归档 §2.13，`[x]`）：退出锚定语义与 `BlockingReason` 枚举，
+>   本项沿用其口径，不新增第二套退出语义。
+> - `L2.36` / `L2.49` / `L2.52`（均 `[x]`）：换手削减语境下的**禁提清单** —— 「延长再入冷却」已被明确关闭
+>   （`asset_stop_cooldown_bars ∈ {5,10,20,40}` 实验据此停跑）。本项**不是**换手削减提案，
+>   **不得**改动 `asset_stop_cooldown_bars` / `reentry_cooldown_bars` / `normal_cooldown_bars` 的任何默认值，
+>   只修实盘的状态来源；证据须限定在本缺陷自己的总体与窗口（Rule 10）。
+> - `L2.48`（§2.13，`[x]`）：生命周期状态机回测/实盘同源启用，是本项 parity 口径的底座。
+> - `L2.63`（§2.13，`[x]`）：回测侧必须默认供给实盘同类输入（`market_breadths`）的 Rule 11 先例。
+> - `docs/version.md` §92–§93：`caller_book` 路径「不回放历史风控」是**有意设计**，
+>   `asset_cooldown_until` 明确不在实盘写入；本项不推翻该设计，只补它的状态来源。
+> - 未检索到任何已完成任务覆盖「`caller_book` 下 5 bar 止损冷却无写入点」这一机制本身，故为净新增。
+
+> **现象（登记依据，均为可复核的代码位置）**：
+> 1. `caller_book` 模式不回放历史风控，故 `blend_base.py` 的 `asset_cooldown_until` 在实盘没有写入点：
+>    `:1528` 初始化全 0，`:1746` 的 `asset_cooldown_until[s] = t + asset_stop_cooldown_bars` 只在
+>    `engine_ledger` 的日循环内执行；`:2374` 执行环的注释（`:2382`）明写
+>    「the engine-ledger route applies it via `asset_cooldown_until`, which the live path does not write」。
+> 2. 连带「冷却中标的连推力候选都不进」在实盘恒不成立：`t < asset_cooldown_until[s]` 在实盘恒为 `False`
+>    （全 0），该闸门在实盘无判别力。
+> 3. 实盘现存唯一冷却来自生命周期层：`position_lifecycle.py:1101` 的 `normal_cooldown_bars`
+>    （实盘默认 `reentry_cooldown_bars=2`，见 `run_live_strategy.py:8663`）；锚定退出后
+>    `run_live_strategy.py:11867`（及 `:10861`）统一写 `cooldown_remaining = reentry_cooldown_bars`。
+>    `stop_cooldown_bars` 的 `max(5, reentry_cooldown_bars)`（`position_lifecycle.py:1103-1118`、
+>    `run_live_strategy.py:8664`）只在生命周期内核**自行**判出止损时才被用
+>    （`position_policy.py:1173` 快路径 / `:1112` forced-exit 通道），而 `caller_book` 的止损裁决在
+>    blend 侧完成、以 `caller_book_stop_zero` 清零，内核观察到的是「零目标 + 确认窗口」。
+> 4. 结果：同一次真实止损，回测侧冷却 5 bar（`asset_stop_cooldown_bars=5`，`blend_base.py:1213`），
+>    实盘侧 2 bar —— 模型 2 天后即可重进。
+> 5. 开工前须先在实盘回放中以记录字段确认止损后的 `cooldown_remaining` 确为 2（不以静态推读代替取证）。
+
+> **拟议方向（只登记，不实现）**：
+> 实盘构造 `live_book` 时一并携带生命周期层的真实 `cooldown_remaining`（与 `last_exit_date` /
+> `last_exit_type`），引擎在 `caller_book` 下**直接采信**该值而不自算；
+> 判定代码保持只有一份，仅状态来源不同（与 `risk_book_source` 的既有分层同构）。
+> 不引入第二套冷却数学，也不在 blend 侧另建冷却计数器。
+
+> **风险与硬约束**：
+> - **不得**重新打开历史风控回放来修复 —— 那会把状态来源换回模拟账簿，推翻 `BASE_VERSION 3.3.0` 的
+>   设计（`docs/version.md §92`）。
+> - **不得**冻结 / 归零计数器 —— 此前已踩坑：冻结会把新开仓全部清零。
+> - **不得**改动任何冷却阈值默认值（`asset_stop_cooldown_bars` 锁 5）；`L2.52` 禁提清单仍有效。
+> - 版本轴：若改动落在 `blend_base.py` 的 `caller_book` 分支，按 Rule 7 必须 bump `BASE_VERSION`
+>   （子类 `version` 不变），并同步 `--dump-strategies` 与 `docs/version.md`；若最终实现完全在
+>   `run_live_strategy.py` 的 `live_book` 构造侧、引擎无需改动，则零版本轴变动 —— 须在盘点后裁定，
+>   登记阶段不预判。
+
+> **Rule 11 / Rule 9 验收要点**：
+> - Rule 11：本项是**回测/实盘 parity 缺口**，偏差方向为「**实盘更松**」（实盘 2 bar < 回测 5 bar，
+>   更早重进、摩擦更高、止损保护更弱）；修复方向是把实盘拉到回测**既有**口径，不是新增杠杆。
+> - Rule 9：须证明恢复 5 bar 后**不劣化**（而非「有增益」）；未过门禁则保持 `[ ]` 或按负结果结案，
+>   不得先改默认再补证据。
+> - Rule 10：探针必须是同一被止损标的的 `cooldown_remaining` 记录与其**再入场日期**；
+>   两臂逐位相同 = UNADJUDICATED，不得当作 closure；不得用全策略扫盘代替。
+
+| 任务编号 | 状态 | 任务名称 | 涉及核心文件与符号 | 核心交付内容与验收标准 | 配套离线单测 | 规模 | 前置依赖 |
+| :--- | :---: | :--- | :--- | :--- | :--- | :---: | :--- |
+| **`CD1`** | `[ ]` | 实盘 `caller_book` 下引擎 5 bar 止损冷却无写入点（生命周期层回落为 2 bar 冷却）<br>（Tier P2，优先级 **中**，2026-12-08 登记，**仅登记、不执行**） | `pipeline/research/blend/blend_base.py`（`:1213`、`:1528`、`:1536-1547`、`:1746`、`:1752`、`:2114`、`:2225`、`:2374-2382`）<br>`scripts/run_live_strategy.py`（`:8663`、`:8664`、`:10238-10240`、`:10861`、`:11012`、`:11867`）<br>`common/position_lifecycle.py`（`:1101`、`:1103-1118`、`:1184`）<br>`common/position_policy.py`（`:1112`、`:1173`、`:1481`、`:1789`） | 1. **取证先行**：在实盘回放中以记录字段确认止损后 `cooldown_remaining` 确为 2（不是 5），并把该字段与再入场日期一并留痕；确认前不得改代码。<br>2. **拟议修复（待 owner 批准方向）**：`live_book[sym]` 增加生命周期层真实 `cooldown_remaining`（含 `last_exit_date` / `last_exit_type`），引擎在 `caller_book` 下直接采信、不自算；判定代码只有一份，仅状态来源不同。<br>3. **硬约束**：不重开历史回放；不冻结 / 归零计数器；不改任何冷却阈值默认值；不新增第二套冷却数学。<br>4. **Rule 11**：修复后须给出「回测 5 bar == 实盘」的合成夹具逐位一致性断言（`< 1e-12`），并在报告中写明偏差方向为「实盘更松」。<br>5. **Rule 9**：须证明恢复 5 bar 后不劣化；未过门禁保持 `[ ]` 或按负结果结案。<br>6. **Rule 10**：探针 = 被止损标的的 `cooldown_remaining` 与再入场日期；两臂零差分 = UNADJUDICATED，绝不当 closure。<br>7. **Rule 7**：若触及 `blend_base.py`，bump `BASE_VERSION` 并同步 `--dump-strategies`、版本断言与 `docs/version.md`；若仅改 `run_live_strategy.py` 侧则零版本轴变动（裁定后再定）。<br>8. **边界**：不复活 `L2.52` 已关闭的冷却延长实验，不改 `asset_stop_cooldown_bars` 取值，不以本项充当换手削减杠杆。 | 新增 `pipeline/tests/test_live_caller_book_stop_cooldown.py`（止损后 1..5 bar 逐 bar 断言 `cooldown_remaining` 与再入场日期；`live_book` 缺字段 fail-closed；与回测 5 bar 的 parity 夹具）；扩展 `pipeline/research_strategy/tests/test_blend_caller_book_confirmations.py`；100% 离线合成 | **M** | `PT1` / `PT1.1`（写入点）、`L2.48`（同源底座）、`docs/version.md §92–§93`（设计口径）；**无硬阻塞前置**，触发条件为 **owner 决定开工** |
+
+> **状态**：`[ ]` **未开始** —— **仅登记、不执行**；触发条件为 **owner 决定开工**，
+> 且开工前须先完成第 1 条取证与第 2 条方向批准。本轮零代码改动、零配置改动、零版本轴变动。
 
 ---
 

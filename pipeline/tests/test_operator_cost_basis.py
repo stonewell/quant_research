@@ -16,14 +16,16 @@ paid. The 2026-11-30/145159 ticket shows the size of that gap:
 
 `--use-operator-cost-basis` re-anchors `entry_price` on the operator's persistent
 weighted cost (`account_state.entry_cost_basis`). It is a PARITY repair, not a new
-strategy, and it is **DEFAULT OFF**: flipping the default needs its own Rule 9
-ablation. Kill-switch: `LIVETRADING_DISABLE_OPERATOR_COST_BASIS=1` beats the flag.
+strategy. It is now **DEFAULT ON — mandatory** (2026-12-08): `BASE_VERSION 3.0.0` made the
+same cost a mandatory MODEL input (`params["entry_cost_basis"]`, see
+`test_live_cost_basis_injection.py`), so there is no reference-price arm left to fall back
+to. Kill-switch: `LIVETRADING_DISABLE_OPERATOR_COST_BASIS=1` now REFUSES TO ISSUE A
+TICKET (it never re-anchors on the reference price).
 
 WHAT IS PINNED HERE
 -------------------
-1. OFF is inert: no new key appears anywhere, the anchor stays the reference price,
-   and `--use-operator-cost-basis` under the env kill-switch produces a ticket that
-   is byte-identical to the plain default run.
+1. The DEFAULT run (no flag) substitutes the operator cost: the re-anchor no longer
+   needs to be opted into, and the flag is accepted only for compatibility.
 2. ON substitutes the cost per symbol, sets `entry_price_approx=False` and writes
    `entry_cost_basis_applied=True` (+ source / source date) on the state and ticket.
 3. The anchor is what the hard-stop gate consumes: at the DEPLOYED -8% threshold,
@@ -34,9 +36,12 @@ WHAT IS PINNED HERE
    lifted to the cost (`peak_below_cost` records the peak-under-cost case instead).
 5. Re-anchoring never rewrites history: `entry_streak` / `peak_price` / `held_bars`
    / `breakdown_streak` keep their values.
-6. The env kill-switch overrides the CLI flag.
-7. A symbol with no recorded cost keeps its reference price and its
-   `entry_price_approx` flag.
+6. The env kill-switch now REFUSES TO ISSUE A TICKET instead of selecting the
+   reference price (2026-12-08: "disabled" is the absence of a valid anchor, not an
+   alternative anchor).
+7. A HELD symbol with no recorded cost fails the round closed before any ticket is
+   written (2026-12-08; the old "keep the reference price + approx flag" branch is
+   deleted -- see `test_live_cost_basis_injection.py`).
 8. STATE INHERITANCE: the cost is persistent. Only Day 1 has a sidecar; Days 2-3
    inherit the exact same numbers (`source="prior_state"`), because an unchanged
    operator number must not change on a deploy.
@@ -73,6 +78,7 @@ from scripts.run_live_strategy import (
     ENTRY_COST_BASIS_SOURCE_OPERATOR_FILL,
     ENTRY_COST_BASIS_SOURCE_PRIOR_STATE,
     ENTRY_COST_BASIS_SOURCE_SIDECAR_BACKFILL,
+    OperatorCostBasisRequiredError,
     annotate_lifecycle_state_with_cost_basis,
     apply_operator_cost_basis_to_entry_prices,
     operator_cost_basis_enabled,
@@ -183,6 +189,14 @@ def _read_json(path):
         return json.load(f)
 
 
+def _archive_root(output_dir):
+    """The dir whose dated SUBdirectories are the run archive (see the seed note below)."""
+    absolute = os.path.abspath(str(output_dir))
+    base = os.path.basename(absolute)
+    is_date_dir = len(base) == 10 and base[4] == "-" and base[7] == "-"
+    return os.path.dirname(absolute) if is_date_dir else absolute
+
+
 def _run_main(
     tmp_path,
     output_dir,
@@ -208,6 +222,16 @@ def _run_main(
     os.makedirs(output_dir, exist_ok=True)
     if state is not None:
         _write_json(state_file, state)
+    # (2026-12-08) The peak-window start is now resolved from the run archive and the run
+    # refuses to ticket without it. This fixture pins the COST contract, so it declares the
+    # book FLAT on an old session (`account_state.json` only -- a `post_holdings.json` here
+    # would also change `holding_bars`): the batch visibly starts at `as_of`. The resolver's
+    # own contract, including both fail-closed cases, is pinned in
+    # `test_live_peak_window_batch_start.py`.
+    _seed_dir = os.path.join(_archive_root(output_dir), "2000-01-03")
+    os.makedirs(_seed_dir, exist_ok=True)
+    with open(os.path.join(_seed_dir, "account_state.json"), "w", encoding="utf-8") as _f:
+        json.dump({"as_of_date": "2000-01-03", "holdings": {}}, _f)
 
     argv = [
         "run_live_strategy.py",
@@ -239,45 +263,46 @@ def _rows_by_symbol(ticket):
 
 
 # --------------------------------------------------------------------------- #
-# 1. DEFAULT OFF: inert, and the kill-switch run is byte-identical
+# 1. DEFAULT ON: the cost is the anchor without any flag; kill-switch REFUSES a ticket
 # --------------------------------------------------------------------------- #
-def test_default_off_keeps_reference_anchor_and_adds_no_key(tmp_path, monkeypatch):
-    off_dir = str(tmp_path / "off")
-    state, ticket = _run_main(tmp_path, off_dir, state=_main_state(), monkeypatch=monkeypatch)
-
-    raw = json.dumps(ticket, ensure_ascii=False)
-    for forbidden in ("entry_cost_basis_applied", "cost_basis_anchor", "peak_below_cost"):
-        assert forbidden not in raw, f"OFF ticket must not grow `{forbidden}`"
+def test_default_run_anchors_on_the_operator_cost_without_the_flag(tmp_path, monkeypatch):
+    """The re-anchor is no longer opt-in: omitting `--use-operator-cost-basis` uses it."""
+    monkeypatch.delenv("LIVETRADING_DISABLE_OPERATOR_COST_BASIS", raising=False)
+    default_dir = str(tmp_path / "default")
+    state, ticket = _run_main(
+        tmp_path, default_dir, state=_main_state(), monkeypatch=monkeypatch
+    )
 
     rows = _rows_by_symbol(ticket)
-    assert rows["601919.SH"]["detail_reason"]["lifecycle_state"]["entry_price"] == pytest.approx(
-        _MAIN_REFERENCE["601919.SH"]
+    block = rows["601919.SH"]["detail_reason"]["lifecycle_state"]
+    assert block["entry_price"] == pytest.approx(_MAIN_COST["601919.SH"]), (
+        "the default run must use the operator's weighted cost as the anchor"
     )
-    assert rows["601919.SH"]["detail_reason"]["lifecycle_state"]["entry_price_approx"] is False
-    # The persistent operator map is untouched by an OFF round.
+    assert block["entry_price_approx"] is False
+    assert block["entry_cost_basis_applied"] is True
+    # The persistent operator map survives the round unchanged.
     assert state[ENTRY_COST_BASIS_FIELD] == pytest.approx(_MAIN_COST)
     assert state[ENTRY_COST_BASIS_SOURCE_FIELD] == ENTRY_COST_BASIS_SOURCE_OPERATOR_FILL
 
 
-def test_env_kill_switch_makes_the_on_flag_byte_identical_to_off(tmp_path, monkeypatch):
-    """`--use-operator-cost-basis` + kill-switch == plain default, byte for byte."""
-    off_dir = str(tmp_path / "off")
-    _, off_ticket = _run_main(
-        tmp_path, off_dir, state=_main_state(), monkeypatch=monkeypatch
-    )
+def test_env_kill_switch_refuses_to_issue_a_ticket(tmp_path, monkeypatch):
+    """`LIVETRADING_DISABLE_OPERATOR_COST_BASIS=1` == "no ticket", never "reference price".
 
-    monkeypatch.setenv("LIVETRADING_DISABLE_OPERATOR_COST_BASIS", "1")
+    (2026-12-08, `BASE_VERSION 3.0.0`) The anchor became a mandatory model input, so
+    "disabled" can no longer mean "use the reference price": the run must abort.
+    """
     killed_dir = str(tmp_path / "killed")
-    _, killed_ticket = _run_main(
-        tmp_path,
-        killed_dir,
-        state=_main_state(),
-        extra_args=["--use-operator-cost-basis"],
-        monkeypatch=monkeypatch,
-    )
-    assert json.dumps(killed_ticket, ensure_ascii=False, sort_keys=True) == json.dumps(
-        off_ticket, ensure_ascii=False, sort_keys=True
-    )
+    monkeypatch.setenv("LIVETRADING_DISABLE_OPERATOR_COST_BASIS", "1")
+    with pytest.raises(OperatorCostBasisRequiredError) as excinfo:
+        _run_main(
+            tmp_path,
+            killed_dir,
+            state=_main_state(),
+            extra_args=["--use-operator-cost-basis"],
+            monkeypatch=monkeypatch,
+        )
+    assert "LIVETRADING_DISABLE_OPERATOR_COST_BASIS" in str(excinfo.value)
+    assert not os.path.exists(os.path.join(killed_dir, "live_trading_ticket.json"))
     assert operator_cost_basis_enabled(True) is False
 
 
@@ -436,37 +461,38 @@ def test_reanchor_never_rewrites_history_counters():
 
 
 # --------------------------------------------------------------------------- #
-# 5. Cost missing -> reference fallback, approximation flag untouched
+# 5. Cost missing for a HELD symbol -> the round refuses to ticket
 # --------------------------------------------------------------------------- #
-def test_missing_cost_keeps_reference_and_approx_flag(tmp_path, monkeypatch):
+def test_missing_cost_for_a_held_symbol_aborts_the_round(tmp_path, monkeypatch):
+    """(2026-12-08) The old "keep the reference price + approx flag" branch is GONE.
+
+    `BASE_VERSION 3.0.0` makes the operator cost a mandatory model input, so a held
+    symbol without one must stop the round instead of being anchored approximately.
+    """
     partial = dict(_MAIN_COST)
     partial.pop("601919.SH")
     state_in = _account_state(_MAIN_REFERENCE, _MAIN_COST, _MAIN_PEAK, entry_cost_basis=partial)
-    # 601919's cold-start approximation must survive the round.
-    # A symbol with a recorded approximation must keep it (no cost -> no re-anchor).
     state_in["lifecycle_states"]["601919.SH"]["entry_price_approx"] = True
     entry_prices = dict(_MAIN_REFERENCE)
     entry_prices.pop("601919.SH")
+    state_in["entry_prices"] = entry_prices
 
     monkeypatch.delenv("LIVETRADING_DISABLE_OPERATOR_COST_BASIS", raising=False)
     out_dir = str(tmp_path / "missing")
-    state, ticket = _run_main(
-        tmp_path,
-        out_dir,
-        state=state_in,
-        extra_args=["--use-operator-cost-basis"],
-        monkeypatch=monkeypatch,
-    )
-    rows = _rows_by_symbol(ticket)
-    block = rows["601919.SH"]["detail_reason"]["lifecycle_state"]
-    assert block["entry_price_approx"] is True
-    assert "entry_cost_basis_applied" not in block
-    assert block["entry_price"] == pytest.approx(_MAIN_REFERENCE["601919.SH"])
-    assert state["entry_prices"]["601919.SH"] == pytest.approx(_MAIN_REFERENCE["601919.SH"])
-    # A symbol with a cost is still re-anchored.
-    assert rows["601728.SH"]["detail_reason"]["lifecycle_state"]["entry_price"] == pytest.approx(
-        _MAIN_COST["601728.SH"]
-    )
+    with pytest.raises(OperatorCostBasisRequiredError) as excinfo:
+        _run_main(
+            tmp_path,
+            out_dir,
+            state=state_in,
+            extra_args=["--use-operator-cost-basis"],
+            monkeypatch=monkeypatch,
+        )
+    message = str(excinfo.value)
+    assert "601919.SH" in message
+    # The funded symbols are not part of the complaint.
+    assert "601728.SH" not in message
+    assert "entry_cost_basis" in message
+    assert not os.path.exists(os.path.join(out_dir, "live_trading_ticket.json"))
 
 
 # --------------------------------------------------------------------------- #
@@ -609,11 +635,18 @@ def test_underwater_cold_start_never_lifts_peak_to_cost_and_keeps_anchor_on_hard
     monkeypatch.delenv("LIVETRADING_DISABLE_OPERATOR_COST_BASIS", raising=False)
     sym = "601919.SH"
 
-    # First run an unflagged cold-start probe to read the exact synthetic close on `_AS_OF`.
+    # First run a cold-start probe to read the exact synthetic close on `_AS_OF`.
+    # (2026-12-08, `BASE_VERSION 3.0.0`) the probe now HAS to carry a cost basis: a held
+    # symbol without one refuses to ticket. `1.0` is far below every synthetic close, so
+    # the probe position is deeply in profit and no stop can fire -- the probe only reads
+    # the ticket's `price` column.
     probe_state = {
         "as_of_date": _ENTRY_DATE,
         "current_nav": 100000.0,
         "entry_prices": {},
+        "entry_cost_basis": {sym: 1.0},
+        "entry_cost_basis_source": ENTRY_COST_BASIS_SOURCE_OPERATOR_FILL,
+        "entry_cost_basis_source_date": _ENTRY_DATE,
         "lifecycle_states": {},
         "holding_bars": {sym: 5},
     }
@@ -705,7 +738,16 @@ def test_hydrated_zero_entry_zero_peak_underwater_cost_sets_peak_to_close_and_sk
     flat_sym = "601728.SH"
     cool_sym = "600900.SH"
 
-    probe_state = {"as_of_date": _ENTRY_DATE, "current_nav": 100000.0}
+    probe_state = {
+        "as_of_date": _ENTRY_DATE,
+        "current_nav": 100000.0,
+        # (2026-12-08, `BASE_VERSION 3.0.0`) a held symbol must carry a cost or the round
+        # refuses to ticket; `1.0` is far below every synthetic close, so the probe
+        # position is deeply in profit and no stop can fire.
+        "entry_cost_basis": {held_sym: 1.0},
+        "entry_cost_basis_source": ENTRY_COST_BASIS_SOURCE_OPERATOR_FILL,
+        "entry_cost_basis_source_date": _ENTRY_DATE,
+    }
     _, probe_ticket = _run_main(
         tmp_path,
         str(tmp_path / "probe_hyd"),

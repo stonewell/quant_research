@@ -9639,3 +9639,310 @@ buy/sell 都 `floor`，是**既有刻意分歧**（减仓不留零股）。本�
   - 重跑 `pipeline/.venv/bin/python pipeline/research_strategy/run_research_strategy.py --dump-strategies` 刷新 59 份 `pipeline/research_strategy/results/strategy_dumps/*.json`；校验 `chan_four_state_blend_strategy.json` 保留 `"strategy_version": "1.8.0"`、`"base_version": "2.8.0"`、`"blend_weighting_mode": "regime_ic_ir_hybrid"`，`strategies_config.json` 零改动；
   - 更新 `test_blend_strategy_versioning.py`、`common/tests/test_strategy_versioning.py`、`test_blend_policy_kernel.py` 的 `BASE_VERSION == "2.8.0"` 断言；
   - 新增 100% 离线单测 `pipeline/research_strategy/tests/test_ab4_post_vol_alpha_tilt.py`（覆盖默认 OFF / `gamma=0.0` 逐位一致、ON `gamma=0.20` 判别差分与边界/稀疏契约、未来扰动 `< 1e-12` 因果零泄漏及零 `lightgbm` 导入）。
+
+## 86. 2026-12-08 风控入场锚改由操作员成本基准提供（`BaseBlendAllocationStrategy` `BASE_VERSION` `2.8.0` → `3.0.0`）
+
+- **修改日期**：2026-12-08
+- **版本轴变更（AGENTS Rule 7，双轴）**：
+  - **`BaseBlendAllocationStrategy.BASE_VERSION`**：**`2.8.0` → `3.0.0`**（同步 `__init__` 兜底默认值
+    `"3.0.0"`）；
+  - 各具体 Blend 子类 `version` 全部不变（`ChanFourStateBlendStrategy.version` 仍为 `1.8.0`，
+    部署钉住值 `blend_weighting_mode="regime_ic_ir_hybrid"` 原样未动）。
+- **核心改动（`pipeline/research/blend/blend_base.py`，引擎侧）**：
+  1. `generate_weights` 签名不变，仍沿用 `params` 侧通道；新增读取
+     `entry_cost_basis = (params or {}).get("entry_cost_basis") or {}`（与 `market` /
+     `intraday_5m_universe` / `chan_vaa_canary_bars` 同一先例）。
+  2. 每日循环的止损锚定块（原 `asset_entry_price[s] = curr_p` 自算收盘价路径）**整条删除**，不留分支、
+     不留注释掉的备用路径。需要建立锚的那根 bar（`prev_w > 1e-4` 且 `curr_p > 0`）成本**只能**来自
+     `entry_cost_basis[s]`：
+     - 取得到且 `> 0` → `asset_entry_price[s] = cost`，`asset_peak_price[s] = max(cost, curr_p)`
+       （峰值初值不得低于成本，避免成交价高于收盘价时把止损峰顶设成从未成交过的价格）；
+     - 取不到、`None`、非有限值、或 `<= 0` → **立即 `raise ValueError`**（fail-closed），消息包含标的
+       代码、`str(date)` 与原因 `no operator cost basis for held symbol`，便于运维定位。
+  3. 无持仓（冷启动、当日新进池、模型昨日目标权重为 0）不进入 `prev_w > 1e-4` 分支 ⇒ 不产生锚需求 ⇒
+     不报错。现金替代腿（`BIL` / `511880` / `GC001`）不在 `risky_symbols`，本就不进入该循环，未额外新增逻辑。
+  4. 同一文件内其它"首见收盘价"初始化的风控量：`asset_peak_price` 按上述规则改；`entry_signal_bars` /
+     `expansion_signal_bars` 是入场确认计数器、无成本语义，保持原逻辑不动；`asset_cooldown_until`、
+     `regime` 权重、sector throttle、vol targeting 行为零改动。
+- **为什么是破坏性（MAJOR）变更**：本次新增一个**必填输入**。任何仍按旧契约调用 `generate_weights`
+  且会持仓的调用方（实盘装配、回测适配器、`/tmp` 实验脚本）都会在第一个持仓 bar 直接抛错，而不再
+  静默退回收盘价锚 —— 这是接口契约的破坏，不是向后兼容的加法，故按语义化版本 `2.8.0 → 3.0.0`。
+- **同步项**：
+  - 版本断言更新：`pipeline/research_strategy/tests/test_blend_strategy_versioning.py`、
+    `common/tests/test_strategy_versioning.py`、`pipeline/research_strategy/tests/test_blend_policy_kernel.py`
+    的 `"2.8.0"` → `"3.0.0"`；
+  - 重跑 `--dump-strategies` 刷新本机 59 份 `pipeline/research_strategy/results/strategy_dumps/*.json`
+    （gitignored 生成物），`base_version` 更新为 `3.0.0`，`strategy_version` 不变。
+- **Test 状态**：
+  - 新增 `pipeline/research_strategy/tests/test_blend_entry_cost_basis.py`（100% 离线合成数据）：
+    ①有持仓且传入成本 → `fixed_pct` 止损恰好落在"锚 == 成本"预测的第 11 根 bar（同理收盘价锚会落在第 6 根，
+    已作为判别探针同时引用）；②持仓但成本缺失 / `None` / `0.0` / 负数 → `ValueError`，消息含标的名与日期；
+    ③无持仓（全零账簿）→ 不抛错、正常返回。
+  - `pipeline/research_strategy/tests` 与 `common/tests` 全量离线回归：**`670 passed, 1 xfailed`** /
+    **`1722 passed, 1 skipped`**，均 **0 failed**；另受本次契约影响的 `pipeline/tests` 10 个 blend 相关文件
+    修复后重跑为 **0 failed**（`test_policy_parity.py` + `test_vt3_inertia_echo_suppression.py` 合计
+    `91 passed`）。既有 blend 测试一律通过测试侧注入合成 `entry_cost_basis`（成本 = 各标的收盘价）来满足
+    新契约，引擎未做任何放宽。
+
+## 87. 2026-12-08 回测成本/止损锚对齐 next-open 成交价（`BaseBlendAllocationStrategy` `BASE_VERSION` `3.0.0` → `3.1.0`，`CA2`）
+
+- **修改日期**：2026-12-08
+- **版本轴变更（AGENTS Rule 7，双轴）**：
+  - **`BaseBlendAllocationStrategy.BASE_VERSION`**：**`3.0.0` → `3.1.0`**（同步 `__init__` 兜底默认值
+    `"3.1.0"`，属向后兼容的契约扩展，故走 MINOR）；
+  - 各具体 Blend 子类 `version` 全部不变（`ChanFourStateBlendStrategy.version` 仍为 `1.8.0`，
+    部署钉住值 `blend_weighting_mode="regime_ic_ir_hybrid"` 原样未动）。
+- **核心改动（`pipeline/research/blend/blend_base.py`）**：
+  1. `params["entry_cost_basis"][sym]` 由「标量」扩展为「标量 **或** 按日期索引的 `pandas.Series`」。
+     标量路径（实盘单一操作员加权成本）行为逐位不变：同值、同报错文案、同锚定 bar。
+  2. 新增模块级解析器 `_lookup_entry_cost_basis(raw, date)`：`Series` 在**锚定 bar 自身**上解析 ——
+     精确日期命中优先，否则向前取**最近一根已有成交价**的 bar（早先排队的委托就按那一价成交，仓位
+     仍是那一批），截至该 bar 历史为空则返回 `None`，即与标量缺失同一「无基准」状态，仍走 fail-closed
+     的 `ValueError: no operator cost basis for held symbol`；绝不返回 `0.0`，也绝不退回收盘价。
+  3. 这样回测才能让风控止损锚跟随每笔 BUY 的**真实成交价**（`--execution-price next_open` 下的下一根
+     开盘价），而不是整个 run 复用同一个标量。
+- **回测侧接线**：
+  - **`common/allocation_backtester.py`** 新增公开构造器 `build_entry_cost_basis_prices(...)`，内部复用
+    既有的 `_build_execution_price_plan` 得到每 (date, symbol) 的成交价矩阵，从而与账簿实际成交口径同源；
+  - **`backtester/run_backtest.py`** 在调用 `generate_weights` **之前**构造并把该矩阵注入 `params`，
+    walkforward fold 路径与 standard 路径**两处都接**（避免 fold 与标准跑测锚在不同基价上）。
+- **`--cost-anchor` 语义**：默认由 `reference` 改为 **`fill`**（锚定真实成交价）；`reference`
+  （决策日收盘口径）保留为显式**消融臂**，用于与 `CA1` 的 18 折结论对照。`execution_price` 取值非法或
+  成交价数据缺失时仍显式 `raise ValueError`，不做静默退化。
+- **已披露近似（HONEST CAVEAT）**：停牌或委托延期成交时，「最近已有成交价」会被向前携带，与真实补价
+  可能有偏差；退役前的 `close` 口径内核锚曾比真实成交**晚一根 bar**，`next_open` 口径下该错位已消除。
+- **Test 状态**：
+  - 新增 / 更新 `pipeline/research_strategy/tests/test_blend_entry_cost_basis.py`（含标量路径逐位不变、
+    `Series` 精确日命中与向前携带、历史为空 fail-closed 等）；
+  - 相关回测/账簿测试（`common/tests/test_ledger_parity.py`、`common/tests/test_cash_and_borrow_costs.py`、
+    `pipeline/tests/test_parity_harness.py` 等）按 `next_open` 成交口径重钉断言，详见第 90 节。
+
+## 88. 2026-12-08 实盘成本锚强制化（`scripts/run_live_strategy.py`、`web/livetrading/`，零版本轴变动）
+
+- **修改日期**：2026-12-08
+- **版本轴变更**：无新增版本轴变更（本小节只接线 `BASE_VERSION 3.0.0` 的必填契约；版本升级已在第 86 节记录）。
+- **核心改动**：
+  1. **删除旧回退链路**：原「开关 ON 但拿不到成本 → 打一行 `[INFO]` → 继续用参考价 → 置
+     `active=False`」整条路径移除。持仓标的缺少正有限成本时抛
+     `OperatorCostBasisRequiredError`（`RuntimeError` 子类），消息列出**缺失标的**及其
+     股数 / 权重 / 最新收盘与补救路径（向 `account_state.entry_cost_basis` 补录加权成交价），
+     且**不产生任何票面或账簿产物**（fail-closed，先于出票）。
+  2. **注入范围收窄**：`entry_cost_basis` 只注入**实际持仓**且**非现金腿**（`BIL` / `511880` / `GC001`
+     等经 `held_symbols_for_cost_basis` 排除）；空仓时**不写该键**，避免对无仓位标的人为制造锚需求。
+  3. **接口默认值**：`web/livetrading/models.py` 的 `RunDeployRequest.use_operator_cost_basis` 默认改为
+     **`True`**；该字段现仅为调用/序列化兼容保留，`True`/`False` 解析为同一答案。
+  4. **kill-switch 语义变更**：`LIVETRADING_DISABLE_OPERATOR_COST_BASIS=1` 不再「退回参考价」，而是
+     **拒绝出票**；前端复选框改为 `checked disabled`（见 `web/livetrading/static/index.html`）。
+- **Test 状态**：新增 `pipeline/tests/test_live_cost_basis_injection.py`（**7 项**）：缺失成本拒绝出票且
+  无票面产物、空仓不写键、现金腿不校验、kill-switch 拒绝出票、注入集合等于实际持仓集合等。
+  受本次契约影响的多份 `pipeline/tests` blend 相关文件改为在测试侧注入合成成本（成本 = 收盘价）。
+
+## 89. 2026-12-08 研究/搜索路径显式供给 `entry_cost_basis`（收盘口径 `reference` 消融臂，零版本轴变动）
+
+- **修改日期**：2026-12-08
+- **版本轴变更**：无（接线已有契约，引擎未放宽任何检查）。
+- **核心改动**：
+  1. **`pipeline/strategy_generator/stratgen/generator.py`**：新增 `_reference_entry_cost_basis(universe)`
+     → 每个标的取自身 `Close` 的日期索引 `Series` 组成的映射，另加
+     `_params_with_reference_cost_basis(universe, params)`。
+  2. **`pipeline/instrument_selection/selectorbot/strategy_fit.py`**：同结构的一段实现（避免跨项目私有导入）。
+  3. 两者都做**浅拷贝**（`merged = dict(params)`）后写入，**不污染调用方 params** —— 胜者 `params` 会被
+     持久化进 `strategy.json`，`{symbol: Series}` 不得泄漏进该产物；调用方**已显式提供** `entry_cost_basis`
+     时原样保留（显式输入永远优先于本模块的搜索约定）。
+- **口径说明（不是静默回退）**：该臂明确取 **`reference`** —— 决策日收盘价，即 `3.1.0` 之前内核自推的
+  `curr_p`，因此候选得分与胜者 template/params 与旧行为**逐位相同**。**故意不采用 `next_open`**：那是
+  runner / 实盘的交付口径，不是搜索约定。
+- **不做的后果**：blend 族在每个候选上抛错并被计为 `-inf`，在搜索中**整体消失**，最终胜者选择随之失真
+  （若唯一候选则直接抛错中止）。
+- **Test 状态**：`pipeline/strategy_generator/tests/test_research_entry_cost_basis.py`（**6 项**）、
+  `pipeline/instrument_selection/tests/test_strategy_fit_entry_cost_basis.py`（**4 项**），覆盖 Series 口径
+  一致性、浅拷贝不污染、显式输入优先。
+
+## 90. 2026-12-08 退役 `execution_price="close"` 并删除实验性 fast 内核（零版本轴变动）
+
+- **修改日期**：2026-12-08
+- **版本轴变更**：无（成交口径收敛，不改策略信号语义；`BASE_VERSION` 已在第 86/87 节升至 `3.1.0`）。
+- **核心改动**：
+  1. **`common/allocation_backtester.py`**：`EXECUTION_PRICE_MODES` 收为
+     `("next_open", "next_vwap", "intraday_twap")`；新增 `RETIRED_EXECUTION_PRICE_MODES = ("close",)` 与
+     既定语退役错误文案；`_build_execution_price_plan` **优先拦截 `close`**（先于未知取值判定）；
+     `next_day_execution` 恒为 `True`；`run_allocation_backtest` / `build_entry_anchor_prices` /
+     `build_entry_cost_basis_prices` 默认值统一为 `next_open`，`close` 分支代码整段删除；`cost_anchor` 的
+     `fill` / `reference` 两臂**均保留**。
+  2. **CLI 默认值**：`backtester/run_backtest.py`、`pipeline/research_strategy/run_research_strategy.py` 的
+     `--execution-price` 默认改为 `next_open`；`pipeline/parity_harness.py` 仅接受 `next_open`，
+     传 `close` 抛 `ParityConfigError`，其它取值同样抛错。
+  3. **删除整文件（实验性 fast 内核及其基准/测试）**：
+     `common/allocation_backtester_fast.py`、`scripts/bench_allocation_backtester_fast.py`、
+     `common/tests/test_allocation_backtester_fast.py`。
+- **测试处置**：
+  - 原先断言「默认 close」的四组测试改为断言 `next_open`，并各自**新增**「显式传 `close` 必抛错」断言；
+  - 显式 `close` 夹具改为 `next_open`，断言按「信号日 ≠ 成交日」（成交落在下一根 bar）重写（涉及
+    `common/tests/test_ledger_parity.py`、`common/tests/test_cash_and_borrow_costs.py` 等）；
+  - 删除 `test_close_mode_arms_are_identical_by_construction_and_so_cannot_discriminate`
+    （`close` 退役后该判别探针**不可构造**）；
+  - `sha256` 快照按新口径重钉。
+- **性质说明（作废声明）**：既有 `close` 口径下产生的历史回测结果**作废**，需按 `next_open` 口径重跑
+  才能与当前内核对齐；同口径下的 `--cost-anchor reference` 消融结论仍可复现。
+
+## 91. 2026-12-08 「持仓」来源由调用方声明（`BaseBlendAllocationStrategy` `BASE_VERSION` `3.1.0` → `3.2.0`）
+
+- **修改日期**：2026-12-08
+- **版本轴变更**：`BaseBlendAllocationStrategy.BASE_VERSION` `3.1.0` → `3.2.0`
+  （向后兼容的**可选**参数扩展：不传 `held_symbols` 时行为与 `3.1.0` 逐位相同）；
+  各 blend 子类 `version` 不变（`chan_four_state_blend` 保持 `1.8.0`）。
+- **契约（owner 定义）**：**「持仓」的来源由调用方声明**，成本锚的强制范围必须跟随该声明。
+  - **实盘**：持仓 = 券商真实持仓（`broker_weight > 0` 且非现金腿）；
+  - **回测**：持仓 = 模拟账簿（引擎自身 `prev_w > 1e-4`）。
+- **核心改动**：
+  1. **`pipeline/research/blend/blend_base.py`**：新增可选输入 `params["held_symbols"]`，
+     读入即冻结为 `held_set = frozenset(...)`（`None` 表示「回测口径」）。止损入场锚定块
+     （`generate_weights` 日循环内 `prev_w > 1e-4` 分支）据此分两种语义：
+     - `held_set is None`（**回测**）：**完全不变** —— 每个 `prev_w > 1e-4` 标的必须从
+       `entry_cost_basis` 取到正成本，否则抛原 `ValueError("no operator cost basis for held symbol …")`。
+       回测提供的 Series 覆盖全部可能持仓标的，因此不受影响；
+     - `held_set` 提供（**实盘**）：只有 `s in held_set` 的标的强制要求成本（缺失/非正 → 抛**同一**错误）；
+       **不**在 `held_set` 内但被模拟账簿判定为持仓的标的，是「历史模拟仓位，仅供信号/冷却演算，
+       不产生真实下单」，因此没有操作员成本 —— 以 `curr_p`（`reference` 收盘口径）为锚，**不抛错**。
+     两条分支在下游汇合为同一套 `asset_peak_price = max(锚, curr_p)`、`asset_cooldown_until`、
+     regime 权重、sector throttle、vol targeting 记账，**只有锚值不同**：成本等于收盘时两臂权重逐位相同。
+  2. **`scripts/run_live_strategy.py`**：在注入 `_gen_params["entry_cost_basis"]` 的同一处写入
+     `_gen_params["held_symbols"] = sorted(held_set)`，`held_set` 复用既有
+     `held_symbols_for_cost_basis()`（仅正值持仓、排除现金腿）；**空仓时写空列表**（即「当前无持仓」，
+     引擎不抛错也不建锚）。`assert_operator_cost_basis_covers_held_book()` 不变（只针对真实持仓校验）；
+     kill-switch、错误文案、注入范围一概未动。
+- **性质说明**：这是**修复**宽 universe 实盘报错（实测 `600900.SH on 2024-02-23`
+  历史模拟持仓索要操作员成本）的根因，不是放宽 fail-closed：真实券商持仓缺成本仍在
+  `run_live_strategy.py` 的出票前门禁与本内核两道拦截处抛错。
+- **Test 状态**：新增 `pipeline/research_strategy/tests/test_blend_held_symbols_declaration.py`（**6 项**：
+  实盘影子仓收盘锚 / 实盘已声明缺成本抛错 / 回测口径回归保护（`None` 与省略两种）/ 空声明空成本正常返回 /
+  判别性双臂：`None` 抛错 vs 全覆盖声明不抛且末根 bar 目标权重 `check_exact=True` 逐位相同）。
+  版本断言同步更新：`pipeline/research_strategy/tests/test_blend_strategy_versioning.py`、
+  `common/tests/test_strategy_versioning.py`、`pipeline/research_strategy/tests/test_blend_policy_kernel.py`。
+  重打 dump：6 份 blend dump 均为 `3.2.0`，`chan_four_state_blend` 的
+  `blend_weighting_mode` 仍为 `regime_ic_ir_hybrid`（未被规范化）、`strategy_version` 仍为 `1.8.0`。
+
+## 92. 2026-12-08 风控状态来源显式化：`risk_book_source`（回测/实盘同一条止损路径，`BaseBlendAllocationStrategy` `BASE_VERSION` `3.2.0` → `3.3.0`）
+
+- **修改日期**：2026-12-08
+- **版本轴变更**：`BaseBlendAllocationStrategy.BASE_VERSION` `3.2.0` → `3.3.0`；
+  各 blend 子类 `version` 不变（`chan_four_state_blend` 保持 `1.8.0`）。
+  不传 `risk_book_source` 时默认 `engine_ledger`，回测权重/报错/侧信道与 `3.2.0` 逐位一致。
+- **目标契约（owner 定义）**：回测与实盘必须走**同一条风控状态路径**，只有「状态来源」不同：
+  - `params["risk_book_source"] = "engine_ledger"`（默认，回测）：状态来源 = 引擎逐 bar 模拟账簿；
+    成本来自 `params["entry_cost_basis"]`（标量或日期索引 Series，`next_open` 成交价）。
+  - `params["risk_book_source"] = "caller_book"`（实盘）：状态来源 = 调用方注入的真实账簿
+    `params["live_book"] = {sym: {"cost": float, "peak": float}}`。历史 bar **不产生任何风控状态变更**
+    （不建锚、不触发止损、不推进冷却/入场确认/扩仓确认），历史仅用于 regime IC、波动率、sleeve 权重；
+    **仅在决策 bar（最后一根）**用 `live_book` 播种锚与峰值并做一次止损判定。
+- **核心改动**：
+  1. **`pipeline/research/blend/blend_base.py`**：新增 `_asset_stop_verdict(...)` —— 止损/移动止损
+     数学的**唯一一份**实现（原 `atr_trailing` / `fixed_pct` / 结构 ZG-VAL 地板 / NPOC 保护整段迁入），
+     两条来源只负责喂入 `(entry, peak, close)`。新增 `_require_positive_operator_cost(...)` 统一
+     fail-closed 校验（`engine_ledger` 消息与 3.0.0/3.1.0 逐字相同）。
+     `engine_ledger` 路径的日循环代码保持原样；`caller_book` 路径跳过历史止损块、正常退出冷却块、
+     入场/扩仓确认块，在 `t == len(master_index) - 1` 播种 `cost/peak` 并调用同一次
+     `_asset_stop_verdict`，跌破者写 `asset_emergency_df` 并在共享的 cap/cooldown 执行环中清零
+     `raw_w`（**不写** `asset_cooldown_until`：真实再入场冷却属生命周期层）。
+     `held_symbols` 保留但降级：`caller_book` 下以 `live_book` 的键为唯一持仓集合。
+     未知 `risk_book_source` → `ValueError`。
+  2. **`scripts/run_live_strategy.py`**：注入点改为写 `_gen_params["risk_book_source"]="caller_book"`
+     与 `_gen_params["live_book"]`，**删除** `held_symbols` / `entry_cost_basis` 写入。
+     `live_book` 仅含真实持仓且非现金腿；`cost` 取 `resolve_operator_cost_basis` 的加权成本；
+     `peak` 取 `entry_cost_basis_source_date` 起至今日收盘价最大值，日期缺失时取 `max(cost, 当日收盘)`。
+     **峰值口径披露**：券商账本没有「峰值」概念，这里的 peak 是引擎移动止损所需的历史最高收盘的
+     重建近似，不是券商的真实成交记录。`assert_operator_cost_basis_covers_held_book()` 与错误文案不变；
+     空仓时 `live_book = {}` 且仍写 `risk_book_source`。
+- **parity 断言（关键机器检查）**：历史中从未触发止损/冷却的夹具下，引擎账簿在最后 bar 的状态
+  （持仓、成本、峰值）与 `live_book` 完全一致，两臂最后 bar 目标权重 `check_exact=True` 逐位相同；
+  同一夹具再把最后 bar 收盘压到 `cost × 0.92` 以下，两臂**同时**清零，证明决策 bar 的止损判定
+  走的是同一份数学。
+- **Test 状态**：新增 `pipeline/research_strategy/tests/test_blend_risk_book_source.py`
+  （caller_book 历史风控不参与 / 决策 bar 止损（90 清零、95 不清零）/ `live_book` 缺 cost 抛错并含标的 /
+  空簿正常出票 / 未知来源抛错 / parity `check_exact=True`）。版本断言同步更新
+  `pipeline/research_strategy/tests/test_blend_strategy_versioning.py`、
+  `common/tests/test_strategy_versioning.py`、`pipeline/research_strategy/tests/test_blend_policy_kernel.py`；
+  `pipeline/tests/test_live_cost_basis_injection.py` 改断言 `risk_book_source` + `live_book`。
+  重打 dump：6 份 blend dump 均为 `3.3.0`；`chan_four_state_blend`
+  `blend_weighting_mode` 仍为 `regime_ic_ir_hybrid`、`strategy_version` 仍为 `1.8.0`。
+
+## 93. 2026-12-08 实盘确认窗口回放：`caller_book` 恢复入场/扩仓/出场确认（`BaseBlendAllocationStrategy` `BASE_VERSION` `3.3.0` → `3.4.0`）
+
+- **修改日期**：2026-12-08
+- **版本轴变更**：`BaseBlendAllocationStrategy.BASE_VERSION` `3.3.0` → `3.4.0`；
+  各 blend 子类 `version` 不变（`chan_four_state_blend` 仍为 `1.8.0`）。
+- **owner 更正**：§92 把 `caller_book`（实盘）路径的确认块**整块关掉**是错的 ——
+  「实盘必须有引擎做出场/入场确认」。3.4.0 恢复入场、扩仓、出场三类确认，但**仍然不回放风控状态**。
+- **确认窗口 `W`**：`W = max(blend_min_entry_bars, guard_latency_bars)`（单 bar 计算处
+  `blend_base.py` 参数解析段，`confirm_window_bars`）。窗口 = **最后 `W` 根 bar**（含决策 bar）；
+  只回放窗口内的 bar，`W` 之前的 bar 不参与任何确认计数。
+- **窗口内的 raw 目标不另起公式**：每个 bar 的 `raw_w` 就是主路径已经算出的那一行
+  （sleeve 合成 + 全部 veto / cap / vol-targeting 之后），仅缓存最后 `W` 行；逐 bar 更新计数器。
+- **入场确认（实盘生效）**：候选标的需要窗口末尾连续 `blend_min_entry_bars` 根 bar 满足
+  `raw target >= entry_threshold`，才在决策 bar 给出非零目标；否则决策 bar 目标强制 0，
+  并在零请求侧信道记为 `ENTRY_PENDING`（「待确认」，不是报错）。日循环内的
+  volume/breadth 共振快速通道与 Wyckoff Spring 快速入场**故意不在实盘回放** ⇒ 实盘入场永远不会
+  比同参数回测更快（fail-safe 方向）。
+- **扩仓确认（实盘生效）**：已持仓标的若要求 `target - prev >= blend_min_weight_change`，
+  同样需要窗口末尾连续 `blend_min_entry_bars` 根 bar 的扩仓信号；未达则把目标压回当前权重。
+  仅当引擎账簿在上一 bar 确实持仓（`prev_w > 1e-4`）时才判定 —— `live_book` 有仓但仿真簿无仓的
+  标的没有可比基准，不得被压回 0（那等于凭空清掉真实持仓）。
+- **出场确认（实盘生效）**：`live_book` 已持仓标的从窗口**尾部**数连续零信号 bar：
+  未达 `guard_latency_bars` ⇒ **不清仓**，决策 bar 目标冻结为当前权重（与惰性核的冻结语义一致，
+  行不变 ⇒ 稀疏帧为 NaN，不产生交易指令）；达到 ⇒ 决策 bar 显式清零离场。
+- **已持仓视为入场已确认**：`entry_signal_bars` 直接置为 `min_entry_bars`，杜绝把存量仓位
+  判成「待确认」；其 `exit_streak` 从窗口尾部零信号数起算。
+- **风控状态仍不回放（保持 3.3.0）**：历史 bar 不建锚、不触发止损、不推进 `asset_cooldown_until`；
+  止损只在决策 bar 用 `live_book` 的 `cost`/`peak` 判一次，跌破者经
+  `caller_book_stop_zero` 在共享 cap/cooldown 执行环清零，且**优先于**出场确认（止损判定永不被
+  「冻结」救回）。
+- **历史不足 `W` ⇒ fail-safe**：不建仓、不抛错、也不发布 `ENTRY_PENDING` 假信号；
+  已持仓标的冻结当前权重（窗口证据不足时不得盲目清仓），决策 bar 止损仍生效。
+- **回测 parity**：不传 `risk_book_source` 时仍为 `engine_ledger`，权重 / 报错文案 / 侧信道与
+  `3.3.0` 逐位一致（`engine_ledger` 的逐 bar 确认块代码未改）。
+- **Test 状态**：新增 `pipeline/research_strategy/tests/test_blend_caller_book_confirmations.py`
+  （入场：仅末 bar 满足 ⇒ 决策 bar 为 0 且记 `ENTRY_PENDING`；连续 `min_entry_bars` 根 ⇒ 非零。
+  出场：尾部 1 根零 ⇒ 冻结不清仓；尾部 2 根零 ⇒ 清零。风控不回放：窗口前的历史止损不杀持仓。
+  决策 bar 止损仍清零。历史不足 `W` ⇒ 不建仓、不抛错、无假 pending。
+  `risk_book_source` 省略与显式 `engine_ledger` 逐位相同）。
+  版本断言同步更新 `pipeline/research_strategy/tests/test_blend_strategy_versioning.py`、
+  `common/tests/test_strategy_versioning.py`、`pipeline/research_strategy/tests/test_blend_policy_kernel.py`。
+  重打 dump：6 份 blend dump 均为 `3.4.0`；`chan_four_state_blend` 的
+  `blend_weighting_mode` 仍为 `regime_ic_ir_hybrid`（未被规范化）、`strategy_version` 仍为 `1.8.0`。
+- **已知口径缺口（待裁决，未在本轮改动）**：①窗口内的 sleeve 权重由主循环逐 bar 重算，而
+  regime IC / 自适应权重依赖引擎自己那条模拟 NAV 路径；实盘账户与仿真账簿如果早已分叉，
+  窗口内的「连续满足」是引擎视角的一致性判定，不是券商视角的回放。
+  ②`held_bars` / `exit_streak` 未用 `live_book` 的建仓日补齐（`live_book` 只带 `cost`/`peak`），
+  真实持仓的实际持有天数在实盘路径上不可见。
+
+## 94. 2026-12-08 实盘峰值窗口起点改判为「当前持仓批次首日」（`scripts/run_live_strategy.py`）
+
+**问题**：`live_book[sym]["peak"]` 的窗口起点此前取 `entry_cost_basis_source_date`（成本记录日）。
+成本表持久化且时间无界（`resolve_operator_cost_basis`：「Removing it is the ONLY way to change it」），
+只有标的不再出现在上一轮交付账本（`post_holdings`）时才被 `prune_operator_cost_basis` 丢弃。
+因此部分减仓（`300394` 11-30 由 200 降至 100、从未归零）、账本残留、`held_symbols=None`
+（账面未知时故意不清空）或后续重新录入成本，都会使 `source_date` 早于当前批次真实建仓日，
+把**上一批次**的高点并入 `peak`，抬高吊灯止损锚点，使尚未亏损的仓位被提前砍出。
+
+**新口径**：峰值窗口起点 = 该标的**最近一次 0→正 股数转移日**。
+1. 自 `as_of` 往前遍历 run 归档（`<root>/<strategy>/<universe>/<date>/[<HHMMSS>]` 或扁平
+   `<parent>/<date>/`），逐日读取该标的股数；账本来源权威降序为 `post_holdings.json` →
+   `account_state.json::holdings` → `holdings.json`（当日输入账本）；
+2. 遇到股数为 0 或该标的不在当日账本即停止，其后第一个正股数日即批次起点；若最新归档已是 0，
+   批次起点 = `as_of` 本身；
+3. 无交易日上限，命中即停；`peak = max(该窗口内收盘价)`，`peak` 与 `cost` 的关系沿用
+   `BASE_VERSION 3.3.0/3.4.0` 现行行为；
+4. `entry_cost_basis_source_date` 不再参与窗口计算，也不再作为退化路径。
+
+**失败关闭**：新增 `BatchStartUndeterminedError`，两种情形拒绝出票（一次性列出全部受影响标的，
+含 `as_of`、已回溯范围、原因与补救路径；不产生票面/账簿产物，非零退出）：归档不可读/缺失/结构异常；
+回溯至归档最早日期仍始终为正（无 0 仓位边界，属数据不一致）。
+
+**旁支处理**：整票作废轮视为账本未变而跳过；个股作废则该腿顺延。
+
+**未改动**：`pipeline/research/blend/blend_base.py`（`BASE_VERSION` 不变）、任何策略类 `version`、
+ERS/因子口径、本文件以外文档。
+
+**测试**：新增 `pipeline/tests/test_live_peak_window_batch_start.py`（16 例）；17 个实盘夹具补种
+最小可读归档，断言未放宽。`pipeline/tests` 1889 passed / 1 skipped；
+`pipeline/research_strategy/tests` 694 passed / 1 xfailed；`web/livetrading/tests` 574 passed / 1 skipped。

@@ -920,7 +920,43 @@ def test_execution_service_synthetic_runs(temp_workspace):
     ), f"gate_code {gate_code} does not belong to directive {health_res['health_report']['directive']}"
 
     # 2. Stage 2 Live Deployment
-    initial_holdings = {"601872.SH": 1000}
+    # Both universe symbols are held so the inherited cost basis below covers the ENGINE's
+    # whole simulated book as well as the broker's (see the contract note by the sidecar).
+    initial_holdings = {"601872.SH": 100, "300394.SZ": 100}
+    # (2026-12-08, `BASE_VERSION 3.0.0`) the operator's weighted cost basis is a MANDATORY
+    # model input (`params["entry_cost_basis"]`): a HELD symbol without one refuses to
+    # ticket. Enter it exactly where the UI does -- the manual holdings sidecar
+    # (`operator_holdings.json.entry_prices`) -- on the PREVIOUS session, so this round
+    # inherits it (`sidecar_backfill`) instead of being marked as an operator manual
+    # correction of TODAY's book (which would change `holdings_source` below).
+    #
+    # NOTE the two symbols: the ENGINE'S demand follows its own simulated book over the
+    # whole run window, not only the broker's book (it anchors any symbol whose prior-bar
+    # target weight is non-zero, e.g. 300394.SZ from 2024-03-13 on), and the live path only
+    # injects costs for symbols the operator actually holds. `60.0` is below every synthetic
+    # close (the provider's band is ~80-120), so no anchor can fire a stop: this test pins
+    # end-to-end synthetic plumbing, not a stop verdict.
+    strat_key, univ_key, _strat_name, _univ_name = storage.resolve_keys(
+        strategy_file=strategy_file, custom_symbols=custom_symbols
+    )
+    # (2026-12-08) The peak-window start is resolved from the run archive and the run
+    # refuses to ticket when no 0 -> positive boundary exists. This is a FIRST-deployment
+    # fixture (nothing is archived before `val_date`), so declare the book FLAT on an old
+    # session: the current batch visibly starts at `as_of`. Contract pinned in
+    # `pipeline/tests/test_live_peak_window_batch_start.py`.
+    _seed_dir = os.path.join(
+        storage.archive_dir, strat_key, univ_key, "2000-01-03"
+    )
+    os.makedirs(_seed_dir, exist_ok=True)
+    with open(os.path.join(_seed_dir, "account_state.json"), "w", encoding="utf-8") as f:
+        json.dump({"as_of_date": "2000-01-03", "holdings": {}}, f)
+    storage.save_holdings(
+        dict(initial_holdings),
+        date_str="2024-05-09",
+        strategy_key=strat_key,
+        universe_key=univ_key,
+        entry_prices={symbol: 60.0 for symbol in initial_holdings},
+    )
     deploy_res = service.run_live_deploy(
         strategy_file=strategy_file,
         custom_symbols=custom_symbols,
@@ -2081,6 +2117,17 @@ def test_same_day_rerun_idempotency(temp_workspace):
         universe_key=prior_univ_key,
     )
     prior_run_dir = storage.get_run_dir(prior_strat_key, prior_univ_key, "2024-05-09")
+    # (2026-12-08) The peak-window start is resolved from the run archive and the run
+    # refuses to ticket when no 0 -> positive boundary exists. Nothing older than the
+    # 2024-05-09 snapshot is archived here, so declare the book FLAT on an old session:
+    # the current batch visibly starts at `as_of`. Contract pinned in
+    # `pipeline/tests/test_live_peak_window_batch_start.py`.
+    _seed_dir = os.path.join(
+        storage.archive_dir, prior_strat_key, prior_univ_key, "2000-01-03"
+    )
+    os.makedirs(_seed_dir, exist_ok=True)
+    with open(os.path.join(_seed_dir, "account_state.json"), "w", encoding="utf-8") as f:
+        json.dump({"as_of_date": "2000-01-03", "holdings": {}}, f)
     # `summary.json` is what makes the directory a listed RUN (an `account_state.json`
     # alone is not in `list_runs`' artifact set), i.e. a real prior session.
     storage._save_json(
@@ -2149,7 +2196,23 @@ def test_same_day_rerun_idempotency(temp_workspace):
     # -------------------------------------------------------------
     # 3. Stage 2 Live Deploy - Run 1
     # -------------------------------------------------------------
-    initial_holdings = {"601872.SH": 1000}
+    # (2026-12-08, `BASE_VERSION 3.0.0`) the operator's weighted cost basis is a MANDATORY
+    # model input: a held symbol without one refuses to ticket, and the ENGINE anchors every
+    # symbol its own simulated book holds over the run window (300394.SZ included). Both
+    # universe symbols are therefore held, with costs entered on the PREVIOUS session (the
+    # UI's "save holdings" sidecar) so today's round INHERITS them instead of being marked as
+    # an operator manual correction (which would change `holdings_source` below).
+    initial_holdings = {"601872.SH": 100, "300394.SZ": 100}
+    cost_strat_key, cost_univ_key, _csn, _cun = storage.resolve_keys(
+        strategy_file=strategy_file, custom_symbols=custom_symbols
+    )
+    storage.save_holdings(
+        dict(initial_holdings),
+        date_str="2024-05-09",
+        strategy_key=cost_strat_key,
+        universe_key=cost_univ_key,
+        entry_prices={symbol: 60.0 for symbol in initial_holdings},
+    )
     dep1 = service.run_live_deploy(
         strategy_file=strategy_file,
         custom_symbols=custom_symbols,

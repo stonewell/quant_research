@@ -132,9 +132,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
                         "own default, so the Sharpe/CAGR printed here is measured under the same "
                         "execution constraints as the official backtest. Turn it off only to reproduce "
                         "a pre-lifecycle number.")
-    p.add_argument("--execution-price", type=str, default="close",
-                   choices=["close", "next_open", "next_vwap", "intraday_twap"],
-                   help="Execution price mode passed to run_allocation_backtest (default: close).")
+    p.add_argument("--execution-price", type=str, default="next_open",
+                   choices=["next_open", "next_vwap", "intraday_twap"],
+                   help="Execution price mode passed to run_allocation_backtest (default: "
+                        "next_open). The pre-B3.1 signal-day fill ('close') was RETIRED on "
+                        "2026-12-08.")
     add_data_provider_cli_args(p, default_provider="synthetic", no_cache_help="Disable local DuckDB caching of fetched data")
     return p
 
@@ -495,6 +497,21 @@ def main():
             if not vaa_canary_bars:
                 vaa_canary_bars = None
 
+    # (CA2, 2026-12-08) The blend risk-control stop anchor side channel: the
+    # per-bar EXECUTION prices of this run (the next session's open/VWAP/TWAP).
+    # Built ONCE, before any `generate_weights`, because that is when the blend
+    # kernel demands it --
+    # it anchors a held symbol's stop ladder on what was actually paid, and a held
+    # symbol with no basis fails closed. Non-blend templates simply ignore the key.
+    from common.allocation_backtester import build_entry_cost_basis_prices
+
+    _entry_cost_basis_bars = build_entry_cost_basis_prices(
+        universe, execution_price=args.execution_price
+    )
+    _entry_cost_basis = (
+        _entry_cost_basis_bars.to_dict("series") if not _entry_cost_basis_bars.empty else {}
+    )
+
     for strat_name, strat_obj in strategies_to_run.items():
         spec_summary = strat_obj.explain_weights()
         print("=" * 80)
@@ -508,6 +525,8 @@ def main():
             gen_params["market"] = resolved_market
         if vaa_canary_bars is not None:
             gen_params["chan_vaa_canary_bars"] = vaa_canary_bars
+        if _entry_cost_basis:
+            gen_params["entry_cost_basis"] = _entry_cost_basis
         target_weights = strat_obj.generate_weights(universe, gen_params) if gen_params else strat_obj.generate_weights(universe)
 
         backtest_res = run_allocation_backtest(

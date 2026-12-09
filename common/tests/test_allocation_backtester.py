@@ -59,10 +59,14 @@ def test_allocation_backtester_overlapping_date_ranges_still_runs():
 
 
 def test_rebalance_report_columns_and_reconciliation():
-    idx = pd.bdate_range("2020-01-01", periods=3)
+    # FOUR bars, not three: `execution_price="close"` was retired (2026-12-08),
+    # so the instruction printed on idx[0] is QUEUED and filled on idx[1], and
+    # the second instruction on idx[2] fills on idx[3]. The fixture keeps the
+    # same economics (`A` doubles on the bar the second instruction is emitted).
+    idx = pd.bdate_range("2020-01-01", periods=4)
     universe = {
-        "A": make_df([100.0, 200.0, 200.0], start="2020-01-01"),
-        "B": make_df([100.0, 100.0, 100.0], start="2020-01-01"),
+        "A": make_df([100.0, 100.0, 200.0, 200.0], start="2020-01-01"),
+        "B": make_df([100.0, 100.0, 100.0, 100.0], start="2020-01-01"),
     }
 
     target_weights = pd.DataFrame(np.nan, index=idx, columns=["A", "B"])
@@ -84,30 +88,32 @@ def test_rebalance_report_columns_and_reconciliation():
     from common.allocation_backtester import REBALANCE_REPORT_COLUMNS
     assert list(rebal_df.columns) == REBALANCE_REPORT_COLUMNS
 
-    # Day 0 trades: 2 BUY trades. EXPECTATIONS REVISED for the B1.1 cash-funded
-    # entry fix: a 0.5 target of 100,000 is 499 whole shares a side, because the
-    # affordable notional is capital/(1+fee) = 99,850.22, not the full 100,000
-    # with the fee left as a negative cash balance (the old 500-share fills).
-    # Disclosed old -> new: trade_value 50,000 -> 49,900, shares 500 -> 499,
-    # equity[0] 99,850 (100,000 of holdings against -150 of cash) -> 99,850.3
-    # (99,800 of holdings against +50.30 of cash), day-0 cost 150 -> 149.7.
+    # First rebalance row: 2 BUY trades, booked on the EXECUTION date (idx[1]).
+    # The B1.1 cash-funded rule still holds: each leg is sized against the
+    # execution bar's mark and the fee has to be payable out of the same cash,
+    # so A gets the whole 50,000 (500 shares) and B gets what is left after the
+    # fee (49,800 -> 498 shares). Day 0 itself is ALL CASH under `next_open`.
     day0_trades = rebal_df[rebal_df["rebalance_id"] == 1]
     assert len(day0_trades) == 2
+    assert set(day0_trades["date"]) == {idx[1].strftime("%Y-%m-%d")}
     assert set(day0_trades["action"]) == {"BUY"}
     assert (day0_trades["prior_weight"] == 0.0).all()
     assert (day0_trades["prior_shares"] == 0.0).all()
     assert (day0_trades["target_weight"] == 0.5).all()
-    assert (day0_trades["trade_value"] == 49_900.0).all()
-    assert (day0_trades["shares"] == 499.0).all()
-    np.testing.assert_allclose(res["equity_curve"]["equity"].iloc[0], 99_850.3)
+    a0 = day0_trades[day0_trades["symbol"] == "A"].iloc[0]
+    b0 = day0_trades[day0_trades["symbol"] == "B"].iloc[0]
+    assert a0["trade_value"] == 50_000.0 and a0["shares"] == 500.0
+    assert b0["trade_value"] == 49_800.0 and b0["shares"] == 498.0
+    np.testing.assert_allclose(res["equity_curve"]["equity"].iloc[0], 100_000.0)
+    np.testing.assert_allclose(res["equity_curve"]["equity"].iloc[1], 99_850.3)
 
-    # Total Day 0 cost reconciliation: costs are charged on the FILLED notional
-    # (two 49,900 legs at 0.15%), which is now less than the capital because the
-    # fee must also be payable out of it.
+    # Total entry cost reconciliation: costs are charged on the FILLED notional
+    # (a 50,000 leg and a 49,800 leg at 0.15%), which is less than the capital
+    # because the fees must also be payable out of it.
     expected_day0_cost = day0_trades["trade_value"].sum() * (comm_pct + slip_pct)
     np.testing.assert_allclose(day0_trades["total_cost"].sum(), expected_day0_cost)
 
-    # Day 2 trades: 1 SELL (A) and 1 BUY (B)
+    # Second rebalance row (fills idx[3]): 1 SELL (A) and 1 BUY (B)
     day2_trades = rebal_df[rebal_df["rebalance_id"] == 2]
     assert len(day2_trades) == 2
 
@@ -117,20 +123,19 @@ def test_rebalance_report_columns_and_reconciliation():
     assert a_trade["action"] == "SELL"
     assert b_trade["action"] == "BUY"
 
-    # Pre-rebalance weights were 2/3 (A) and 1/3 (B) due to A doubling on day 1.
-    # B1.1 ledger note: the day-0 entry is FUNDED (notional + fee <= cash), so
-    # equity[0] = 99,850.3 for 99,800 of holdings and the weights are positions
-    # / equity -- 99,800/149,750.3 and 49,900/149,750.3 -- not the force-written
-    # target instruction and no longer inflated by an unfunded fee ratio.
-    # Disclosed old -> new: pre_equity 149,850 -> 149,750.3 (the old book held
-    # 100,000 of A/B against -150 of cash; this one holds 99,800 against +50.3).
-    pre_equity = 149_750.3  # 99,800 holdings + 50.3 cash, then +49,900 mark-up on A
+    # Pre-rebalance weights were ~2/3 (A) and ~1/3 (B) because A doubled between
+    # the entry and this fill. B1.1 ledger note: the entry is FUNDED (notional +
+    # fee <= cash), so equity[1] = 99,850.3 for 99,800 of holdings, and the
+    # weights are positions / equity -- 100,000/149,850.3 and 49,800/149,850.3 --
+    # not the force-written target instruction and not inflated by an unfunded
+    # fee ratio.
+    pre_equity = 149_850.3  # 500 x A@200 + 498 x B@100 + 50.3 cash
     np.testing.assert_allclose(a_trade["portfolio_equity"], pre_equity)
     np.testing.assert_allclose(b_trade["portfolio_equity"], pre_equity)
-    np.testing.assert_allclose(a_trade["prior_weight"], 99_800.0 / pre_equity)
-    np.testing.assert_allclose(b_trade["prior_weight"], 49_900.0 / pre_equity)
-    np.testing.assert_allclose(a_trade["weight_change"], 0.5 - 99_800.0 / pre_equity)
-    np.testing.assert_allclose(b_trade["weight_change"], 0.5 - 49_900.0 / pre_equity)
+    np.testing.assert_allclose(a_trade["prior_weight"], 100_000.0 / pre_equity)
+    np.testing.assert_allclose(b_trade["prior_weight"], 49_800.0 / pre_equity)
+    np.testing.assert_allclose(a_trade["weight_change"], 0.5 - 100_000.0 / pre_equity)
+    np.testing.assert_allclose(b_trade["weight_change"], 0.5 - 49_800.0 / pre_equity)
 
     # Mathematical consistency: sum of trade values / equity equals turnover.
     # The two differ only by whole-share granularity AND the cash cap on the B
@@ -380,34 +385,38 @@ def test_min_weight_change_suppresses_passive_drift_rebalance():
     # A subsequent rebalance date targeting [0.50, 0.50] has delta ~1%.
     # With min_weight_change=0.02, passive drift adjustment is suppressed (0 trades).
     # Full liquidation (target=0.0) is still executed.
-    idx = pd.bdate_range("2020-01-01", periods=4)
+    # FIVE bars: `close` was retired (2026-12-08), so each instruction row is
+    # filled one session LATER -- row 0 on idx[1], row 1 on idx[2], row 2 on
+    # idx[3]. The dates asserted below are those EXECUTION dates.
+    idx = pd.bdate_range("2020-01-01", periods=5)
     universe = {
-        "A": make_df([10.0, 10.4, 10.4, 10.4], start="2020-01-01"),
-        "B": make_df([10.0, 10.0, 10.0, 10.0], start="2020-01-01"),
+        "A": make_df([10.0, 10.4, 10.4, 10.4, 10.4], start="2020-01-01"),
+        "B": make_df([10.0, 10.0, 10.0, 10.0, 10.0], start="2020-01-01"),
     }
     target_weights = pd.DataFrame(np.nan, index=idx, columns=["A", "B"])
-    # Day 0: Initial allocation 50/50
+    # Day 0: Initial allocation 50/50 (fills idx[1])
     target_weights.iloc[0] = [0.50, 0.50]
-    # Day 1: Target row present with 50/50 (drift is ~1.9%)
+    # Day 1: Target row present with 50/50 (drift is ~1.9%; fills idx[2])
     target_weights.iloc[1] = [0.50, 0.50]
-    # Day 2: Full exit of A (target=0.0, B=1.0)
+    # Day 2: Full exit of A (target=0.0, B=1.0; fills idx[3])
     target_weights.iloc[2] = [0.0, 1.0]
 
-    # Without drift suppression: Day 1 generates trades to correct minor drift
+    # Without drift suppression: the idx[1] instruction generates trades to
+    # correct the minor drift when it fills on idx[2].
     res_no_thresh = run_allocation_backtest(universe, target_weights, min_weight_change=0.0)
     trades_no_thresh = res_no_thresh["rebalance_report"]
-    # Rebalance on Day 1 was executed
-    day1_trades_no = trades_no_thresh[trades_no_thresh["date"] == idx[1].strftime("%Y-%m-%d")]
-    assert len(day1_trades_no) > 0
+    drift_trades_no = trades_no_thresh[trades_no_thresh["date"] == idx[2].strftime("%Y-%m-%d")]
+    assert len(drift_trades_no) > 0
 
-    # With drift suppression min_weight_change=0.03: Day 1 drift is suppressed (< 3%), Day 2 exit succeeds
+    # With drift suppression min_weight_change=0.03: the drift is suppressed
+    # (< 3%) on its execution bar, while the full exit still executes.
     res_thresh = run_allocation_backtest(universe, target_weights, min_weight_change=0.03)
     trades_thresh = res_thresh["rebalance_report"]
-    day1_trades_yes = trades_thresh[trades_thresh["date"] == idx[1].strftime("%Y-%m-%d")]
-    assert len(day1_trades_yes) == 0  # Drift suppressed!
+    drift_trades_yes = trades_thresh[trades_thresh["date"] == idx[2].strftime("%Y-%m-%d")]
+    assert len(drift_trades_yes) == 0  # Drift suppressed!
 
-    # Day 2 full liquidation of A must execute even though prior_s != 0
-    day2_trades = trades_thresh[trades_thresh["date"] == idx[2].strftime("%Y-%m-%d")]
+    # The full liquidation of A must execute even though prior_s != 0.
+    day2_trades = trades_thresh[trades_thresh["date"] == idx[3].strftime("%Y-%m-%d")]
     assert len(day2_trades) > 0
     assert any(tr["symbol"] == "A" and tr["action"] == "SELL" and tr["target_weight"] == 0.0 for _, tr in day2_trades.iterrows())
 
@@ -415,49 +424,49 @@ def test_min_weight_change_suppresses_passive_drift_rebalance():
 def test_suspension_guard():
     """B1.3: Volume <= 0 / missing Volume blocks BOTH directions, with a trace.
 
-    Day 0 goes all-in A (tradable). Day 1 instructs the standard rotation --
-    sell half of A and buy B -- but A prints Volume=0 (halted) and B has no
-    bar at all (NaN Volume). Under the pre-B1.3 engine both legs filled at the
-    last print, i.e. a "ghost trade" through a suspension; the assertions
-    below (no report row dated day 1, equity frozen, two suspension events)
-    all fail on that old behaviour.
+    The instruction on idx[0] goes all-in A and fills on idx[1] (tradable). The
+    idx[1] instruction rotates -- sell half of A and buy B -- and fills on
+    idx[2], where A prints Volume=0 (halted) and B has no bar at all (NaN
+    Volume). Under the pre-B1.3 engine both legs filled at the last print, i.e.
+    a "ghost trade" through a suspension; the assertions below (no report row
+    dated idx[2], equity frozen, two suspension events) all fail on that old
+    behaviour. `close` mode was retired (2026-12-08), so idx[2] is the EXECUTION
+    date of the idx[1] instruction, not idx[1] itself.
     """
     idx = pd.bdate_range("2020-01-01", periods=5)
     a = make_df([100.0] * 5, start="2020-01-01")
-    a["Volume"] = [1e6, 0.0, 0.0, 1e6, 1e6]      # halted on days 1-2
+    a["Volume"] = [1e6, 1e6, 0.0, 1e6, 1e6]      # halted on the rotation's fill bar
     b = make_df([10.0] * 5, start="2020-01-01")
-    b["Volume"] = [1e6, np.nan, 1e6, 1e6, 1e6]   # no volume print on day 1
+    b["Volume"] = [1e6, 1e6, np.nan, 1e6, 1e6]   # no volume print on that same bar
     universe = {"A": a, "B": b}
 
     target_weights = pd.DataFrame(np.nan, index=idx, columns=["A", "B"])
-    target_weights.iloc[0] = [1.0, 0.0]   # day 0: all-in A
-    target_weights.iloc[1] = [0.5, 0.5]   # day 1: rotate, but both are suspended
-    target_weights.iloc[3] = [0.5, 0.5]   # day 3: both live again -> executes
+    target_weights.iloc[0] = [1.0, 0.0]   # fills idx[1]: all-in A
+    target_weights.iloc[1] = [0.5, 0.5]   # fills idx[2]: rotate, but both suspended
 
     res = run_allocation_backtest(universe, target_weights, initial_capital=100_000.0)
     report = res["rebalance_report"]
     susp = res["suspension_report"]
 
-    day1 = str(idx[1].date())
+    halt_day = str(idx[2].date())
     # Nothing may fill through a suspension, in EITHER direction.
-    assert day1 not in set(report["date"])
+    assert halt_day not in set(report["date"])
     # ...but the refusal is on the record, not silently skipped.
     assert list(susp.columns) == [
         "date", "symbol", "action", "reason", "volume", "target_weight",
     ]
-    day1_susp = susp[susp["date"] == day1]
-    assert len(day1_susp) == 2
-    assert set(zip(day1_susp["symbol"], day1_susp["action"])) == {("A", "SELL"), ("B", "BUY")}
-    reasons = dict(zip(day1_susp["symbol"], day1_susp["reason"]))
+    halt_susp = susp[susp["date"] == halt_day]
+    assert len(halt_susp) == 2
+    assert set(zip(halt_susp["symbol"], halt_susp["action"])) == {("A", "SELL"), ("B", "BUY")}
+    reasons = dict(zip(halt_susp["symbol"], halt_susp["reason"]))
     assert reasons == {"A": "volume_zero", "B": "volume_missing"}
 
     # Flat prices + zero fills => equity and holdings freeze across the halt.
     equity = res["equity_curve"]["equity"]
-    assert equity.iloc[1] == pytest.approx(equity.iloc[0])
-    assert equity.iloc[2] == pytest.approx(equity.iloc[0])
+    assert equity.iloc[2] == pytest.approx(equity.iloc[1])
     weights = res["actual_weights"]
-    assert weights.iloc[1]["A"] == pytest.approx(weights.iloc[0]["A"])
-    assert weights.iloc[1]["B"] == 0.0
+    assert weights.iloc[2]["A"] == pytest.approx(weights.iloc[1]["A"])
+    assert weights.iloc[2]["B"] == 0.0
 
     # The deferred instruction is honoured once both names trade again.
     day3 = report[report["date"] == str(idx[3].date())]
@@ -498,19 +507,24 @@ def test_st_stock_price_limit_is_five_percent():
     # Foreign tickers are never re-banded by a stray "ST" substring.
     assert _get_china_price_limit("SPY", "ST Best Inc") == 1.0
 
-    # Behavioural half: a +5.2% close ON the high is limit-locked for an ST
-    # name (5% band) but an ordinary +5.2% day for a normal 10% name.
-    idx = pd.bdate_range("2023-01-01", periods=2)
-    px = [10.0, 10.52]
-    df = pd.DataFrame({"Open": px, "High": px, "Low": px, "Close": px, "Volume": [1e5] * 2}, index=idx)
+    # Behavioural half: a bar that OPENS +5.2% on its high is limit-locked for
+    # an ST name (5% band) but an ordinary +5.2% day for a normal 10% name.
+    # The band is tested on the EXECUTION bar, and `close` was retired
+    # (2026-12-08), so the instruction is printed on idx[1] and filled on idx[2]
+    # -- the bar that opens above the ST band.
+    idx = pd.bdate_range("2023-01-01", periods=3)
+    px = [10.0, 10.0, 10.52]
+    df = pd.DataFrame({"Open": px, "High": px, "Low": px, "Close": px, "Volume": [1e5] * 3}, index=idx)
     universe = {"600000.SH": df}
     target_weights = pd.DataFrame(np.nan, index=idx, columns=["600000.SH"])
-    target_weights.iloc[1] = [0.5]  # BUY on the +5.2% day
+    target_weights.iloc[1] = [0.5]  # fills on the +5.2% bar
 
     st_res = run_allocation_backtest(
         universe, target_weights, china_trading=True, name_map={"600000.SH": "ST浦发"}
     )
     assert st_res["rebalance_report"].empty, "ST limit-up (+5%) must block the buy"
+    # ...and the refusal is traced as a board lock, not a silent skip.
+    assert "open_limit_up" in set(st_res["deferral_report"]["reason"])
 
     normal_res = run_allocation_backtest(
         universe, target_weights, china_trading=True, name_map={"600000.SH": "浦发银行"}
@@ -596,16 +610,17 @@ def test_minimal_metrics_equivalence():
 
 
 # --------------------------------------------------------------------------- #
-# Task B3.1 -- execution-price modes (close | next_open | next_vwap |
-# intraday_twap), signal/execution date separation and deferral tracing.
+# Task B3.1 -- execution-price modes (next_open | next_vwap | intraday_twap;
+# `close` RETIRED 2026-12-08), signal/execution date separation and deferral
+# tracing.
 # --------------------------------------------------------------------------- #
 def _gap_fixture():
     """Two names, one rebalance instruction printed on the close of `idx[2]`,
     and a +10% OVERNIGHT GAP on the next session's open (idx[3]).
 
-    `close` mode therefore buys A at 100 (idx[2]'s close) while `next_open`
-    buys the very same instruction at 110 (idx[3]'s open) -- the exact
-    difference an overnight gap makes, with no fees so the arithmetic is exact.
+    The instruction is filled at idx[3]'s open of 110, not at idx[2]'s close of
+    100 -- the exact difference an overnight gap makes, with no fees so the
+    arithmetic is exact.
     """
     idx = pd.bdate_range("2020-01-01", periods=6)
     a = pd.DataFrame({
@@ -638,20 +653,21 @@ def _assert_ledger_identities(res, symbols):
     assert (res["rebalance_report"]["total_cost"] >= 0).all()
 
 
-def test_execution_price_close_mode_is_bit_identical():
-    """The DEFAULT path must be the pre-B3.1 engine, bit for bit.
+def test_execution_price_default_is_next_open():
+    """The DEFAULT path is `next_open`, bit for bit.
 
-    `execution_price="close"` and the omitted argument are the same code path,
-    and their two large frames, equity curve and every scalar metric must agree
-    with ZERO tolerance (rtol=0, atol=0). The GOLDEN DIGEST below pins the
-    default path's actual numbers: it was computed before this task's edit and
-    would change if B3.1 ever leaked into the close path.
+    The omitted argument and an explicit `execution_price="next_open"` are the
+    same code path, and their two large frames, equity curve and every scalar
+    metric must agree with ZERO tolerance (rtol=0, atol=0). The GOLDEN numbers
+    below pin the default path's actual values, captured after
+    `execution_price="close"` was RETIRED (2026-12-08): any later drift in the
+    default execution path changes them.
     """
     universe, target_weights = _equivalence_fixture()
 
     default = run_allocation_backtest(universe, target_weights, initial_capital=100_000.0, min_shares=10)
     explicit = run_allocation_backtest(
-        universe, target_weights, initial_capital=100_000.0, min_shares=10, execution_price="close",
+        universe, target_weights, initial_capital=100_000.0, min_shares=10, execution_price="next_open",
     )
 
     np.testing.assert_allclose(
@@ -666,25 +682,25 @@ def test_execution_price_close_mode_is_bit_identical():
     for key in _MINIMAL_COMPARED_KEYS:
         np.testing.assert_allclose(explicit[key], default[key], rtol=0, atol=0, err_msg=key)
 
-    # `close` mode can never defer anything: it fills on the signal bar itself.
-    assert default["deferral_report"].empty
     assert list(default["deferral_report"].columns) == [
         "signal_date", "execution_date", "symbol", "action", "reason",
         "execution_price", "target_weight",
     ]
-    assert default["execution_price"] == "close"
+    assert default["execution_price"] == "next_open"
+    # Nothing was deferred on this fixture: every instruction has a tradable
+    # next session, so the report is present-but-empty.
+    assert default["deferral_report"].empty
 
-    # Golden numbers of the DEFAULT path (frozen pre-B3.1 values, verified
-    # against a snapshot taken before this task's edit; see
-    # `_equivalence_fixture`). Disclosed: these are expected values, not a
-    # tolerance -- any drift means the close path changed.
+    # Golden numbers of the DEFAULT path (`next_open`, 2026-12-08 values). These
+    # are expected values, not a tolerance -- any drift means the default
+    # execution path changed.
     assert default["total_rebalances"] == 5
-    assert default["equity_curve"]["equity"].iloc[0] == 99_902.01
-    assert default["equity_curve"]["equity"].iloc[-1] == 131_445.065
-    assert default["total_return"] == 0.3157399435707051
-    assert default["total_turnover"] == 5.745252966737446
-    assert default["sharpe_ratio"] == 12.81797773867943
-    assert default["max_drawdown"] == 0.036921355183288596
+    assert default["equity_curve"]["equity"].iloc[0] == 100_000.0
+    assert default["equity_curve"]["equity"].iloc[-1] == 117_537.31000000001
+    assert default["total_return"] == 0.17537310000000006
+    assert default["total_turnover"] == 5.595866299395229
+    assert default["sharpe_ratio"] == 8.507190099658438
+    assert default["max_drawdown"] == 0.03563972514643967
 
     # ...and one more on a China-rules fixture (lot rounding, ST 5% band, sell
     # stamp duty and a Volume==0 suspension day), so the pin is not a
@@ -711,11 +727,23 @@ def test_execution_price_close_mode_is_bit_identical():
     assert len(china["rebalance_report"]) == 9
     assert len(china["suspension_report"]) == 1
     assert china["total_rebalances"] == 4
-    assert china["total_return"] == 0.1178758106800053
-    assert china["total_turnover"] == 2.3787680451884246
-    assert china["sharpe_ratio"] == 5.002009825143002
-    assert china["max_drawdown"] == 0.06675671835500079
-    assert china["deferral_report"].empty
+    assert china["total_return"] == 0.04836979999999991
+    assert china["total_turnover"] == 1.9263917707220248
+    assert china["sharpe_ratio"] == 2.517342967986994
+    assert china["max_drawdown"] == 0.06605690000000003
+    # A `next_open` order CAN defer: idx[3] is a Volume==0 suspension, so that
+    # session's order is refused and retried (traced), and the row it would have
+    # carried on later is superseded by the next instruction. `close` mode could
+    # not produce either record -- that mode is retired.
+    assert list(china["deferral_report"]["reason"]) == ["volume_zero", "superseded"]
+
+
+def test_execution_price_close_is_retired_with_an_explicit_error():
+    """`close` is a RETIREMENT, never a silent fallback to `next_open`."""
+    universe, target_weights = _equivalence_fixture()
+
+    with pytest.raises(ValueError, match="execution_price='close' has been retired"):
+        run_allocation_backtest(universe, target_weights, execution_price="close")
 
 
 def test_execution_price_modes_signal_and_execution_dates_are_separated():
@@ -733,20 +761,15 @@ def test_execution_price_modes_signal_and_execution_dates_are_separated():
     kwargs = dict(initial_capital=100_000.0, commission_pct=0.0, slippage_pct=0.0,
                   min_shares=0)
 
-    close_res = run_allocation_backtest(universe, target_weights, execution_price="close", **kwargs)
-    nopen_res = run_allocation_backtest(universe, target_weights, execution_price="next_open", **kwargs)
+    nopen_res = run_allocation_backtest(universe, target_weights, **kwargs)
 
     signal_day = idx[2].strftime("%Y-%m-%d")
     exec_day = idx[3].strftime("%Y-%m-%d")
 
-    close_a = close_res["rebalance_report"]
-    close_a = close_a[(close_a["symbol"] == "A") & (close_a["date"] == signal_day)].iloc[0]
-    assert close_a["price"] == 100.0, "close mode fills the signal bar's close"
-
     nopen = nopen_res["rebalance_report"]
     assert signal_day not in set(nopen["date"]), "no fill may be booked on the signal date"
     nopen_a = nopen[(nopen["symbol"] == "A") & (nopen["date"] == exec_day)].iloc[0]
-    assert nopen_a["price"] == 110.0, "next_open fills the NEXT session's OPEN"
+    assert nopen_a["price"] == 110.0, "next_open fills the NEXT session's OPEN, not the signal close"
     assert nopen_a["action"] == "BUY"
 
     # Day 0 (idx[0]) also only QUEUES: the first fill lands on idx[1].
@@ -758,16 +781,13 @@ def test_execution_price_modes_signal_and_execution_dates_are_separated():
     assert nopen_res["actual_weights"].loc[idx[2]].to_dict() == \
         nopen_res["actual_weights"].loc[idx[1]].to_dict()
 
-    # The overnight gap is in the equity curve on the execution day (A marks up
-    # 100 -> 110 before/independently of the fill), and the round trip is worse
-    # than close mode because the incremental A leg was bought 10% higher.
-    assert nopen_res["equity_curve"]["equity"].loc[idx[3]] != close_res["equity_curve"]["equity"].loc[idx[3]]
-    assert nopen_res["total_return"] < close_res["total_return"]
+    # The overnight gap is already in the equity curve on the execution day: A
+    # marks up 100 -> 110 before/independently of the fill, and the equity marks
+    # the book at closes throughout.
+    assert nopen_res["equity_curve"]["equity"].loc[idx[3]] > nopen_res["equity_curve"]["equity"].loc[idx[2]]
 
-    # same number of instructions received in both modes
-    assert nopen_res["total_rebalances"] == close_res["total_rebalances"] == 2
+    assert nopen_res["total_rebalances"] == 2
     _assert_ledger_identities(nopen_res, ["A", "B"])
-    _assert_ledger_identities(close_res, ["A", "B"])
 
 
 def test_execution_price_next_open_defers_through_limit_boards_and_suspensions():
@@ -999,11 +1019,11 @@ def _run_short_fixture(execution_price):
 
 
 # (mode, execution date of the day-0 short entry, prior/target share counts of
-# the day-1 PARTIAL rebalance). Hand-computed from the fixture: in `close` mode
-# the day-0 short fills at 90 (0.25 * 100k / 90 = 277.8 -> 270 shares in 10-share
-# lots); in `next_open` mode it fills at day 1's open of 89 (280.9 -> 280).
+# the day-1 PARTIAL rebalance). Hand-computed from the fixture: `next_open` fills
+# the day-0 short at day 1's open of 89 (0.25 * 100k / 89 = 280.9 -> 280 shares
+# in 10-share lots). `close` (day-0 fill at 90, 270 shares) was RETIRED
+# 2026-12-08 and is no longer a mode.
 _B35_SHORT_CASES = [
-    ("close", 0, -270.0, -450.0),
     ("next_open", 1, -280.0, -460.0),
 ]
 
@@ -1013,13 +1033,11 @@ def test_short_opened_on_day0_stays_short_in_every_execution_mode(
         mode, entry_day, day0_short, day1_short):
     """A day-0 SHORT instruction must never be booked as a LONG.
 
-    Pre-B3.5 this failed in `next_open` specifically: the day-0 order is QUEUED
-    and filled on day 1 from a flat book (`prior_s == 0`), and the
-    `prior_s + trade_s` branch turned the whole short into `+280` LONG shares
-    (the cash flow flipped with it). `close` mode opened the short correctly
-    (`new_s` is assigned from `held_s = -target_s` on the day-0 path), so this
-    test pins BOTH modes -- the defect must not be "fixed" by reintroducing it
-    somewhere else.
+    Pre-B3.5 this failed: the day-0 order is QUEUED and filled on day 1 from a
+    flat book (`prior_s == 0`), and the `prior_s + trade_s` branch turned the
+    whole short into `+280` LONG shares (the cash flow flipped with it). That is
+    the ONLY path left since `close` was retired, so this test is the whole
+    guard: the defect must not be "fixed" by reintroducing it somewhere else.
     """
     res, idx, closes = _run_short_fixture(mode)
     rep = res["rebalance_report"]
@@ -1138,17 +1156,17 @@ def _b35_digest(res):
 
 
 # Captured from the tree BEFORE the B3.5 edit (i.e. WITH the short sign defect
-# still in place) on a PURE-LONG fixture. They must still match bit for bit:
-# this is the evidence that the fix touched ONLY books that hold a short. A
-# long-only book can never enter the `prior_s < 0` / `prior_s == 0 SELL` branch,
-# so any drift here would mean the edit changed something else.
+# still in place) on a PURE-LONG fixture, under `next_open` (the only execution
+# mode since `close` was retired). It must still match bit for bit: this is the
+# evidence that the fix touched ONLY books that hold a short. A long-only book
+# can never enter the `prior_s < 0` / `prior_s == 0 SELL` branch, so any drift
+# here would mean the edit changed something else.
 _B35_PRE_FIX_LONG_ONLY_DIGESTS = {
-    "close": "15bc10d79813c13008e095d2aea92370df38f3c586d1ad73cd8f27164f7f9bf9",
     "next_open": "ddb669d2a1b41b9b900d392db41866142904fcae410a2cdc14b197896ce5ab82",
 }
 
 
-@pytest.mark.parametrize("mode", ["close", "next_open"])
+@pytest.mark.parametrize("mode", ["next_open"])
 def test_pure_long_books_are_bit_identical_after_the_b3_5_fix(mode):
     """Zero-tolerance regression: a long-only book must not move a single bit."""
     universe, target_weights, _idx = _gap_fixture()

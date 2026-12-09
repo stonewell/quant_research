@@ -21,6 +21,32 @@ from common import cli_utils
 from research_strategy import run_research_strategy as rrs
 
 
+@pytest.fixture(autouse=True)
+def _synthetic_operator_cost_basis(monkeypatch):
+    """Supply the `BASE_VERSION 3.0.0` mandatory stop anchor for held symbols.
+
+    `entry_cost_basis` is now MANDATORY for a held symbol, so this suite supplies a
+    SYNTHETIC basis (each symbol's first close) to every blend engine it drives --
+    the ENGINE IS NOT RELAXED: a held symbol with no basis still raises
+    `ValueError` (pinned by `test_blend_entry_cost_basis.py`).
+    """
+    from pipeline.research.blend.blend_base import BaseBlendAllocationStrategy
+
+    orig = BaseBlendAllocationStrategy.generate_weights
+
+    def _wrapped(self, universe, params=None):
+        p = dict(params or {})
+        if not p.get("entry_cost_basis"):
+            p["entry_cost_basis"] = {
+                sym: float(df["Close"].dropna().iloc[0])
+                for sym, df in (universe or {}).items()
+                if df is not None and not df.empty and len(df["Close"].dropna())
+            }
+        return orig(self, universe, p)
+
+    monkeypatch.setattr(BaseBlendAllocationStrategy, "generate_weights", _wrapped)
+
+
 def test_data_dir_uses_shared_data_dir():
     """DATA_DIR must resolve via the shared, repo-root-relative cache
     directory (common.cli_utils.shared_data_dir()) rather than a
@@ -406,13 +432,17 @@ def test_strategy_config_min_shares_validation():
 def test_execution_price_arg_default_and_parsing():
     parser = rrs.build_arg_parser()
     args = parser.parse_args([])
-    assert args.execution_price == "close"
+    assert args.execution_price == "next_open"
 
     args = parser.parse_args(["--execution-price", "next_open"])
     assert args.execution_price == "next_open"
 
     with pytest.raises(SystemExit):
         parser.parse_args(["--execution-price", "invalid_mode"])
+    # `close` (the pre-B3.1 signal-day fill) was RETIRED on 2026-12-08: the CLI
+    # refuses it outright rather than falling back to `next_open`.
+    with pytest.raises(SystemExit):
+        parser.parse_args(["--execution-price", "close"])
 
 
 def test_execution_price_forwarded_to_backtester(tmp_path, monkeypatch):
@@ -445,10 +475,10 @@ def test_execution_price_forwarded_to_backtester(tmp_path, monkeypatch):
     assert report_data["dual_momentum"]["execution_price"] == "next_open"
 
 
-def test_execution_price_close_bitwise_identical_and_next_open_rule10_delta(tmp_path, monkeypatch):
-    """Rule 10: default (omitted) and explicit --execution-price close must be
-    bitwise identical, while --execution-price next_open must produce a non-zero
-    delta on synthetic OHLCV with overnight gaps."""
+def test_execution_price_default_is_next_open_and_close_is_retired(tmp_path, monkeypatch):
+    """The omitted flag and explicit `--execution-price next_open` are the SAME
+    run, bit for bit; `--execution-price close` (the retired signal-day fill)
+    is refused by the CLI."""
     import numpy as np
     import pandas as pd
 
@@ -500,18 +530,14 @@ def test_execution_price_close_bitwise_identical_and_next_open_rule10_delta(tmp_
             return json.load(f)["dual_momentum"]
 
     rep_default = _run_with_args([], "default")
-    rep_close = _run_with_args(["--execution-price", "close"], "close")
     rep_next_open = _run_with_args(["--execution-price", "next_open"], "next_open")
 
-    # Default and explicit --execution-price close must be bitwise identical
-    assert rep_default == rep_close
-    assert rep_close["execution_price"] == "close"
+    # Default and explicit --execution-price next_open must be bitwise identical.
+    assert rep_default == rep_next_open
+    assert rep_default["execution_price"] == "next_open"
 
-    # Rule 10 discriminating probe: next_open differs from close on gapped OHLCV
-    assert rep_next_open["execution_price"] == "next_open"
-    assert (
-        rep_next_open["sharpe_ratio"] != rep_close["sharpe_ratio"]
-        or rep_next_open["cagr"] != rep_close["cagr"]
-    ), "Rule 10: next_open must produce a non-zero delta vs close on gapped OHLCV"
+    # ...and the retired mode is refused by the parser, not silently remapped.
+    with pytest.raises(SystemExit):
+        _run_with_args(["--execution-price", "close"], "close")
 
 

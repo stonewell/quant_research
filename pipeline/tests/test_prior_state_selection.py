@@ -37,6 +37,32 @@ if _REPO_ROOT not in sys.path:
 
 import pytest
 
+@pytest.fixture(autouse=True)
+def _synthetic_operator_cost_basis(monkeypatch):
+    """(2026-12-08, `BASE_VERSION 3.0.0`) supply the mandatory stop anchor for held symbols.
+
+    `main()` now REFUSES to issue a ticket when a HELD symbol has no operator weighted cost
+    (`OperatorCostBasisRequiredError`), because the engine derives its stop anchor from
+    `params["entry_cost_basis"]`. This module's fixtures carry lots but no cost map. Rather
+    than relaxing the gate, this harness supplies a SYNTHETIC basis equal to each held
+    symbol's LAST CLOSE -- the anchor the pre-3.0.0 reference-price path used -- so the
+    behaviour these tests pin is unchanged. The gate itself (refusal, named symbols, empty
+    book no-op) is pinned in `pipeline/tests/test_live_cost_basis_injection.py`.
+    """
+    import scripts.run_live_strategy as _rls
+
+    def _fill(held, cost_basis, *, last_prices=None, portfolio_value=None):
+        for symbol in list(held or {}):
+            if symbol in (cost_basis or {}):
+                continue
+            price = (last_prices or {}).get(symbol)
+            if price:
+                cost_basis[symbol] = float(price)
+
+    monkeypatch.setattr(_rls, "assert_operator_cost_basis_covers_held_book", _fill)
+
+
+
 from scripts.live_preflight import (
     PRIOR_STATE_LOG_PREFIX,
     SKIP_AS_OF_MISMATCH,
@@ -87,6 +113,10 @@ def _snapshot(
             "base_version": base_version,
             "strategy_version": "1.2.2",
             "nav_history_10d": [nav] * 8,
+            # (2026-12-08) The peak-window start is read back from this archived BOOK. It is
+            # deliberately FLAT (the fixture's subject is `prior_state` provenance, and a
+            # flat archived book makes the current batch visibly start at `as_of`).
+            "holdings": {},
         },
     )
     summary = {"date": run_date, "timestamp": timestamp or f"{run_date}T{instance or '000000'}"}

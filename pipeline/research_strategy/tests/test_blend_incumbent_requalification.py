@@ -217,6 +217,35 @@ def _run(universe: dict, params: dict, cls=_StubBlend) -> pd.DataFrame:
     return cls(config=_make_cfg()).generate_weights(universe, params)
 
 
+def _anchor_close_cost_basis(universe: dict, cfg_stops: StrategyConfig) -> dict:
+    """Operator basis that reproduces the PRE-`3.0.0` anchor (the anchor bar's close).
+
+    `BASE_VERSION 3.0.0` made `entry_cost_basis` mandatory for a held symbol. A
+    stop-free probe run reveals each symbol's FIRST held bar without the stops
+    perturbing it (a stop can only fire once an anchor exists), so the anchor bar --
+    the bar after the first holding -- is read off that probe and its close becomes
+    the basis. Feeding this to both arms leaves the retention guard as the only
+    difference under comparison.
+    """
+    probe_cfg = _make_cfg()  # stop_mode="none"
+    probe_cfg.blend_min_holding_bars = cfg_stops.blend_min_holding_bars
+    book = _dense_book(_StubBlend(config=probe_cfg).generate_weights(universe, {}))
+    basis: dict = {}
+    for sym in book.columns:
+        held = book.index[book[sym] > 1e-4]
+        if not len(held):
+            continue
+        i = book.index.get_loc(held[0])
+        if i + 1 >= len(book.index):
+            continue
+        anchor_date = book.index[i + 1]
+        closes = universe[sym]["Close"].reindex(book.index).ffill()
+        cost = float(closes.loc[anchor_date])
+        if cost > 0 and np.isfinite(cost):
+            basis[sym] = cost
+    return basis
+
+
 # ---------------------------------------------------------------------------
 # helpers
 # ---------------------------------------------------------------------------
@@ -316,12 +345,20 @@ def test_incumbent_requalification_off_by_default():
     # is UNCONDITIONAL, so it must be provably inert with the flag off. ATR stops are
     # what actually write `asset_emergency_df` cells (the guard's only input), so this
     # arm runs with stops ON -- still bit-identical to the pre-change engine.
+    #
+    # (2026-12-08, `BASE_VERSION 3.0.0`) The stop anchor no longer self-derives from
+    # the anchor bar's close; it MUST arrive as `entry_cost_basis`. This arm's subject
+    # is the retention guard, not the anchor, so the basis is set to EXACTLY what the
+    # old engine derived -- each symbol's close on the bar AFTER its first held bar,
+    # read off a stop-free probe (a stop cannot move the FIRST holding, so the anchor
+    # bar is the same in both arms). The comparison therefore still isolates the guard.
     cfg_stops = _make_cfg()
     cfg_stops.blend_stop_mode = "atr_trailing"
     cfg_stops.blend_min_holding_bars = 2
+    basis = _anchor_close_cost_basis(universe, cfg_stops)
     pd.testing.assert_frame_equal(
-        _StubBlend(config=cfg_stops).generate_weights(universe, {}),
-        _pre_change_strategy(cfg_stops).generate_weights(universe, {}),
+        _StubBlend(config=cfg_stops).generate_weights(universe, {"entry_cost_basis": basis}),
+        _pre_change_strategy(cfg_stops).generate_weights(universe, {"entry_cost_basis": basis}),
         check_exact=True,
     )
 

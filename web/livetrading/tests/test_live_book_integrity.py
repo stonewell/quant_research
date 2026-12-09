@@ -693,6 +693,16 @@ def _drive_live_ticket(
 
     out_dir = tmp_path / out_name
     out_dir.mkdir(parents=True, exist_ok=True)
+    # (2026-12-08) The peak-window start is resolved from the run archive and the run
+    # refuses to ticket without it. Declare the book FLAT on an old session
+    # (`account_state.json` only, so `holding_bars` is untouched): the current batch
+    # visibly starts at `as_of`. Contract pinned in
+    # `pipeline/tests/test_live_peak_window_batch_start.py`.
+    _seed_dir = out_dir / "2000-01-03"
+    _seed_dir.mkdir(parents=True, exist_ok=True)
+    (_seed_dir / "account_state.json").write_text(
+        json.dumps({"as_of_date": "2000-01-03", "holdings": {}}), encoding="utf-8"
+    )
     universe_file = tmp_path / "universe.txt"
     universe_file.write_text("\n".join(symbols) + "\n", encoding="utf-8")
     if account_state is not None:
@@ -741,6 +751,11 @@ def test_stale_guard_never_annotates_a_lifecycle_exit(tmp_path):
     account_state = {
         "circuit_breaker_tier": "TIER_3_HALT",
         "freeze_remaining_bars": 3,
+        # (2026-12-08, `BASE_VERSION 3.0.0`) a held symbol must carry the operator's
+        # weighted cost or the round refuses to ticket; same number as `entry_price`
+        # below, so the stop ladder this test exercises is unchanged.
+        "entry_cost_basis": {symbol: 200.0},
+        "entry_cost_basis_source": "operator_fill",
         "lifecycle_states": {
             symbol: {
                 "symbol": symbol,
@@ -848,7 +863,13 @@ def test_row_loop_captures_target_before_lifecycle_and_caps_after_rescale(
         # still carries the lots, the machine says the model is out.  This is the
         # 600584.SH / 600362.SH shape of 2026-10-29.
         account_state={
-            "lifecycle_states": {s: {"symbol": s, "state": "FLAT"} for s in symbols}
+            # (2026-12-08, `BASE_VERSION 3.0.0`) the held lots must carry a cost basis or
+            # the round refuses to ticket. `1.0` is far below every synthetic close, and
+            # the lifecycle machine says FLAT for all four, so no anchor/stop verdict here
+            # can move -- this test is about the row-loop ORDERING, not about stops.
+            "entry_cost_basis": {s: 1.0 for s in symbols},
+            "entry_cost_basis_source": "operator_fill",
+            "lifecycle_states": {s: {"symbol": s, "state": "FLAT"} for s in symbols},
         },
         extra_args=["--guard-latency-bars", "1"],
     )

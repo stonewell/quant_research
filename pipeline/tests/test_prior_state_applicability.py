@@ -45,6 +45,32 @@ if _REPO_ROOT not in sys.path:
 
 import pytest
 
+@pytest.fixture(autouse=True)
+def _synthetic_operator_cost_basis(monkeypatch):
+    """(2026-12-08, `BASE_VERSION 3.0.0`) supply the mandatory stop anchor for held symbols.
+
+    `main()` now REFUSES to issue a ticket when a HELD symbol has no operator weighted cost
+    (`OperatorCostBasisRequiredError`), because the engine derives its stop anchor from
+    `params["entry_cost_basis"]`. This module's fixtures carry lots but no cost map. Rather
+    than relaxing the gate, this harness supplies a SYNTHETIC basis equal to each held
+    symbol's LAST CLOSE -- the anchor the pre-3.0.0 reference-price path used -- so the
+    behaviour these tests pin is unchanged. The gate itself (refusal, named symbols, empty
+    book no-op) is pinned in `pipeline/tests/test_live_cost_basis_injection.py`.
+    """
+    import scripts.run_live_strategy as _rls
+
+    def _fill(held, cost_basis, *, last_prices=None, portfolio_value=None):
+        for symbol in list(held or {}):
+            if symbol in (cost_basis or {}):
+                continue
+            price = (last_prices or {}).get(symbol)
+            if price:
+                cost_basis[symbol] = float(price)
+
+    monkeypatch.setattr(_rls, "assert_operator_cost_basis_covers_held_book", _fill)
+
+
+
 from scripts.run_live_strategy import (
     PRIOR_STATE_NOT_APPLICABLE_FLAT_RUN_DIR,
     PRIOR_STATE_SOURCE_NOT_APPLICABLE,
@@ -82,6 +108,11 @@ def _snapshot(root, run_date, instance, *, nav=100500.0, deploy_status="SUCCESS"
             "current_nav": nav,
             "strategy_version": "1.2.2",
             "nav_history_10d": [nav] * 8,
+            # (2026-12-08) The peak-window start must come from this archived BOOK. It is
+            # deliberately FLAT: the fixture's subject is the `prior_state` provenance, and
+            # a flat archived book makes the current batch visibly start at `as_of`.
+            # `holdings` is not read by the prior_state logic.
+            "holdings": {},
         },
     )
     _write_json(
@@ -106,6 +137,19 @@ def _run_main(tmp_path, output_dir, monkeypatch, account_state_file=None):
     _write_json(holdings_file, {_SYMBOL: 1000})
     state_file = account_state_file or os.path.join(output_dir, "account_state.json")
     os.makedirs(output_dir, exist_ok=True)
+    # (2026-12-08) The peak-window start is resolved from the run archive and the run
+    # refuses to ticket without it. A FLAT `post_holdings.json` on an old session supplies
+    # that boundary; it is deliberately NOT an `account_state.json`, so the prior_state
+    # candidate scan in this file still sees exactly the snapshots the test built.
+    _absolute_out = os.path.abspath(str(output_dir))
+    _base = os.path.basename(_absolute_out)
+    _is_date_dir = len(_base) == 10 and _base[4] == "-" and _base[7] == "-"
+    _seed_dir = os.path.join(
+        os.path.dirname(_absolute_out) if _is_date_dir else _absolute_out, "2000-01-03"
+    )
+    os.makedirs(_seed_dir, exist_ok=True)
+    with open(os.path.join(_seed_dir, "post_holdings.json"), "w", encoding="utf-8") as f:
+        json.dump({}, f)
 
     monkeypatch.setattr(
         sys,

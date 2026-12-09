@@ -30,7 +30,7 @@ Features provided across all blend strategies:
 from collections import defaultdict
 import copy
 import logging
-from typing import Any, Dict, List, Optional, Set, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 import numpy as np
 import pandas as pd
 
@@ -53,6 +53,171 @@ if TYPE_CHECKING:
 
 
 _LOGGER = logging.getLogger(__name__)
+
+
+def _lookup_entry_cost_basis(raw: Any, date: Any) -> Any:
+    """Resolve ONE symbol's `entry_cost_basis` entry for the bar it anchors on.
+
+    (2026-12-08, `BASE_VERSION 3.1.0`) `params["entry_cost_basis"][sym]` accepts
+    BOTH shapes, so the live path and the backtest path can feed the same kernel
+    without either one fabricating a number:
+
+      * a scalar (`float`) -- live: the operator's weighted fill cost, one number
+        for the whole run. Returned VERBATIM (never coerced here) so the caller's
+        error message keeps quoting exactly the object it was given;
+      * a `pandas.Series` indexed by date -- backtest: one execution price per
+        bar, so the anchor can track the bar-by-bar `next_open` fills. Resolved
+        on the ANCHOR BAR itself: an exact date match wins, otherwise the most
+        recent ALREADY-PRICED bar is carried forward (an order queued earlier
+        filled at that price and the position is still that lot). A Series whose
+        history is empty up to and including that bar returns `None`, i.e. the
+        same "no basis" state as a missing scalar -- never 0.0, never the close.
+    """
+    if not isinstance(raw, pd.Series):
+        return raw
+    values = pd.to_numeric(raw, errors="coerce")
+    # A duplicated date is the caller's last word for that bar; sorting lets the
+    # "most recent prior bar" fallback below mean what it says.
+    values = values[~values.index.duplicated(keep="last")].sort_index().dropna()
+    if values.empty:
+        return None
+    try:
+        exact = values.get(date)
+    except TypeError:
+        # e.g. a string index vs a Timestamp: fall through to the prior-bar scan.
+        exact = None
+    if exact is not None and pd.notna(exact):
+        return float(exact)
+    try:
+        prior = values.loc[values.index <= pd.Timestamp(date)]
+    except (TypeError, ValueError):
+        return None
+    if len(prior) == 0:
+        return None
+    return float(prior.iloc[-1])
+
+
+def _require_positive_operator_cost(
+    symbol: Any,
+    cost_value: Any,
+    date: Any,
+    curr_p: float,
+    source_label: str,
+) -> float:
+    """Coerce ONE operator cost to a positive finite float, else fail closed.
+
+    (2026-12-08, `BASE_VERSION 3.3.0`) This is the single fail-closed validator both
+    risk-book sources share: `engine_ledger` feeds it `entry_cost_basis[sym]`
+    (`source_label="params['entry_cost_basis']"`, byte-identical to the 3.0.0/3.1.0
+    message), `caller_book` feeds it `live_book[sym]["cost"]`. No fallback to the
+    close price, no 0.0 default, no warn-and-continue.
+    """
+    cost: Optional[float]
+    try:
+        cost = float(cost_value) if cost_value is not None else None
+    except (TypeError, ValueError):
+        cost = None
+    if cost is None or not np.isfinite(cost) or cost <= 0:
+        raise ValueError(
+            f"no operator cost basis for held symbol {symbol} on {str(date)}: "
+            f"{source_label} has no positive weighted fill "
+            f"cost for this symbol (got {cost_value!r}); refusing to "
+            f"derive the stop anchor from the {curr_p!r} close."
+        )
+    return cost
+
+
+def _asset_stop_verdict(
+    *,
+    symbol: Any,
+    date: Any,
+    curr_p: float,
+    entry_p: float,
+    peak_p: Optional[float],
+    stop_mode: str,
+    stop_atr_mult: float,
+    enable_adaptive_stop_atr: bool,
+    enable_structural_chandelier_stop: bool,
+    atr_value: float,
+    vol_row: pd.Series,
+    target_vol: float,
+    universe: Dict[str, pd.DataFrame],
+) -> Tuple[bool, float]:
+    """THE ONLY copy of the asset stop-loss / trailing-stop math.
+
+    (2026-12-08, `BASE_VERSION 3.3.0`) Extracted verbatim from the per-bar risk block so
+    that `risk_book_source="engine_ledger"` (state = the engine's simulated book) and
+    `risk_book_source="caller_book"` (state = the caller's real book, seeded on the
+    decision bar) run the SAME decision code -- only the state they feed in differs.
+    Pure: returns `(is_stopped, peak_after)`; every state write stays at the call site.
+
+    `peak_after` reproduces the pre-3.3.0 two-step update exactly
+    (`if curr_p > (peak or curr_p): peak = curr_p` then `peak_p = peak or curr_p`).
+    """
+    peak_after = peak_p if (peak_p is not None and peak_p > curr_p) else curr_p
+    is_stopped = False
+    if stop_mode == "atr_trailing":
+        if peak_after >= entry_p * 1.05:
+            eff_stop_mult = stop_atr_mult
+            if enable_adaptive_stop_atr:
+                s_vol = float(vol_row[symbol]) if (symbol in vol_row.index and pd.notna(vol_row[symbol])) else target_vol
+                med_vol = float(vol_row.median()) if not vol_row.empty else target_vol
+                if s_vol > 0.05 and med_vol > 0.05:
+                    eff_stop_mult = float(np.clip(stop_atr_mult * (med_vol / s_vol), 3.5, 7.5))
+            trailing_stop_p = max(entry_p * 0.92, peak_after - eff_stop_mult * atr_value)
+            # Track C Anchor 5: Structural ZG/VAL Chandelier Stop floor
+            if enable_structural_chandelier_stop and symbol in universe and not universe[symbol].empty:
+                df_u = universe[symbol]
+                if date in df_u.index:
+                    cols_u = df_u.columns
+                    zg = df_u.loc[date, "ZG"] if "ZG" in cols_u else (df_u.loc[date, "zg"] if "zg" in cols_u else np.nan)
+                    val = df_u.loc[date, "VAL"] if "VAL" in cols_u else (df_u.loc[date, "val"] if "val" in cols_u else np.nan)
+                    if pd.notna(zg) and pd.notna(val):
+                        struct_floor = min(float(zg), float(val)) * 0.985
+                        trailing_stop_p = max(trailing_stop_p, struct_floor)
+                    elif pd.notna(zg):
+                        trailing_stop_p = max(trailing_stop_p, float(zg) * 0.985)
+                    elif pd.notna(val):
+                        trailing_stop_p = max(trailing_stop_p, float(val) * 0.985)
+        else:
+            trailing_stop_p = entry_p * 0.92
+        if curr_p < trailing_stop_p:
+            is_stopped = True
+
+        # Track C Anchor 5: Naked POC profit taking protection
+        if not is_stopped and enable_structural_chandelier_stop and entry_p and curr_p >= entry_p * 1.10:
+            if symbol in universe and not universe[symbol].empty:
+                df_u = universe[symbol]
+                if date in df_u.index:
+                    cols_u = df_u.columns
+                    npoc_col = "NPOC" if "NPOC" in cols_u else ("npoc" if "npoc" in cols_u else None)
+                    if npoc_col and "standardized_divergence" in cols_u:
+                        npoc_val = df_u.loc[date, npoc_col]
+                        div_val = df_u.loc[date, "standardized_divergence"]
+                        if pd.notna(npoc_val) and pd.notna(div_val):
+                            if curr_p >= float(npoc_val) and float(div_val) < -1.0:
+                                is_stopped = True
+    elif stop_mode == "fixed_pct":
+        if curr_p < entry_p * 0.92:
+            is_stopped = True
+    return is_stopped, peak_after
+
+
+def _trailing_true_streak(flags: Sequence[bool]) -> int:
+    """Length of the trailing run of `True` in `flags` (0 when the last is False).
+
+    (2026-12-08, `BASE_VERSION 3.4.0`) The `caller_book` confirmation-window replay
+    only ever asks "how many CONSECUTIVE bars at the END of the window satisfied
+    this predicate", so the counter is a pure function of the window flags: no
+    accumulator survives a `generate_weights` call, and a bar outside the window
+    can never contribute (that is the whole point of the W-bar window).
+    """
+    streak = 0
+    for flag in reversed(list(flags)):
+        if not flag:
+            break
+        streak += 1
+    return streak
 
 
 def _new_empty_bucket_warn_state() -> Dict[str, Any]:
@@ -320,9 +485,89 @@ class BaseBlendAllocationStrategy(AllocationTemplate):
     bounded pure-formula alpha tilt (`blend_enable_post_vol_alpha_tilt`,
     `blend_post_vol_alpha_tilt_gamma=0.20`) via `_compute_post_vol_alpha_tilt_z(...)`
     between cooldown/cap clamping and `min_entry_bars` / `PortfolioSequencer` (`AB4`).
+
+    `BASE_VERSION 3.0.0` (2026-12-08) BREAKS the stop-anchor contract: the risk-control
+    entry anchor no longer self-derives from the bar's close and MUST arrive as
+    `params["entry_cost_basis"]` (the operator/user weighted fill cost). A held symbol
+    with a missing or non-positive basis raises `ValueError` at its anchor bar. No
+    position => no anchor demand => no error.
+
+    `BASE_VERSION 3.1.0` (2026-12-08) is a BACKWARD-COMPATIBLE contract extension
+    of that same input: `entry_cost_basis[sym]` now accepts a date-indexed
+    `pandas.Series` as well as a scalar. The Series is resolved per bar on the
+    ANCHOR BAR (exact date, else the most recent already-priced bar, else the same
+    fail-closed `ValueError`) via `_lookup_entry_cost_basis`. This is what lets a
+    backtest anchor the risk stop on the price each BUY actually fills at
+    (`next_open` under `--execution-price next_open`) instead of one scalar for the
+    whole run, while the live path keeps passing its single operator cost. The
+    scalar path is untouched: same value, same error message, same bars.
+
+    `BASE_VERSION 3.2.0` (2026-12-08) makes the SOURCE OF "HELD" a CALLER
+    DECLARATION via the optional `params["held_symbols"]`, because the operator cost
+    map can only describe real broker positions:
+
+      * omitted / `None` (backtest, historical default): unchanged -- the simulated
+        book is the held population, every `prev_w > 1e-4` symbol must carry a
+        positive `entry_cost_basis`, missing => the same fail-closed `ValueError`;
+      * supplied (live: the real broker holdings, cash legs excluded): only a
+        DECLARED symbol owes an operator cost. A symbol the SIMULATION held on some
+        historical bar but the broker does not is a HISTORICAL SIMULATED POSITION --
+        signal / cooldown / peak arithmetic only, no real order, hence no operator
+        cost -- and anchors on that bar's close (`reference` basis) without raising.
+        An empty iterable declares "book currently empty".
+
+    `BASE_VERSION 3.3.0` (2026-12-08) makes the SOURCE OF RISK STATE explicit via
+    `params["risk_book_source"]` (backtest and live run the SAME stop code, only the
+    state origin differs):
+
+      * `"engine_ledger"` (default, backtest): unchanged -- the per-bar simulated
+        book (`prev_w`, `asset_entry_price`/`asset_peak_price`, cooldown) is the state,
+        anchors resolve from `entry_cost_basis`, and every historical bar runs the
+        stop / cooldown / entry-confirmation / expansion-confirmation transitions.
+      * `"caller_book"` (live): the caller injects the REAL ledger as
+        `params["live_book"] = {sym: {"cost": float, "peak": float}}`. Historical bars
+        run NO risk-state transition at all (no anchor, no stop, no cooldown, no
+        entry/expansion confirmation) -- they only feed regime IC, volatility and
+        sleeve weights. On the DECISION bar (the last one) the anchors/peaks are
+        seeded from `live_book` and the SAME `_asset_stop_verdict` math runs once; a
+        breached name is zeroed through `asset_emergency_df`. `asset_cooldown_until`
+        is deliberately NOT written: real re-entry cooldown lives in the lifecycle
+        layer (`common/position_lifecycle.py`), not here.
+        `live_book` keys are the sole held population (a supplied `held_symbols` is
+        ignored); an empty `live_book` issues a normal ticket with no anchor; any
+        missing / non-finite / non-positive `cost` raises the same fail-closed
+        `ValueError` naming the symbol and bar.
+
+    `BASE_VERSION 3.4.0` (2026-12-08, owner correction) restores ENTRY / EXPANSION /
+    EXIT CONFIRMATION on the `caller_book` (live) path, which 3.3.0 had switched off
+    wholesale -- that was wrong: a live ticket must be confirmed by the engine, not by
+    the caller's lifecycle layer alone. The live path now replays a CONFIRMATION WINDOW
+    of the last `W = max(min_entry_bars, guard_latency_bars)` bars of ITS OWN raw targets
+    (the same sleeve composition, vetoes and caps the main loop already computed -- no
+    second weight formula) and re-derives the counters from that window:
+
+      * entry: a candidate needs `raw target >= entry_thresh` on the last
+        `min_entry_bars` bars consecutively, else the decision-bar target is 0 and the
+        bar is published as `ENTRY_PENDING`; the in-loop confluence / spring fast paths
+        are NOT replayed (a live entry is never faster than its backtest sibling);
+      * expansion: a held name asking for `>= min_weight_change` more needs the same
+        consecutive persistence, else the request is suppressed to the current weight;
+      * exit: a `live_book` holding needs `guard_latency_bars` consecutive trailing
+        zero-signal bars; below that the CURRENT weight is frozen (no liquidation), at or
+        above it the decision bar is zeroed;
+      * an already-held name is entry-CONFIRMED by construction, and its exit streak
+        starts from the window's trailing zeros;
+      * fewer than `W` bars of history is a FAIL-SAFE: no entry is opened, no pending
+        signal is published, and existing holdings are frozen (decision-bar stop still
+        applies).
+
+    RISK STATE IS STILL NOT REPLAYED (unchanged from 3.3.0): historical bars create no
+    anchor, trigger no stop and never advance `asset_cooldown_until`; the stop is judged
+    once, on the decision bar, from `live_book`'s `cost`/`peak`. Backtest (`engine_ledger`)
+    weights, error text and side channels are byte-identical to 3.3.0.
     """
 
-    BASE_VERSION: str = "2.8.0"
+    BASE_VERSION: str = "3.4.0"
     version: str = "1.0.0"
 
     def __init__(
@@ -342,7 +587,7 @@ class BaseBlendAllocationStrategy(AllocationTemplate):
             self.config = config
         self.param_prefix = param_prefix
         self.alt_param_prefixes = alt_param_prefixes or []
-        self.base_version: str = base_version or getattr(self.__class__, "BASE_VERSION", "2.8.0")
+        self.base_version: str = base_version or getattr(self.__class__, "BASE_VERSION", "3.4.0")
         strat_version: str = version or getattr(self.__class__, "version", "1.0.0")
         tags = factor_tags or [
             "regime_trend_strength",
@@ -929,7 +1174,20 @@ class BaseBlendAllocationStrategy(AllocationTemplate):
         min_weight_change = self.resolve_param(p, "min_weight_change", 0.05, float)
         entry_thresh = self.resolve_param(p, "entry_threshold", min_weight_change, float)
         min_holding_bars = self.resolve_param(p, "min_holding_bars", 2, int)
+        # (2026-12-08, `BASE_VERSION 3.4.0`) The confirmation window. `W` is the number
+        # of TRAILING bars the `caller_book` (live) path replays to re-derive the
+        # entry / expansion / exit confirmation counters its `engine_ledger` sibling
+        # accumulates in the per-bar loop. It is defined as
+        # `W = max(min_entry_bars, guard_latency_bars)` -- the longest of the two
+        # confirmation windows must be observable, otherwise a live exit can never be
+        # confirmed (guard) or a live entry can never clear its streak (min_entry).
+        # `guard_latency_bars` is resolved on its own (bare name is collision-free: it
+        # is NOT a `StrategyConfig` field, verified by grep, so the 2026-10-21
+        # `wq_alpha_id` shape cannot recur) and `min_entry_bars` keeps its historical
+        # default of `guard_latency_bars` -> identical default resolution to 3.3.0.
+        guard_latency_bars = self.resolve_param(p, "guard_latency_bars", 2, int)
         min_entry_bars = self.resolve_param(p, "min_entry_bars", self.resolve_param(p, "guard_latency_bars", 2, int), int)
+        confirm_window_bars = max(int(min_entry_bars), int(guard_latency_bars), 1)
         thrust_incumbent_bonus = self.resolve_param(p, "thrust_incumbent_bonus", 1.20, float)
         dd_reduce_thresh = self.resolve_param(p, "dd_reduce_thresh", 0.10, float)
         dd_defensive_thresh = self.resolve_param(p, "dd_defensive_thresh", 0.15, float)
@@ -953,6 +1211,47 @@ class BaseBlendAllocationStrategy(AllocationTemplate):
         stop_mode = self.resolve_param(p, "stop_mode", "atr_trailing", str)
         stop_atr_mult = self.resolve_param(p, "stop_atr_mult", 4.5, float)
         asset_stop_cooldown_bars = self.resolve_param(p, "asset_stop_cooldown_bars", 5, int)
+        # (2026-12-08, `BASE_VERSION 3.0.0`) The risk-control ENTRY ANCHOR is the
+        # operator/user cost basis that arrives with the submitted order ticket (the
+        # weighted FILL cost), supplied through the `params` side channel exactly like
+        # the other live-path inputs. The engine NO LONGER derives it from a close
+        # price: a held symbol whose basis is absent or non-positive fails closed at
+        # the anchor bar (see the stop-anchor block in the daily loop). This is a
+        # CONTRACT BREAK (new mandatory input) => `BASE_VERSION` major bump.
+        entry_cost_basis = (params or {}).get("entry_cost_basis") or {}
+        # (2026-12-08, `BASE_VERSION 3.2.0`) THE CALLER DECLARES WHAT "HELD" MEANS.
+        # `entry_cost_basis` is an OPERATOR input: only real broker positions have a
+        # weighted fill cost, and only a real position needs a stop ladder. On the
+        # backtest path the simulated book IS the held population, so the caller
+        # supplies `held_symbols=None` (or omits it) and the engine keeps demanding a
+        # basis for every `prev_w > 1e-4` symbol, exactly as in 3.1.0. On the live path
+        # the caller passes `held_symbols=<real broker holdings>`; anything the
+        # SIMULATION thought it held on some historical bar but the broker does not is
+        # a bookkeeping shadow (signal/cooldown arithmetic only, no order ticket), so it
+        # gets the close-price reference anchor instead of an operator cost. Empty
+        # iterable (not `None`) is a legitimate declaration: "book currently empty".
+        # See the stop-anchor block in the daily loop for both branches.
+        held_symbols = (params or {}).get("held_symbols")
+        # (2026-12-08, `BASE_VERSION 3.3.0`) THE SOURCE OF THE RISK BOOK. Both values
+        # execute the SAME stop decision (`_asset_stop_verdict`); they only select
+        # WHERE the state comes from. `engine_ledger` (default) is the historical
+        # backtest path: the per-bar simulated book is the state. `caller_book` is the
+        # live path: historical bars run no risk-state transition at all, and the
+        # decision bar is seeded from the caller's real ledger (`live_book`). The
+        # declared `held_symbols` population is DEMOTED: when `live_book` exists its
+        # keys are the only held set (a shipped `held_symbols` is ignored).
+        risk_book_source = (params or {}).get("risk_book_source", "engine_ledger")
+        if risk_book_source not in ("engine_ledger", "caller_book"):
+            raise ValueError(
+                f"unknown risk_book_source {risk_book_source!r}: expected "
+                f"'engine_ledger' (backtest, engine book) or 'caller_book' "
+                f"(live, caller-injected params['live_book'])"
+            )
+        live_book = (params or {}).get("live_book") or {}
+        if risk_book_source == "caller_book":
+            held_set = frozenset(live_book)
+        else:
+            held_set = frozenset(held_symbols) if held_symbols is not None else None
         normal_cooldown_bars = self.resolve_param(p, "normal_cooldown_bars", self.resolve_param(p, "reentry_cooldown_bars", 1, int), int)
         adaptive_inertia = self.resolve_param(p, "adaptive_inertia", True, bool)
         asymmetric_sells = self.resolve_param(p, "asymmetric_sells", (self.param_prefix == "cdhb"), bool)
@@ -1231,6 +1530,23 @@ class BaseBlendAllocationStrategy(AllocationTemplate):
         asset_peak_price = {s: None for s in risky_symbols}
         entry_signal_bars = {s: 0 for s in risky_symbols}
         expansion_signal_bars = {s: 0 for s in risky_symbols}
+        # (2026-12-08, `BASE_VERSION 3.3.0`) `caller_book` decision-bar stop verdicts.
+        # The DECISION is `_asset_stop_verdict` (the one copy of the math); this set only
+        # carries the resulting "clear this name" write down to the shared cap/cooldown
+        # enforcement loop, because `asset_cooldown_until` is deliberately NOT written on
+        # the live path (real cooldown lives in the lifecycle layer).
+        caller_book_stop_zero: Set[str] = set()
+        # (2026-12-08, `BASE_VERSION 3.4.0`) `caller_book` CONFIRMATION WINDOW. The live
+        # path replays the last `W = max(min_entry_bars, guard_latency_bars)` bars to
+        # re-derive the entry / expansion / exit confirmation counters the engine-ledger
+        # loop accumulates in place. The rows stored here are the SAME `raw_w` the main
+        # path already produced on those bars (sleeve composition + every veto / cap /
+        # vol-targeting gate) -- there is no second weight formula. Only the trailing
+        # `W` bars are kept; anything older is pruned, so a bar outside the window can
+        # never contribute to a counter. Risk STATE (entry anchor, peak, stop,
+        # `asset_cooldown_until`) is still NOT replayed: this buffer carries weights only.
+        caller_window_targets: Dict[int, Dict[str, float]] = {}
+        caller_book_held: frozenset = frozenset(live_book) if risk_book_source == "caller_book" else frozenset()
 
         use_inertia = (min_weight_change > 0.0 or min_holding_bars > 0)
 
@@ -1336,73 +1652,94 @@ class BaseBlendAllocationStrategy(AllocationTemplate):
             nav_history.append(cum_nav)
 
             # Asset-level stop loss and ATR trailing Chandelier stop tracking
-            if stop_mode in ("atr_trailing", "fixed_pct"):
+            # (2026-12-08, `BASE_VERSION 3.3.0`) `engine_ledger` = the historical
+            # backtest path, byte-for-byte unchanged; `caller_book` skips all historical
+            # risk-state transitions and seeds the DECISION bar only (block below).
+            if stop_mode in ("atr_trailing", "fixed_pct") and risk_book_source == "engine_ledger":
                 for s in risky_symbols:
                     prev_w = float(daily_weights.loc[prev_date, s]) if t > 0 else 0.0
                     curr_p = float(universe[s]["Close"].reindex(master_index).ffill().iloc[t]) if s in universe and not universe[s].empty else 0.0
                     if prev_w > 1e-4 and curr_p > 0:
                         if asset_entry_price[s] is None or asset_entry_price[s] <= 0:
-                            asset_entry_price[s] = curr_p
-                            asset_peak_price[s] = curr_p
+                            # (2026-12-08, `BASE_VERSION 3.0.0` owner ruling) The anchor
+                            # comes ONLY from the operator/user cost basis passed in via
+                            # `params["entry_cost_basis"]`. The old `= curr_p` self-derived
+                            # close-price anchor is DELETED, not kept as a fallback: a
+                            # risk stop measured off a price the operator never paid is
+                            # not the stop the position actually needs. Held with no
+                            # usable basis => fail closed. No position (`prev_w <= 1e-4`,
+                            # cold start, fresh pool entry, or yesterday's target 0) never
+                            # reaches this branch, so it creates no anchor demand.
+                            # Cash-proxy legs (`BIL` / `511880` / `GC001`) are outside
+                            # `risky_symbols` and never enter this loop.
+                            # (2026-12-08, `BASE_VERSION 3.1.0`) The basis may be a
+                            # scalar (live: the operator's weighted fill cost) or a
+                            # date-indexed Series (backtest: the per-bar execution
+                            # price), resolved on THIS anchor bar by
+                            # `_lookup_entry_cost_basis`. A Series with no priced bar
+                            # at or before it resolves to `None` and fails closed below
+                            # exactly like a missing scalar.
+                            #
+                            # (2026-12-08, `BASE_VERSION 3.2.0`) WHICH symbols owe an
+                            # operator cost is the CALLER's declaration (`held_set`), not
+                            # this loop's inference from the simulated book:
+                            #   * `held_set is None` (backtest, the historical default):
+                            #     unchanged -- the simulated book IS the book that must be
+                            #     stopped, so every `prev_w > 1e-4` symbol must carry a
+                            #     positive basis or the run fails closed below.
+                            #   * `held_set` given (live: the real broker holdings): only a
+                            #     DECLARED position owes an operator cost (missing /
+                            #     non-positive still fails closed with the same error).
+                            #     A symbol the SIMULATION held on this historical bar but
+                            #     the broker does not is a HISTORICAL SIMULATED POSITION --
+                            #     it only feeds signal / cooldown / peak arithmetic so the
+                            #     live weights are reproducible, it produces no real order,
+                            #     and therefore there IS no operator cost to demand. It
+                            #     anchors on this bar's close (`reference` basis), never
+                            #     raising. Both branches converge on the same
+                            #     `asset_peak_price = max(anchor, curr_p)` /
+                            #     `asset_cooldown_until` / regime-weight / sector-throttle /
+                            #     vol-targeting bookkeeping below -- only the anchor value
+                            #     differs, so a live run whose costs EQUAL the closes
+                            #     produces bit-identical weights either way.
+                            _declared_position = held_set is None or s in held_set
+                            if not _declared_position:
+                                asset_entry_price[s] = curr_p
+                                asset_peak_price[s] = max(curr_p, curr_p)
+                            else:
+                                _raw_cost = entry_cost_basis.get(s)
+                                _cost_value = _lookup_entry_cost_basis(_raw_cost, date)
+                                # (2026-12-08, `BASE_VERSION 3.3.0`) one shared validator;
+                                # the message is byte-identical to 3.0.0/3.1.0.
+                                _cost = _require_positive_operator_cost(
+                                    s, _cost_value, date, curr_p, "params['entry_cost_basis']"
+                                )
+                                asset_entry_price[s] = _cost
+                                # Peak starts AT the cost, never below it: a fill above the
+                                # close must not hand the stop a peak it never traded through.
+                                asset_peak_price[s] = max(_cost, curr_p)
                         else:
-                            if curr_p > (asset_peak_price[s] or curr_p):
-                                asset_peak_price[s] = curr_p
-                            is_stopped = False
-                            if stop_mode == "atr_trailing":
-                                cur_atr = float(atr_14_matrix[s].iloc[t]) if s in atr_14_matrix.columns else (curr_p * 0.02)
-                                peak_p = asset_peak_price[s] or curr_p
-                                if peak_p >= asset_entry_price[s] * 1.05:
-                                    eff_stop_mult = stop_atr_mult
-                                    if enable_adaptive_stop_atr:
-                                        s_vol = float(asset_vol_21d.iloc[t][s]) if (s in asset_vol_21d.columns and pd.notna(asset_vol_21d.iloc[t][s])) else target_vol
-                                        med_vol = float(asset_vol_21d.iloc[t].median()) if not asset_vol_21d.iloc[t].empty else target_vol
-                                        if s_vol > 0.05 and med_vol > 0.05:
-                                            eff_stop_mult = float(np.clip(stop_atr_mult * (med_vol / s_vol), 3.5, 7.5))
-                                    trailing_stop_p = max(asset_entry_price[s] * 0.92, peak_p - eff_stop_mult * cur_atr)
-                                    # Track C Anchor 5: Structural ZG/VAL Chandelier Stop floor
-                                    if enable_structural_chandelier_stop and s in universe and not universe[s].empty:
-                                        df_u = universe[s]
-                                        if date in df_u.index:
-                                            cols_u = df_u.columns
-                                            zg = df_u.loc[date, "ZG"] if "ZG" in cols_u else (df_u.loc[date, "zg"] if "zg" in cols_u else np.nan)
-                                            val = df_u.loc[date, "VAL"] if "VAL" in cols_u else (df_u.loc[date, "val"] if "val" in cols_u else np.nan)
-                                            if pd.notna(zg) and pd.notna(val):
-                                                struct_floor = min(float(zg), float(val)) * 0.985
-                                                trailing_stop_p = max(trailing_stop_p, struct_floor)
-                                            elif pd.notna(zg):
-                                                trailing_stop_p = max(trailing_stop_p, float(zg) * 0.985)
-                                            elif pd.notna(val):
-                                                trailing_stop_p = max(trailing_stop_p, float(val) * 0.985)
-                                else:
-                                    trailing_stop_p = asset_entry_price[s] * 0.92
-                                if curr_p < trailing_stop_p:
-                                    is_stopped = True
-                                    # (2026-11-17 owner ruling) The anti-washout 5m
-                                    # exemption that used to live here is DELETED with
-                                    # `enable_5m_stop_filter`.
-
-                                # Track C Anchor 5: Naked POC profit taking protection
-                                if not is_stopped and enable_structural_chandelier_stop and asset_entry_price[s] and curr_p >= asset_entry_price[s] * 1.10:
-                                    if s in universe and not universe[s].empty:
-                                        df_u = universe[s]
-                                        if date in df_u.index:
-                                            cols_u = df_u.columns
-                                            npoc_col = "NPOC" if "NPOC" in cols_u else ("npoc" if "npoc" in cols_u else None)
-                                            if npoc_col and "standardized_divergence" in cols_u:
-                                                npoc_val = df_u.loc[date, npoc_col]
-                                                div_val = df_u.loc[date, "standardized_divergence"]
-                                                if pd.notna(npoc_val) and pd.notna(div_val):
-                                                    if curr_p >= float(npoc_val) and float(div_val) < -1.0:
-                                                        is_stopped = True
-
-                                # (2026-11-17 owner ruling) The "Sub-level 3S take-profit
-                                # lock" that used to sit here is DELETED: its entire body
-                                # was gated on `enable_intraday_5m or enable_5m_stop_filter`
-                                # and its only action ran inside that test, so removing the
-                                # two enclosing branch headers changes no outcome.
-                            elif stop_mode == "fixed_pct":
-                                if curr_p < asset_entry_price[s] * 0.92:
-                                    is_stopped = True
+                            # (2026-12-08, `BASE_VERSION 3.3.0`) THE stop decision
+                            # lives in exactly one place (`_asset_stop_verdict`); this
+                            # call site only feeds it the engine-ledger state and
+                            # applies the resulting writes.
+                            _cur_atr = float(atr_14_matrix[s].iloc[t]) if s in atr_14_matrix.columns else (curr_p * 0.02)
+                            is_stopped, _peak_after = _asset_stop_verdict(
+                                symbol=s,
+                                date=date,
+                                curr_p=curr_p,
+                                entry_p=float(asset_entry_price[s]),
+                                peak_p=asset_peak_price[s],
+                                stop_mode=stop_mode,
+                                stop_atr_mult=stop_atr_mult,
+                                enable_adaptive_stop_atr=enable_adaptive_stop_atr,
+                                enable_structural_chandelier_stop=enable_structural_chandelier_stop,
+                                atr_value=_cur_atr,
+                                vol_row=asset_vol_21d.iloc[t],
+                                target_vol=target_vol,
+                                universe=universe,
+                            )
+                            asset_peak_price[s] = _peak_after
 
                             if is_stopped:
                                 asset_emergency_df.loc[date, s] = True
@@ -1415,6 +1752,76 @@ class BaseBlendAllocationStrategy(AllocationTemplate):
                         if t >= asset_cooldown_until[s]:
                             asset_entry_price[s] = None
                             asset_peak_price[s] = None
+
+            # (2026-12-08, `BASE_VERSION 3.3.0`) `caller_book` DECISION-BAR SEED.
+            # Historical bars produced NO risk-state transition above, so the engine's
+            # book is empty/inert on the live path. On the LAST bar only, seed the
+            # anchors/peaks from the caller's real ledger -- `cost` is the operator
+            # weighted fill cost, `peak` is the caller's marked peak -- and run the SAME
+            # `_asset_stop_verdict` math once. A breach is published through
+            # `asset_emergency_df` (the existing zeroing rule). `asset_cooldown_until`
+            # is deliberately NOT written: the real re-entry cooldown is owned by the
+            # lifecycle layer (`common/position_lifecycle.py`).
+            if (
+                stop_mode in ("atr_trailing", "fixed_pct")
+                and risk_book_source == "caller_book"
+                and t == len(master_index) - 1
+            ):
+                for _s in list(live_book.keys()):
+                    _spec = live_book.get(_s)
+                    _curr_p = (
+                        float(universe[_s]["Close"].reindex(master_index).ffill().iloc[t])
+                        if _s in universe and not universe[_s].empty
+                        else 0.0
+                    )
+                    _spec_cost = _spec.get("cost") if isinstance(_spec, dict) else None
+                    _entry_p = _require_positive_operator_cost(
+                        _s,
+                        _spec_cost,
+                        date,
+                        _curr_p,
+                        f"params['live_book'][{_s!r}]['cost']",
+                    )
+                    _peak_raw = _spec.get("peak") if isinstance(_spec, dict) else None
+                    try:
+                        _peak_p = float(_peak_raw) if _peak_raw is not None else 0.0
+                    except (TypeError, ValueError):
+                        _peak_p = 0.0
+                    if not np.isfinite(_peak_p) or _peak_p <= 0:
+                        # Broker book has no peak concept: fall back to the worst-case
+                        # anchor the engine itself uses on a fresh position.
+                        _peak_p = max(_entry_p, _curr_p)
+                    if _s not in risky_symbols:
+                        # A real holding outside the traded universe cannot be priced or
+                        # zeroed here; the cost was still validated above.
+                        continue
+                    asset_entry_price[_s] = _entry_p
+                    asset_peak_price[_s] = _peak_p
+                    if _curr_p <= 0:
+                        continue
+                    _cur_atr = float(atr_14_matrix[_s].iloc[t]) if _s in atr_14_matrix.columns else (_curr_p * 0.02)
+                    _is_stopped, _peak_after = _asset_stop_verdict(
+                        symbol=_s,
+                        date=date,
+                        curr_p=_curr_p,
+                        entry_p=_entry_p,
+                        peak_p=_peak_p,
+                        stop_mode=stop_mode,
+                        stop_atr_mult=stop_atr_mult,
+                        enable_adaptive_stop_atr=enable_adaptive_stop_atr,
+                        enable_structural_chandelier_stop=enable_structural_chandelier_stop,
+                        atr_value=_cur_atr,
+                        vol_row=asset_vol_21d.iloc[t],
+                        target_vol=target_vol,
+                        universe=universe,
+                    )
+                    asset_peak_price[_s] = _peak_after
+                    if _is_stopped:
+                        asset_emergency_df.loc[date, _s] = True
+                        # Same-bar clear: the engine's own route is the cooldown write,
+                        # which the live path must NOT perform. The shared enforcement
+                        # loop below turns this marker into the identical `raw_w = 0`.
+                        caller_book_stop_zero.add(_s)
 
             # Fast-recovery override detection
             lookback_idx = max(0, len(nav_history) - 1 - 10)
@@ -1968,6 +2375,14 @@ class BaseBlendAllocationStrategy(AllocationTemplate):
                     if float(raw_w[s]) > 0.0:
                         _record_zero_meta(s, "VETO", float(raw_w[s]), reason="cooldown")
                     raw_w[s] = 0.0
+                elif s in caller_book_stop_zero:
+                    # (2026-12-08, `BASE_VERSION 3.3.0`) caller_book decision-bar stop:
+                    # the verdict was made once in `_asset_stop_verdict`; this is only
+                    # its same-bar application (the engine-ledger route applies it via
+                    # `asset_cooldown_until`, which the live path does not write).
+                    if float(raw_w[s]) > 0.0:
+                        _record_zero_meta(s, "VETO", float(raw_w[s]), reason="caller_book_stop")
+                    raw_w[s] = 0.0
                 elif raw_w[s] > effective_cap:
                     raw_w[s] = effective_cap
 
@@ -1991,8 +2406,145 @@ class BaseBlendAllocationStrategy(AllocationTemplate):
                         if cash_proxy in symbols:
                             raw_w[cash_proxy] = max(0.0, 1.0 - float(raw_w[risky_symbols].sum()))
 
+            # (2026-12-08, `BASE_VERSION 3.4.0`) `caller_book` CONFIRMATION WINDOW REPLAY.
+            # The live path owns no confirmation state (it is not part of the injected
+            # `live_book`), so on the DECISION BAR the engine re-derives it from the last
+            # `W = max(min_entry_bars, guard_latency_bars)` bars of ITS OWN raw targets:
+            #
+            #   * entry: a candidate must satisfy `raw target >= entry_thresh` on the
+            #     last `min_entry_bars` bars consecutively, else its decision-bar target
+            #     is 0 (ENTRY_PENDING -- "待确认", not an error);
+            #   * expansion: a held name asking for `>= min_weight_change` more must show
+            #     the same consecutive persistence, else the request is suppressed back to
+            #     the current weight;
+            #   * exit: a `live_book` holding needs `guard_latency_bars` consecutive
+            #     trailing zero-signal bars to be cleared; below that the CURRENT weight is
+            #     frozen (the same freeze semantics the inertia kernel uses).
+            #
+            # An already-held name is entry-CONFIRMED by construction (requirement: do not
+            # mark a real position "pending"), and its exit streak starts from the trailing
+            # zeros of the window. A decision-bar stop verdict (`caller_book_stop_zero`)
+            # always wins and is never frozen back.
+            #
+            # Risk STATE is still not replayed: no anchor, no stop, no cooldown write on
+            # any window bar -- only these weight counters.
+            if risk_book_source == "caller_book":
+                caller_window_targets[t] = {s: float(raw_w[s]) for s in risky_symbols}
+                for _old_t in [k for k in caller_window_targets if k < t - confirm_window_bars + 1]:
+                    del caller_window_targets[_old_t]
+                if t == len(master_index) - 1:
+                    _prev_date_w = master_index[t - 1] if t > 0 else None
+                    _win_bar_idx = list(range(t - confirm_window_bars + 1, t + 1))
+                    # FAIL-SAFE: fewer than `W` bars of history => no entry may be opened.
+                    # The window is incomplete, so no streak can be asserted; existing
+                    # holdings keep their current weight (exit unconfirmed) and only the
+                    # decision-bar stop above can clear them.
+                    _history_ok = t + 1 >= confirm_window_bars and all(i in caller_window_targets for i in _win_bar_idx)
+                    for _s in risky_symbols:
+                        _prev_w = (
+                            float(desired_weights.loc[_prev_date_w, _s])
+                            if _prev_date_w is not None and _s in desired_weights.columns
+                            else 0.0
+                        )
+                        _target_w = float(raw_w[_s])
+                        if _s in caller_book_stop_zero:
+                            # Decision-bar stop already decided this name; nothing here
+                            # may resurrect it.
+                            entry_signal_bars[_s] = 0
+                            expansion_signal_bars[_s] = 0
+                            continue
+                        if _s in caller_book_held:
+                            # 4. an existing position is entry-confirmed
+                            entry_signal_bars[_s] = min_entry_bars
+                            if not _history_ok:
+                                # no evidence either way => freeze, never liquidate blind
+                                expansion_signal_bars[_s] = 0
+                                if _prev_w > 1e-4:
+                                    raw_w[_s] = _prev_w
+                                continue
+                            _zero_flags = [
+                                float(caller_window_targets[i][_s]) <= 1e-4 for i in _win_bar_idx
+                            ]
+                            _exit_streak = _trailing_true_streak(_zero_flags)
+                            if int(guard_latency_bars) > 0 and _exit_streak >= int(guard_latency_bars):
+                                # 3. exit confirmed -> clear on the decision bar
+                                raw_w[_s] = 0.0
+                                entry_signal_bars[_s] = 0
+                                expansion_signal_bars[_s] = 0
+                                continue
+                            if _target_w <= 1e-4:
+                                # 3. exit NOT yet confirmed -> freeze the current weight
+                                raw_w[_s] = _prev_w if _prev_w > 1e-4 else 0.0
+                                expansion_signal_bars[_s] = 0
+                                continue
+                            # 2./expansion: a real weight increase must persist too. Only
+                            # meaningful when the engine's own book was holding on the prior
+                            # bar; a `live_book` name the simulation never held has no
+                            # engine `prev_w` to measure an increase against and must not be
+                            # frozen to 0.0 (that would liquidate a real position).
+                            if (
+                                min_entry_bars > 1
+                                and _prev_w > 1e-4
+                                and (_target_w - _prev_w) >= min_weight_change
+                            ):
+                                _exp_flags = []
+                                for i in _win_bar_idx:
+                                    _bar_w = float(caller_window_targets[i][_s])
+                                    _bar_prev = (
+                                        float(desired_weights.loc[master_index[i - 1], _s])
+                                        if i > 0
+                                        else 0.0
+                                    )
+                                    _exp_flags.append((_bar_w - _bar_prev) >= min_weight_change)
+                                _exp_streak = _trailing_true_streak(_exp_flags)
+                                expansion_signal_bars[_s] = _exp_streak
+                                if _exp_streak < min_entry_bars:
+                                    raw_w[_s] = _prev_w
+                            else:
+                                expansion_signal_bars[_s] = 0
+                            continue
+                        # 2. entry confirmation for a candidate
+                        if min_entry_bars <= 1:
+                            # No entry confirmation was requested on this run => keep the
+                            # 3.3.0 live behaviour exactly (the block that used to be
+                            # skipped also skipped its `entry_threshold` zeroing; the
+                            # inertia kernel's `entry_threshold` buy band is what blocks a
+                            # sub-threshold fresh entry there). Only the counter is written.
+                            entry_signal_bars[_s] = min_entry_bars if _target_w >= entry_thresh else 0
+                            continue
+                        if _target_w >= entry_thresh:
+                            if not _history_ok:
+                                # FAIL-SAFE: a configured confirmation window cannot be
+                                # asserted on a short history => do not open. No
+                                # ENTRY_PENDING claim is published (there is no signal to
+                                # confirm, and a fake pending would be a lie to the ticket).
+                                entry_signal_bars[_s] = 0
+                                raw_w[_s] = 0.0
+                                continue
+                            _entry_flags = [
+                                float(caller_window_targets[i][_s]) >= entry_thresh
+                                for i in _win_bar_idx
+                            ]
+                            _entry_streak = _trailing_true_streak(_entry_flags)
+                            entry_signal_bars[_s] = _entry_streak
+                            if _entry_streak < min_entry_bars:
+                                _record_zero_meta(_s, "ENTRY_PENDING", _target_w, reason=None)
+                                raw_w[_s] = 0.0
+                        else:
+                            entry_signal_bars[_s] = 0
+                            if _target_w > 0.0:
+                                _record_zero_meta(_s, "SUB_THRESHOLD", _target_w, reason=None)
+                            raw_w[_s] = 0.0
+
             # Pre-emptive Entry Confirmation Filter ("avoid 1-day trading by not entering")
-            if min_entry_bars > 1:
+            # (2026-12-08, `BASE_VERSION 3.4.0`) `caller_book` no longer skips entry /
+            # expansion confirmation: the block ABOVE re-derives both from the W-bar
+            # window of the engine's own raw targets, because the live caller cannot
+            # supply streak counters. This block stays the `engine_ledger` per-bar
+            # transition, byte-for-byte -- its in-loop fast paths (volume/breadth
+            # confluence, Wyckoff spring) are deliberately NOT replayed on the live path,
+            # so a live entry is never FASTER than its already-confirmed backtest sibling.
+            if min_entry_bars > 1 and risk_book_source == "engine_ledger":
                 prev_date_w = master_index[t - 1] if t > 0 else None
                 for s in risky_symbols:
                     prev_w = float(desired_weights.loc[prev_date_w, s]) if prev_date_w is not None else 0.0
@@ -2224,7 +2776,10 @@ class BaseBlendAllocationStrategy(AllocationTemplate):
 
             # Cooldown Parity: Track normal strategic exits (when target drops to 0.0)
             # and enforce normal_cooldown_bars to prevent immediate 1-bar whipsaw re-entry.
-            if t > 0:
+            # (2026-12-08, `BASE_VERSION 3.3.0`) `caller_book` does NOT advance cooldown
+            # or clear anchors from a simulated exit: both are real book state owned by
+            # the caller/lifecycle layer.
+            if t > 0 and risk_book_source == "engine_ledger":
                 prev_date_w = master_index[t - 1]
                 for s in risky_symbols:
                     prev_w_val = float(desired_weights.loc[prev_date_w, s])

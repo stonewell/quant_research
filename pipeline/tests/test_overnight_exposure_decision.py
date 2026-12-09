@@ -311,7 +311,12 @@ def _price_taking_moment(day: dt.date, convention: str) -> pd.Timestamp:
                           observation is at/after 14:45 -- the frozen justification for the
                           cutoff ordering.
     """
-    assert convention in EXECUTION_PRICE_MODES, f"{convention!r} is not an engine mode"
+    # `close` was RETIRED as an execution mode (2026-12-08) but the 15:00 close
+    # print is still the price-taking instant this look-ahead ordering test is
+    # about, so it stays a valid convention here.
+    assert convention in EXECUTION_PRICE_MODES or convention == "close", (
+        f"{convention!r} is not a known price-taking convention"
+    )
     if convention == "close":
         return pd.Timestamp(f"{day.isoformat()} {LAST_LABEL}", tz=TZ)
     if convention == "intraday_twap":
@@ -357,7 +362,7 @@ def test_decision_is_independent_of_execution_price_by_construction():
     assert not any(p.kind is inspect.Parameter.VAR_KEYWORD for p in parameters.values())
 
     frame = _set_at(_flat(DAY), CUTOFF_LABEL, 84.0)
-    for mode in EXECUTION_PRICE_MODES:
+    for mode in (*EXECUTION_PRICE_MODES, "close"):
         with pytest.raises(TypeError):
             decide_overnight_exposure(frame, DAY, execution_price=mode)
     with pytest.raises(TypeError):

@@ -498,10 +498,11 @@ def create_app(storage: Optional[StorageManager] = None) -> FastAPI:
                 # (P1-1, 2026-11-12) Explicit forward (see above): dropping it would make
                 # the deploy judge a different 5m publication window than the gate.
                 intraday_publish_after=publish_after,
-                # (Phase B, 2026-11-30) Explicit forward (same silent-drop hazard):
-                # `RunDeployRequest.use_operator_cost_basis` now defaults to False (Rule 9
-                # revert), so omitting it here would keep the service's `False` default and
-                # silently ignore a TICKED checkbox -- i.e. the checkbox would be cosmetic.
+                # (Phase B, 2026-11-30; 2026-12-08 `BASE_VERSION 3.0.0`) Explicit forward
+                # (same silent-drop hazard): `RunDeployRequest.use_operator_cost_basis`
+                # now defaults to True -- the operator cost is a MANDATORY model input --
+                # so omitting it here would keep the service's `False` default and send a
+                # client that ticked the box the legacy argv.
                 use_operator_cost_basis=payload.use_operator_cost_basis,
             )
         except Exception as exc:

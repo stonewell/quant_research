@@ -115,18 +115,20 @@ def test_us_trading_sec_fee_on_sell_only():
 
 def test_us_trading_t_plus_zero_intraday():
     """US trading permits T+0 selling (no T+1 hold)."""
-    idx = pd.bdate_range("2023-01-01", periods=3)
+    # FOUR bars: `close` was retired 2026-12-08, so each instruction fills one
+    # session later (buy on idx[2], sell on idx[3]) -- no T+1 hold blocks either.
+    idx = pd.bdate_range("2023-01-01", periods=4)
     df = pd.DataFrame({
-        "Open": [100.0, 100.0, 100.0],
-        "High": [100.0, 100.0, 100.0],
-        "Low": [100.0, 100.0, 100.0],
-        "Close": [100.0, 100.0, 100.0],
-        "Volume": [100000.0] * 3,
+        "Open": [100.0, 100.0, 100.0, 100.0],
+        "High": [100.0, 100.0, 100.0, 100.0],
+        "Low": [100.0, 100.0, 100.0, 100.0],
+        "Close": [100.0, 100.0, 100.0, 100.0],
+        "Volume": [100000.0] * 4,
     }, index=idx)
     universe = {"QQQ": df}
     tw = pd.DataFrame(np.nan, index=idx, columns=["QQQ"])
-    tw.iloc[1] = [0.50]  # Buy on day 1
-    tw.iloc[2] = [0.0]   # Sell on day 2
+    tw.iloc[1] = [0.50]  # Buy (exec day 2)
+    tw.iloc[2] = [0.0]   # Sell (exec day 3)
 
     res = run_allocation_backtest(universe, tw, us_trading=True)
     trades = res["rebalance_report"]

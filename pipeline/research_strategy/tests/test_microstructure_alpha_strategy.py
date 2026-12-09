@@ -316,7 +316,7 @@ def test_w13_ms7_backtest_and_live_5m_parity_and_no_params_mutation():
         china_trading=False,
         us_trading=False,
         hk_trading=False,
-        execution_price="close",
+        execution_price="next_open",
         market_impact=False,
         market_impact_gamma=1.0,
         max_volume_participation=None,

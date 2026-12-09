@@ -12,6 +12,32 @@ import numpy as np
 import pandas as pd
 import pytest
 
+@pytest.fixture(autouse=True)
+def _synthetic_operator_cost_basis(monkeypatch):
+    """(2026-12-08, `BASE_VERSION 3.0.0`) supply the mandatory stop anchor for held symbols.
+
+    `main()` now REFUSES to issue a ticket when a HELD symbol has no operator weighted cost
+    (`OperatorCostBasisRequiredError`), because the engine derives its stop anchor from
+    `params["entry_cost_basis"]`. This module's fixtures carry lots but no cost map. Rather
+    than relaxing the gate, this harness supplies a SYNTHETIC basis equal to each held
+    symbol's LAST CLOSE -- the anchor the pre-3.0.0 reference-price path used -- so the
+    behaviour these tests pin is unchanged. The gate itself (refusal, named symbols, empty
+    book no-op) is pinned in `pipeline/tests/test_live_cost_basis_injection.py`.
+    """
+    import scripts.run_live_strategy as _rls
+
+    def _fill(held, cost_basis, *, last_prices=None, portfolio_value=None):
+        for symbol in list(held or {}):
+            if symbol in (cost_basis or {}):
+                continue
+            price = (last_prices or {}).get(symbol)
+            if price:
+                cost_basis[symbol] = float(price)
+
+    monkeypatch.setattr(_rls, "assert_operator_cost_basis_covers_held_book", _fill)
+
+
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
@@ -162,6 +188,15 @@ class TestOG2EndToEndOrderLimitPrices:
     ) -> dict:
         out_dir = tmp_path / ("on" if enable_sigma_buffer else "off")
         out_dir.mkdir(parents=True, exist_ok=True)
+        # (2026-12-08) A held leg needs a current-batch start from the run archive (the run
+        # refuses to ticket without it); declare the book FLAT on an old session
+        # (`account_state.json` only, so `holding_bars` is untouched). The resolver's own
+        # contract is pinned in `test_live_peak_window_batch_start.py`.
+        _seed_dir = out_dir / "2000-01-03"
+        _seed_dir.mkdir(parents=True, exist_ok=True)
+        (_seed_dir / "account_state.json").write_text(
+            json.dumps({"as_of_date": "2000-01-03", "holdings": {}}), encoding="utf-8"
+        )
         df_sym = _make_ohlcv_from_returns(as_of_date, returns, last_close=100.0)
         # Keep 120 bars by prepending flat history if needed so strategy/indicators never complain
         if len(df_sym) < 120:
@@ -283,6 +318,12 @@ class TestOG2EndToEndOrderLimitPrices:
         # Run with NO --enable-sigma-limit-buffer flag (Option A default ON)
         out_dir = tmp_path / "default_on_buy"
         out_dir.mkdir(parents=True, exist_ok=True)
+        # (2026-12-08) Held leg: declare a FLAT prior session so the current-batch start is
+        # resolvable (see `test_live_peak_window_batch_start.py` for the contract).
+        (out_dir / "2000-01-03").mkdir(parents=True, exist_ok=True)
+        (out_dir / "2000-01-03" / "account_state.json").write_text(
+            json.dumps({"as_of_date": "2000-01-03", "holdings": {}}), encoding="utf-8"
+        )
         df_sym = _make_ohlcv_from_returns("2026-03-05", rets_high_vol, last_close=100.0)
         pad_dates = pd.bdate_range(end=df_sym.index[0], periods=121 - len(df_sym))[:-1]
         df_sym = pd.concat([
@@ -333,6 +374,12 @@ class TestOG2EndToEndOrderLimitPrices:
         # SELL with default ON -> 0.5 * 3.08% ~ 1.54% (above 1.0% BUY cap, below 2.0% SELL cap)
         out_sell = tmp_path / "default_on_sell"
         out_sell.mkdir(parents=True, exist_ok=True)
+        # (2026-12-08) Held leg: declare a FLAT prior session so the current-batch start is
+        # resolvable (see `test_live_peak_window_batch_start.py` for the contract).
+        (out_sell / "2000-01-03").mkdir(parents=True, exist_ok=True)
+        (out_sell / "2000-01-03" / "account_state.json").write_text(
+            json.dumps({"as_of_date": "2000-01-03", "holdings": {}}), encoding="utf-8"
+        )
         class _StubSellTemplate:
             version = "1.0.0"
             def generate_weights(self, u, params=None):
