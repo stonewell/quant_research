@@ -171,6 +171,9 @@ __all__ = [
     "is_liquidation_event",
     "RequestSemantics",
     "coerce_request_semantics",
+    # CD1 (§2.43): the live runner keys its two final lifecycle write points on the
+    # SAME discriminator gate 6 uses, so the literal is defined exactly once.
+    "CALLER_BOOK_STOP_VETO_REASON",
     "PolicyAction",
     "AssetState",
     "PolicyContext",
@@ -421,6 +424,27 @@ NON_TRADING_ACTIONS = frozenset(
         PolicyAction.COOLDOWN_BLOCKED,
     }
 )
+
+
+#: CD1 (`docs/development_plan.md` §2.43): the `veto_reason` the blend engine publishes
+#: for a stop IT decided on the live `risk_book_source="caller_book"` path
+#: (`pipeline/research/blend/blend_base.py:2384`). That path sends the kernel a bare
+#: `request_semantics="VETO"` zero request plus this reason -- the only thing that tells
+#: a price stop apart from every other veto, since the kernel never sees the blend's
+#: anchor/trigger arithmetic.
+CALLER_BOOK_STOP_VETO_REASON = "caller_book_stop"
+
+
+def _is_caller_book_stop(ctx: "PolicyContext") -> bool:
+    """True when this bar's zero request is a blend `caller_book` stop (CD1).
+
+    Gate 6's cooldown choice keys on this and nothing else: the blend does not say
+    whether the stop was hard or trailing, so a stop label is the most specific
+    honest one (`ExitType.HARD_STOP`). Every OTHER veto reason (`incumbent`, `cyq`,
+    `consolidation`, `cooldown`, `spring_top_divergence`) is not a price stop and
+    keeps the ordinary `normal_cooldown_bars` / `ExitType.NORMAL` treatment.
+    """
+    return ctx.veto_reason == CALLER_BOOK_STOP_VETO_REASON
 
 
 def _is_zero_request(raw_target_weight: float) -> bool:
@@ -1012,7 +1036,11 @@ class AssetPolicy:
           4. minimum entry weight gate;
           5. entry-confirmation streak (`guard_latency_bars`) + volume/breadth
              fast path;
-          6. exit-confirmation streak (raw target exactly zero);
+          6. exit-confirmation streak (raw target exactly zero); a confirmed
+             EXIT is a `SELL` -- a blend `caller_book` stop (CD1, veto reason
+             `caller_book_stop`) cools `asset_stop_cooldown_bars` under
+             `ExitType.HARD_STOP`, every other zero veto cools
+             `normal_cooldown_bars` under `ExitType.NORMAL`;
           7. inertia (absolute band, plus the optional relative trim hurdle);
           8. tenure lock -- SELL direction only, and it can never override
              gate 2 (which already returned).
@@ -1478,8 +1506,20 @@ class AssetPolicy:
                 if st.exit_streak >= cfg.guard_latency_bars:
                     streak_count = st.exit_streak
                     st.state = PositionState.COOLDOWN
-                    st.cooldown_remaining = cfg.normal_cooldown_bars
-                    st.last_exit_type = ExitType.NORMAL.value
+                    # (CD1, `docs/development_plan.md` §2.43) A blend `caller_book`
+                    # stop reaches gate 6 as an ordinary zero VETO request, so this
+                    # branch used to cool `normal_cooldown_bars` (live: 2) under a
+                    # NORMAL label while the backtest cooled `asset_stop_cooldown_bars`
+                    # (5) at `blend_base.py:1746` -- live re-admitted the name 3 bars
+                    # early (Rule 11 parity). The `veto_reason` is the discriminator:
+                    # it is emitted ONLY under `risk_book_source="caller_book"`, and a
+                    # stop gets the stop cooldown. All other VETO reasons keep NORMAL.
+                    if _is_caller_book_stop(ctx):
+                        st.cooldown_remaining = cfg.asset_stop_cooldown_bars
+                        st.last_exit_type = ExitType.HARD_STOP.value
+                    else:
+                        st.cooldown_remaining = cfg.normal_cooldown_bars
+                        st.last_exit_type = ExitType.NORMAL.value
                     # Retain the exit PRINT for the opt-in re-entry gate (gate
                     # 3b). Additive state write only -- the decision below is
                     # unchanged, and nothing reads the field while the gate is OFF.

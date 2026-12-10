@@ -23,6 +23,9 @@ Pinned here:
      decision bar => cleared.
   5. INSUFFICIENT HISTORY (< W bars) -- no entry, no exception, no fake pending signal.
   6. PARITY -- omitting `risk_book_source` is byte-identical to `"engine_ledger"`.
+  7. CD1 CONTRACT -- the decision-bar stop's published meta carries
+     `veto_reason="caller_book_stop"` (the string `common/position_policy.py` gate 6
+     keys its STOP cooldown on).
 
 100% offline: synthetic OHLCV only (`common.testing.make_ohlcv_from_closes`).
 """
@@ -269,6 +272,37 @@ def test_decision_bar_stop_still_clears_a_live_holding():
         _caller_params(live_book={_SUBJECT: {"cost": 100.0, "peak": 100.0}}),
     )
     assert float(_dense(out)[_SUBJECT].iloc[-1]) == 0.0
+
+
+def test_decision_bar_stop_publishes_caller_book_stop_veto_reason():
+    """CD1: the published meta names the stop with `veto_reason="caller_book_stop"`.
+
+    `common/position_policy.py` gate 6 keys its STOP cooldown on exactly this string (it
+    is the only thing that tells the blend's `caller_book` stop apart from every other
+    VETO), so the producer side is pinned at the deployed 5-bar setting -- a rename or a
+    silent reason drift here would put live back on the 2-bar `NORMAL` cooldown.
+    """
+    universe = _flat_then(90.0)  # breach on the decision bar only
+    cfg = _make_cfg(min_entry_bars=2)
+    cfg.blend_asset_stop_cooldown_bars = 5
+    strat, out = _run(
+        range(_N_DAYS),
+        universe,
+        cfg,
+        _caller_params(live_book={_SUBJECT: {"cost": 100.0, "peak": 100.0}}),
+    )
+    assert float(_dense(out)[_SUBJECT].iloc[-1]) == 0.0, (
+        "fixture error: the decision-bar stop did not clear the holding"
+    )
+    meta = strat._last_request_meta.get(out.index[-1], {}).get(_SUBJECT)
+    assert meta is not None, (
+        "the decision-bar stop published no request meta; the kernel would have no way "
+        f"to tell a stop from any other veto. published: {strat._last_request_meta!r}"
+    )
+    assert meta.get("request_semantics") == "VETO"
+    assert meta.get("veto_reason") == "caller_book_stop", (
+        f"CD1 contract: expected veto_reason='caller_book_stop', got {meta!r}"
+    )
 
 
 def test_no_breach_inside_window_keeps_the_holding():

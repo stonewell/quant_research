@@ -168,6 +168,10 @@ from common.position_lifecycle import (
     resolve_position_policy_config,
     step_position_lifecycle,
 )
+# CD1 (`docs/development_plan.md` §2.43): the ONE `veto_reason` a `caller_book` blend
+# stop publishes. The two final lifecycle write points below key on it exactly like gate
+# 6 does, so the literal lives in the kernel module only.
+from common.position_policy import CALLER_BOOK_STOP_VETO_REASON
 from common.strategy_spec import _STATIC_TEMPLATES, get_template, load_strategy_file
 from common.universe import (
     FALLBACK_STOCK_NAMES,
@@ -3737,6 +3741,52 @@ def _archived_voided_ticket(run_dir: str) -> Tuple[bool, set]:
     return False, set()
 
 
+def _archived_dir_carries_book(run_dir: str) -> bool:
+    """True when `run_dir` carries at least one book source `_read_archived_book` can read.
+
+    Applies to BOTH shapes `_iter_archived_run_dirs` walks: a DATE dir (`<date>/`) and an
+    INSTANCE dir (`<date>/<HHMMSS>/`). Either is a round worth walking only when it holds a
+    book: `post_holdings.json`, `holdings.json`, or an `account_state.json` whose top-level
+    `holdings` key is a JSON object.
+
+    WHY THIS GUARD EXISTS (2026-12-09 failure): a Stage-1-only snapshot dir (the web layer's
+    `account_state.json` written BEFORE the trade, with NO `holdings` key and no delivered
+    book) was yielded by `_iter_archived_run_dirs` on bare file EXISTENCE -- first for
+    instance dirs, and for date dirs the same bare check survived a first pass at this fix.
+    `_read_archived_book` then returned `None`, `resolve_current_batch_start_dates` set
+    `archive_broken` and `break`-ed, and the whole walk aborted -- every still-pending symbol
+    was mislabelled `归档不可读` and Stage 2 refused to ticket (`600660.SH` / `601919.SH`),
+    collapsing the printed scan range from ~43 trading days to 7. Real Stage-1-only DATE
+    dirs (`2026-11-01`, `2026-10-25`, `2026-10-23` in the 2026-12-08 archive) kept the walk
+    aborting until this check was shared by both branches. Such a dir is not a corrupt book,
+    it is simply not a book: skip it and keep walking. Do not "simplify" this back to
+    `os.path.exists` / `os.path.isdir`.
+
+    Skipping a DATE dir never skips its instance dirs: each instance is judged on its own by
+    this same check.
+
+    A CORRUPT `account_state.json` (unparsable, or unreadable) deliberately counts as
+    PRESENT: the round is still yielded so `_read_archived_book` / the caller fail closed
+    with `归档不可读` rather than silently skipping a book we could not verify. Only a
+    MISSING state file, or one whose `holdings` is absent / `null` / not an object, is not
+    a book.
+    """
+    if os.path.exists(os.path.join(run_dir, POST_HOLDINGS_FILENAME)):
+        return True
+    if os.path.exists(os.path.join(run_dir, "holdings.json")):
+        return True
+    state_path = os.path.join(run_dir, "account_state.json")
+    if not os.path.exists(state_path):
+        return False
+    try:
+        with open(state_path, "r", encoding="utf-8") as handle:
+            state = json.load(handle)
+    except (OSError, ValueError, TypeError):
+        # Unparsable/unreadable snapshot: fail CLOSED downstream, never skip it here.
+        return True
+    return isinstance(state, dict) and isinstance(state.get("holdings"), dict)
+
+
 def _iter_archived_run_dirs(output_dir: Optional[str], as_of_date: Optional[str]):
     """`(run_date, run_dir)` of archived rounds STRICTLY BEFORE `as_of_date`, newest first.
 
@@ -3783,11 +3833,12 @@ def _iter_archived_run_dirs(output_dir: Optional[str], as_of_date: Optional[str]
             date_dir = os.path.join(root, run_date)
             if not os.path.isdir(date_dir):
                 continue
-            if (
-                os.path.exists(os.path.join(date_dir, POST_HOLDINGS_FILENAME))
-                or os.path.exists(os.path.join(date_dir, "account_state.json"))
-                or os.path.exists(os.path.join(date_dir, "holdings.json"))
-            ):
+            # A date dir is a round only if it CARRIES A BOOK -- the SAME readability check
+            # the instance loop below uses. Bare existence of `account_state.json` yielded
+            # Stage-1-only date dirs (`2026-11-01`, `2026-10-25`, `2026-10-23` on
+            # 2026-12-09) and aborted the whole walk via `归档不可读`. A corrupt book still
+            # passes here and fails closed in `_read_archived_book`.
+            if _archived_dir_carries_book(date_dir):
                 yield run_date, date_dir
             try:
                 instances = sorted(
@@ -3798,7 +3849,10 @@ def _iter_archived_run_dirs(output_dir: Optional[str], as_of_date: Optional[str]
                 instances = []
             for instance in instances:
                 instance_dir = os.path.join(date_dir, instance)
-                if os.path.isdir(instance_dir):
+                # Same rule per instance; a skipped DATE dir never skips its instances.
+                if os.path.isdir(instance_dir) and _archived_dir_carries_book(
+                    instance_dir
+                ):
                     yield run_date, instance_dir
         return
 
@@ -8152,6 +8206,23 @@ def resolve_dynamic_limit_buffer(
     return float(buf), "sigma_20"
 
 
+def is_caller_book_stop_meta(request_meta: Optional[dict]) -> bool:
+    """(CD1, `docs/development_plan.md` §2.43) Is this symbol's request meta a blend stop?
+
+    The runner's two final lifecycle write points re-state an exit's cooldown AFTER the
+    kernel already decided it, and both used to write `reentry_cooldown_bars` /
+    `ExitType.NORMAL` unconditionally -- stomping the STOP cooldown gate 6 assigns to a
+    `caller_book` stop and leaving live 3 bars looser than the backtest. They now key on
+    the SAME discriminator the kernel does (`CALLER_BOOK_STOP_VETO_REASON`), read from the
+    meta this run already forwards into `request_meta=`; `None` / any other reason ->
+    `False` (unchanged legacy behaviour).
+    """
+    return (
+        isinstance(request_meta, dict)
+        and request_meta.get("veto_reason") == CALLER_BOOK_STOP_VETO_REASON
+    )
+
+
 def main(cli_args: Optional[List[str]] = None):
     args = parse_args(cli_args)
     # (`R6`, rule r6.3) The overnight-de-risk budget, already validated inside `parse_args`
@@ -10861,13 +10932,27 @@ def main(cli_args: Optional[List[str]] = None):
         # (whether raw tgt_w <= 1e-6 or because lot rounding rounded it down to 0),
         # the asset has been fully liquidated. Reconcile state to COOLDOWN.
         if sym != cash_proxy and current_shares > 0 and target_shares == 0:
+            # (CD1, `docs/development_plan.md` §2.43) This restatement of the exit used to
+            # overwrite the kernel's verdict with `reentry_cooldown_bars` / NORMAL. For a
+            # blend `caller_book` stop that made live 3 bars LOOSER than the backtest's
+            # `asset_stop_cooldown_bars` (Rule 11 parity). Keep the STOP cooldown / label
+            # for exactly that reason; every other exit is unchanged.
+            _caller_book_stop = is_caller_book_stop_meta(
+                live_request_meta.get(sym) if isinstance(live_request_meta, dict) else None
+            )
             state.state = PositionState.COOLDOWN
-            state.cooldown_remaining = reentry_cooldown_bars
+            state.cooldown_remaining = (
+                max(lifecycle_cfg.stop_cooldown_bars, reentry_cooldown_bars)
+                if _caller_book_stop
+                else reentry_cooldown_bars
+            )
             state.held_bars = 0
             state.current_weight = 0.0
             state.entry_price = 0.0
             state.peak_price = 0.0
-            state.last_exit_type = ExitType.NORMAL.value
+            state.last_exit_type = (
+                ExitType.HARD_STOP.value if _caller_book_stop else ExitType.NORMAL.value
+            )
             state.entry_streak = 0
             state.exit_streak = 0
             updated_lifecycle_states[sym] = state.to_dict()
@@ -11867,8 +11952,18 @@ def main(cli_args: Optional[List[str]] = None):
                 dual_zero_target_streak.pop(sym, None)
                 dual_entry_signal_streak.pop(sym, None)
                 if sym in updated_lifecycle_states:
+                    # (CD1, `docs/development_plan.md` §2.43) Same discriminator as gate 6
+                    # and the lot-rounding site: a blend `caller_book` stop keeps the STOP
+                    # cooldown / label; every other exit keeps `reentry_cooldown_bars`.
+                    _caller_book_stop = is_caller_book_stop_meta(
+                        live_request_meta.get(sym) if isinstance(live_request_meta, dict) else None
+                    )
                     updated_lifecycle_states[sym]["state"] = PositionState.COOLDOWN.value
-                    updated_lifecycle_states[sym]["cooldown_remaining"] = reentry_cooldown_bars
+                    updated_lifecycle_states[sym]["cooldown_remaining"] = (
+                        max(lifecycle_cfg.stop_cooldown_bars, reentry_cooldown_bars)
+                        if _caller_book_stop
+                        else reentry_cooldown_bars
+                    )
                     updated_lifecycle_states[sym]["held_bars"] = 0
                     updated_lifecycle_states[sym]["entry_price"] = 0.0
                     updated_lifecycle_states[sym]["peak_price"] = 0.0
@@ -11884,7 +11979,9 @@ def main(cli_args: Optional[List[str]] = None):
                     updated_lifecycle_states[sym]["expansion_streak"] = 0
                     if p > 0:
                         updated_lifecycle_states[sym]["last_exit_price"] = float(p)
-                    if not updated_lifecycle_states[sym].get("last_exit_type"):
+                    if _caller_book_stop:
+                        updated_lifecycle_states[sym]["last_exit_type"] = ExitType.HARD_STOP.value
+                    elif not updated_lifecycle_states[sym].get("last_exit_type"):
                         updated_lifecycle_states[sym]["last_exit_type"] = ExitType.NORMAL.value
             elif cur_sh == 0 and tgt_sh == 0:
                 dual_holding_bars.pop(sym, None)

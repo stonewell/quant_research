@@ -76,6 +76,28 @@ def _run_dir_with_unreadable_book(root, day):
         f.write("{not json")
 
 
+_STRATEGY = "equal_weight"
+_UNIVERSE = "custom_universe"
+
+
+def _web_run_dir(root, day, instance=None):
+    """`<root>/<strategy>/<universe>/<date>/[<HHMMSS>/]` -- the web archive layout."""
+    session_dir = os.path.join(root, _STRATEGY, _UNIVERSE, day)
+    return os.path.join(session_dir, instance) if instance else session_dir
+
+
+def _web_output_dir(root):
+    """The `--output-dir` a live run for `_AS_OF` would use (date-shaped archive member)."""
+    return _web_run_dir(root, _AS_OF)
+
+
+def _write_state(run_dir, state):
+    """An archived `account_state.json` -- a Stage-1 snapshot has NO `holdings` book in it."""
+    os.makedirs(run_dir, exist_ok=True)
+    with open(os.path.join(run_dir, "account_state.json"), "w", encoding="utf-8") as f:
+        json.dump(state, f)
+
+
 # --------------------------------------------------------------------------- #
 # 1. `000938` shape: sold out mid-way, then bought back
 # --------------------------------------------------------------------------- #
@@ -161,6 +183,104 @@ def test_input_book_is_read_when_the_delivered_book_is_absent(tmp_path):
     assert resolve_current_batch_start_dates([_SYM], output_dir, _AS_OF) == {
         _SYM: "2024-05-09"
     }
+
+
+# --------------------------------------------------------------------------- #
+# 1b. (2026-12-09) Only a round that CARRIES A BOOK is walked
+# --------------------------------------------------------------------------- #
+# The web archive writes a Stage-1 snapshot (`account_state.json` BEFORE the trade) into
+# its own `<date>/<HHMMSS>/` instance dir. That dir has no book at all: no
+# `post_holdings.json`, no `holdings.json`, and no `holdings` key in the state. It must be
+# SKIPPED, never read as an unreadable book -- reading it returned `None`, set
+# `archive_broken` and aborted the whole walk, mislabelling every pending symbol
+# `归档不可读`. On 2026-12-09 that halted Stage 2 (`600660.SH` / `601919.SH`) and the
+# scan range collapsed from ~43 trading days to 7.
+def test_stage1_only_instance_dir_is_skipped_and_the_walk_continues(tmp_path):
+    """A Stage-1-only instance is not a round: skip it and keep dating the batch."""
+    root = str(tmp_path / "runs")
+    _write_book(_web_run_dir(root, "2024-05-09", "090000"), {_SYM: 100})
+    # Stage-1-only snapshot: state file, no `holdings` key, no delivered/input book.
+    _write_state(
+        _web_run_dir(root, "2024-05-08", "090000"),
+        {"as_of_date": "2024-05-08", "current_nav": 100000.0},
+    )
+    _write_book(_web_run_dir(root, "2024-05-07", "090000"), {_SYM: 0})
+    _write_book(_web_run_dir(root, "2024-05-06", "090000"), {_SYM: 100})
+
+    assert resolve_current_batch_start_dates([_SYM], _web_output_dir(root), _AS_OF) == {
+        _SYM: "2024-05-09"
+    }, "the book-less 2024-05-08 instance must be SKIPPED, not raise `归档不可读`"
+
+
+def test_corrupt_instance_book_still_fails_closed(tmp_path):
+    """A corrupt `post_holdings.json` inside an instance dir is still `归档不可读`, not a skip."""
+    root = str(tmp_path / "runs")
+    _write_book(_web_run_dir(root, "2024-05-08", "090000"), {_SYM: 100})
+    corrupt_dir = _web_run_dir(root, "2024-05-09", "090000")
+    os.makedirs(corrupt_dir, exist_ok=True)
+    with open(
+        os.path.join(corrupt_dir, "post_holdings.json"), "w", encoding="utf-8"
+    ) as f:
+        f.write("{not json")
+
+    with pytest.raises(BatchStartUndeterminedError) as excinfo:
+        resolve_current_batch_start_dates([_SYM], _web_output_dir(root), _AS_OF)
+    assert _SYM in str(excinfo.value)
+    assert "归档不可读" in str(excinfo.value)
+
+
+def test_account_state_with_null_holdings_is_not_a_book(tmp_path):
+    """`holdings: null` is an ABSENT book: the instance is skipped, never fatal."""
+    root = str(tmp_path / "runs")
+    _write_state(
+        _web_run_dir(root, "2024-05-09", "090000"),
+        {"as_of_date": "2024-05-09", "current_nav": 100000.0, "holdings": None},
+    )
+    _write_book(_web_run_dir(root, "2024-05-08", "090000"), {_SYM: 100})
+    _write_book(_web_run_dir(root, "2024-05-07", "090000"), {_SYM: 0})
+
+    assert resolve_current_batch_start_dates([_SYM], _web_output_dir(root), _AS_OF) == {
+        _SYM: "2024-05-08"
+    }, "a `null` holdings block is not a book; skipping it must not abort the walk"
+
+
+def test_stage1_only_date_dir_is_skipped_without_any_instance(tmp_path):
+    """A book-less DATE dir (and no instances under it) is skipped, not `归档不可读`.
+
+    Real archive evidence (2026-12-09): `2026-11-01`, `2026-10-25` and `2026-10-23` are
+    date dirs that carry only a Stage-1 `account_state.json` (no `holdings` key, no
+    `post_holdings.json`, no `holdings.json`). Gating the date-dir yield on bare file
+    EXISTENCE still aborted the walk, so Stage 2 never ticketed `600660.SH` /
+    `601919.SH`. The SAME readability check as the instance loop must gate this branch.
+    """
+    root = str(tmp_path / "runs")
+    _write_state(
+        _web_run_dir(root, "2024-05-09"),
+        {"as_of_date": "2024-05-09", "current_nav": 100000.0},
+    )
+    _write_book(_web_run_dir(root, "2024-05-08"), {_SYM: 100})
+    _write_book(_web_run_dir(root, "2024-05-07"), {_SYM: 0})
+
+    assert resolve_current_batch_start_dates([_SYM], _web_output_dir(root), _AS_OF) == {
+        _SYM: "2024-05-08"
+    }, "the book-less 2024-05-09 DATE dir must be skipped, not raise `归档不可读`"
+
+
+def test_readable_instance_under_a_stage1_date_dir_is_still_walked(tmp_path):
+    """Skipping the date dir must NOT drop the readable instance dir inside it."""
+    root = str(tmp_path / "runs")
+    _write_state(
+        _web_run_dir(root, "2024-05-09"),
+        {"as_of_date": "2024-05-09", "current_nav": 100000.0},
+    )
+    _write_book(_web_run_dir(root, "2024-05-09", "090000"), {_SYM: 100})
+    _write_book(_web_run_dir(root, "2024-05-08"), {_SYM: 0})
+
+    resolved = resolve_current_batch_start_dates([_SYM], _web_output_dir(root), _AS_OF)
+    assert resolved == {_SYM: "2024-05-09"}, (
+        "the instance dir carries the book, so the batch starts there; dropping it with "
+        f"the date dir would date the batch at as_of instead: {resolved}"
+    )
 
 
 # --------------------------------------------------------------------------- #

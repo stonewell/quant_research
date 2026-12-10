@@ -2749,6 +2749,75 @@ def test_pre_gate_weight_preserved_on_veto_sell_and_legacy_none_advances_streak(
 
 
 # --------------------------------------------------------------------------- #
+# (CD1, `docs/development_plan.md` §2.43) A blend `caller_book` stop arrives at
+# gate 6 as an ordinary zero VETO request. The cooldown it earns is the STOP one;
+# every other veto reason keeps the NORMAL one (that is the whole scope).
+# --------------------------------------------------------------------------- #
+
+def _cd1_held_pending_exit_state():
+    """Held, one confirmation bar from an exit (exit_streak=1, guard_latency=2)."""
+    return AssetState(
+        symbol="600519.SH",
+        state=PositionState.PENDING_EXIT,
+        held_bars=5,
+        entry_streak=0,
+        exit_streak=1,
+        cooldown_remaining=0,
+        entry_price=10.0,
+        peak_price=10.5,
+        current_weight=0.30,
+        broker_weight=0.30,
+    )
+
+
+def test_cd1_caller_book_stop_cools_asset_stop_cooldown_not_normal():
+    """CD1: `veto_reason="caller_book_stop"` -> `asset_stop_cooldown_bars` / HARD_STOP."""
+    cfg = PositionPolicyConfig(
+        guard_latency_bars=2,
+        min_holding_bars=2,
+        normal_cooldown_bars=2,
+        asset_stop_cooldown_bars=5,
+    )
+    ctx = PolicyContext(
+        price=10.2,  # above the 8% hard-stop line: gate 2 cannot fire
+        request_semantics=RequestSemantics.VETO,
+        pre_gate_weight=0.30,
+        veto_reason="caller_book_stop",
+    )
+    dec = AssetPolicy().step(_cd1_held_pending_exit_state(), 0.0, ctx, cfg)
+
+    assert dec.action == PolicyAction.SELL
+    assert dec.next_state is PositionState.COOLDOWN
+    assert dec.detail["state_after"]["cooldown_remaining"] == cfg.asset_stop_cooldown_bars, (
+        "CD1: a caller_book stop must cool the STOP cooldown, never normal_cooldown_bars"
+    )
+    assert dec.detail["last_exit_type"] == ExitType.HARD_STOP.value
+    # The reason is still published (the runner's write points key on it).
+    assert dec.detail["veto_reason"] == "caller_book_stop"
+
+
+def test_cd1_other_veto_reasons_keep_normal_cooldown_and_label():
+    """The complement of the stop case: every other veto reason is byte-identical."""
+    cfg = PositionPolicyConfig(
+        guard_latency_bars=2,
+        min_holding_bars=2,
+        normal_cooldown_bars=2,
+        asset_stop_cooldown_bars=5,
+    )
+    for reason in ("cyq", "incumbent", "consolidation", "cooldown", "spring_top_divergence", None):
+        ctx = PolicyContext(
+            price=10.2,
+            request_semantics=RequestSemantics.VETO,
+            pre_gate_weight=0.30,
+            veto_reason=reason,
+        )
+        dec = AssetPolicy().step(_cd1_held_pending_exit_state(), 0.0, ctx, cfg)
+        assert dec.action == PolicyAction.SELL, reason
+        assert dec.detail["state_after"]["cooldown_remaining"] == cfg.normal_cooldown_bars, reason
+        assert dec.detail["last_exit_type"] == ExitType.NORMAL.value, reason
+
+
+# --------------------------------------------------------------------------- #
 # (D9b, 2026-11-30) The gate-8 tenure lock's PORTFOLIO-DELEVERAGE exemption is
 # recorded on the decision instead of staying silent.
 # --------------------------------------------------------------------------- #
