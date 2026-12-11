@@ -4400,7 +4400,7 @@ Track MS 确立**零存量污染、零 `BASE_VERSION = 2.0.0` 变更、零 58 �
 >
 > **二、判别性探针（同一回放、同一 argv、冻结 2026-12-10T21:30:56Z）**
 > 探针 = `601919.SH` 的 `dimension_signals`。两臂同归档输入：blend 最后指令行
-> **2026-12-07**，`raw_target_weight = 0.1305268453647`（两臂逐位相同、未动）；
+> **2026-12-07**，`raw_target_weight = 0.1305268268453647`（两臂逐位相同、未动）；
 > `dimension_signals_as_of = 2026-12-07`，`chan_four_state` 的供数行日期 **2026-12-04**。
 > 三元组按（`chan_three_type` / `chan_vaa_compound` / `chan_four_state`）排列：
 >
