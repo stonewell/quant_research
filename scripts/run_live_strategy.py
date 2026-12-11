@@ -9897,9 +9897,19 @@ def main(cli_args: Optional[List[str]] = None):
     sub_strategy_weights_by_symbol: Dict[str, Dict[str, float]] = {}
     _sub_strategy_classes: Optional[Dict[str, str]] = None
     _effective_weighting_mode: Optional[str] = None
+    # DA2: the date axis the recorded attribution was read on, and per-leg the leg-row
+    # date that actually supplied each value. AUDIT ONLY -- nothing reads these back for
+    # sizing; they exist so "0.0" can never again be confused between two dates.
+    _dim_signals_as_of: Optional[str] = None
+    _dim_signals_row_dates: Dict[str, Optional[str]] = {}
     if hasattr(template, "get_sub_strategies"):
+        # DA1: 观测层必须消费引擎在 :9250 用过的同一份 _gen_params（含 market /
+        # chan_vaa_canary_bars / risk_book_source / live_book），而不是原始 params，
+        # 否则 chan_vaa_compound 会在退化 regime 下重算，把持仓标的记成伪 0.0。
+        obs_params = _gen_params
+        assert "market" in obs_params, "DA1: 观测层需要 _gen_params['market']"
         try:
-            sub_strats = template.get_sub_strategies(universe, params)
+            sub_strats = template.get_sub_strategies(universe, obs_params)
             # ---- AT8 run-level facts, captured ONCE per run ------------------------
             # Not per symbol and never inside `detail_reason`: these describe the RUN,
             # so they belong beside `params`, not in every ticket row.
@@ -9915,17 +9925,91 @@ def main(cli_args: Optional[List[str]] = None):
                 _effective_weighting_mode = template.resolve_param(
                     params, "weighting_mode", "rolling_ic_ir", str
                 )
-            for sname, s_strat in sub_strats.items():
-                w_sp = s_strat.generate_weights(universe, params)
-                if not w_sp.empty:
+            # DA2: 行日期单一事实源. 归因必须读「解释该权重的那条指令日」的腿状态, 而不是
+            # 每条腿自己最后一条稀疏行:
+            #   1. 票据的 `raw_target_weight` 就来自 `rebalances.iloc[-1]` (`:9257`
+            #      `current_targets`, 再经 `:10113` `tgt_w` / `:10129` `raw_tgt_w`), 即
+            #      blend 引擎自己的最后一条指令行 -- 归因行必须与它同日。
+            #   2. blend 引擎消费的正是 `ffill().fillna(0.0)` (`blend_base.py:1473-1478`),
+            #      所以「指令日的有效持仓」才是解释该权重的量; 读取更晚的腿行解释不了
+            #      更早的指令 (2026-12-10 run: 601919.SH 的 12-10 腿行是显式 0/0/0,
+            #      而它承载的 0.1305 权重写于 12-07, 当日腿态 0.142857/0.042857/0.0)。
+            # 值语义不变 (LV8): 仍是该腿自身簿内的原始目标权重, 不是它对 blend 的贡献;
+            # 本次只补日期轴, 不改数值口径。
+            instruction_ts = (
+                pd.Timestamp(rebalances.index[-1]) if len(rebalances) else None
+            )
+            if instruction_ts is not None:
+                _dim_signals_as_of = instruction_ts.strftime("%Y-%m-%d")
+
+                def _cmp_dates(index, ts):
+                    """比较用的日期轴副本: 一方 tz-aware、一方 naive 时, 双侧去 tz。
+
+                    (DA2/MINOR-1) 腿帧与 blend 帧的索引可能一方 tz-aware、一方 naive
+                    (或类型不同), 直接 `<=` 会抛异常, 而外层 `except Exception: pass`
+                    (`:10013-10014`) 会把它静默吞掉、整块归因消失。这里只改**比较副本**,
+                    绝不 `tz_localize` 回写、绝不改写任何帧。
+                    """
+                    dts = pd.DatetimeIndex(index)
+                    cts = pd.Timestamp(ts)
+                    if (getattr(dts, "tz", None) is None) != (
+                        getattr(cts, "tz", None) is None
+                    ):
+                        if dts.tz is not None:
+                            dts = dts.tz_localize(None)
+                        else:
+                            cts = cts.tz_localize(None)
+                    return dts, cts
+
+                for sname, s_strat in sub_strats.items():
+                    w_sp = s_strat.generate_weights(universe, obs_params)
+                    if w_sp.empty:
+                        # 该腿没有可供数的帧: 只跳过这一条腿, 不影响其它腿的归因。
+                        continue
+                    # per-column ffill 后才是指令日的有效状态 (与引擎同一变换), 值就取该
+                    # 日期上的 ffill 行; 用位置索引而非 `.loc`: 稀疏帧若出现重复日期,
+                    # `.loc` 会返回 DataFrame, 与旧实现的 `.iloc[-1]` 位置语义也不再一致。
+                    w_eff = w_sp.ffill()
                     rebal_sub = latest_rebalance_rows(w_sp)
-                    if not rebal_sub.empty:
-                        last_w = rebal_sub.iloc[-1]
-                        for sym_k, val_k in last_w.items():
-                            if pd.notna(val_k):
-                                if sym_k not in sub_strategy_weights_by_symbol:
-                                    sub_strategy_weights_by_symbol[sym_k] = {}
-                                sub_strategy_weights_by_symbol[sym_k][sname] = round(float(val_k), 4)
+                    # (DA2/MINOR-1) 失败必须局部且响亮: 只跳过本腿的归因, 不再让日期轴
+                    # 解析异常经外层 `except Exception: pass` 静默抹掉整块归因 (该外层
+                    # 处理器保持原样, 处理的是别的失败面)。值先算进局部变量, 全部成功
+                    # 才落库 —— 否则「值已写、行日期才失败」会留下半条腿。
+                    try:
+                        leg_dates, leg_ts = _cmp_dates(w_eff.index, instruction_ts)
+                        prior_mask = np.asarray(leg_dates <= leg_ts, dtype=bool)
+                        if not prior_mask.any():
+                            # 该腿的所有行都晚于指令日 (不应发生的稀疏契约违例): 跳过该腿。
+                            continue
+                        leg_row = w_eff.iloc[int(np.flatnonzero(prior_mask)[-1])]
+                        leg_vals = {
+                            sym_k: round(float(val_k), 4)
+                            for sym_k, val_k in leg_row.items()
+                            if pd.notna(val_k)
+                        }
+                        # 供数行日期 = 该腿在 <= 指令日的**最后一条真实稀疏行** (指令日无
+                        # 腿行时 ffill 沿用的就是它), 不是日历上的指令日本身。该腿行内某
+                        # 列若为 NaN, ffill 会从更旧的行取值; 本标签按约定只标行日期,
+                        # 不逐列展开。
+                        rebal_dates, rebal_ts = _cmp_dates(rebal_sub.index, instruction_ts)
+                        row_mask = np.asarray(rebal_dates <= rebal_ts, dtype=bool)
+                        row_date = (
+                            rebal_dates[int(np.flatnonzero(row_mask)[-1])].strftime("%Y-%m-%d")
+                            if row_mask.any()
+                            else None
+                        )
+                    except Exception as exc:
+                        print(
+                            f"[DA2] warning: 子策略 {sname} 的日期轴解析失败，"
+                            f"跳过该腿归因（其余腿不受影响）: {exc}",
+                            file=sys.stderr,
+                        )
+                        continue
+                    for sym_k, val_k in leg_vals.items():
+                        if sym_k not in sub_strategy_weights_by_symbol:
+                            sub_strategy_weights_by_symbol[sym_k] = {}
+                        sub_strategy_weights_by_symbol[sym_k][sname] = val_k
+                    _dim_signals_row_dates[sname] = row_date
         except Exception:
             pass
 
@@ -11074,6 +11158,21 @@ def main(cli_args: Optional[List[str]] = None):
             # 600362.SH (target 0) is a full exit.
             "is_partial_trim": is_partial_trim(action, tgt_w),
             "dimension_signals": dim_signals,
+            # (DA2) AUDIT ONLY: the date the attribution above was read at, and per leg the
+            # leg-row date that supplied it. Values are unchanged (LV8 semantics); these two
+            # keys exist so an auditor can never again mistake "cancelled today" for
+            # "attributed on a stale instruction date". Nothing downstream reads them back
+            # for sizing -- `dim_signals` / `sub_total_w` stay the only inputs to that.
+            # (DA2/MINOR-2) 只在真有腿归因的行上挂日期: 现金腿与无腿归因标的的
+            # `dim_signals` 是兜底 `{strategy_key: tgt_w}`, 若也带日期会让人误以为它有腿
+            # 归因。无腿归因时**保留键、置空值** (`None` / `{}`) —— 保 schema 稳定,
+            # 下游不必区分「键缺失」与「无归因」; `dim_signals` 本身不动。
+            "dimension_signals_as_of": (
+                _dim_signals_as_of if sym in sub_strategy_weights_by_symbol else None
+            ),
+            "dimension_signals_row_dates": (
+                dict(_dim_signals_row_dates) if sym in sub_strategy_weights_by_symbol else {}
+            ),
             "lifecycle_state": state.to_dict() if sym != cash_proxy else {},
             "lifecycle_decision": decision_detail,
             "inertia_check": {

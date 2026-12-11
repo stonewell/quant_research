@@ -4027,6 +4027,416 @@ Track MS 确立**零存量污染、零 `BASE_VERSION = 2.0.0` 变更、零 58 �
 
 ---
 
+### 2.44 观测层子策略归因改用原始 `params` 而非引擎 `_gen_params`（`DA1`，共 1 项 = 0 `[x]` + 1 `[ ]`，2026-12-10 登记，仅登记不执行）
+
+> **编号说明**：`DA` = Dimension Attribution（`detail_reason.dimension_signals` 的产出方），
+> 与既有 `L2.*`、`M*`、`MS*`、`NV*`、`LV*`、`AT*`、`HY*`、`W*`、`S*`、`D*`、`R*`、`C*`、`WU*`、
+> `WV*`、`ZR*`、`CQ*`、`AF*`、`CL*`、`PT*`、`VT*`、`TV*`、`ML*`、`CA*`、`OG*`、`AB*`、`RB*`、`CD*`
+> 族零碰撞、不重编号。登记前已执行
+> `grep -n "DA1" docs/development_plan.md docs/development_plan_archive.md docs/version.md`，
+> 三份文档零命中（退出码 `1`），确认 `DA1` 为净新增编号；
+> `grep -n "^### 2.44" docs/development_plan.md` 亦零命中，`§2.44` 为首个空闲小节。
+> **§2 章头的计数行（`docs/development_plan.md:163`「现役 123 项 … ⚠ 计数见 §4.30，现役 148 项」）
+> 按「只追加、不回改」惯例刻意不在本行重述、不重算、不就地改写** —— 本项的计数增量若需留痕，
+> 交给 §4 既有计数补记区处置，本节不承担。
+>
+> **Rule 8 交叉引用（只列实际检索到的编号）**：
+> - `LV8`（§2.21，`[x]`）：2026-11-13 已按负结果结案，并把三条原始表述更正为 ——
+>   ①「`chan_four_state` 恒 0.0」**不成立**（窗口内 24 个观测：22 个 0.0 / 2 个 0.2）；
+>   ②`detail_reason.dimension_signals` 是**按标的按腿的原始目标权重**（逐行求和 0.0054–0.3929、
+>   从不到 1），单腿 0.0 表示「该腿当日对该标的无目标」（稀疏），**不是**归一化向量被摊薄；
+>   ③「空风格桶与某腿恒零」降为**无因果**。本项**沿用**该语义裁定、**不重开** `LV8`；
+>   只补上它结案时无法区分的一类：`601919.SH` 的 `chan_vaa_compound = 0.0` **不是稀疏无目标**，
+>   而是观测层用降级入参算出的**伪 0.0**。
+> - `WV1`（§2.29，`[x]`，2026-11-25 闭环）：交付的是 Web 展示层**透传**
+>   `detail_reason.dimension_signals`（四项权重 + 三路份额 + 「子策略组合权重，非方向信号」标注），
+>   并显式禁止展示层重算权重。它消费票据里**已写好的**值，不校验该值是否与引擎同源；
+>   本项修的正是那个值的**生产者**拿错入参，故 `WV1` 的固定夹具
+>   （2026-11-25 `152522`，600362.SH 三路 0.2 / 0.1667 / 0.1429）全绿也不能发现本缺陷 ——
+>   该夹具只钉住「透传不重算」，**不覆盖**「上游两处调用点入参不同」。
+> - `AT3`（§2.24，`[x]`）：把 `dimension_signals` 定性为「持仓内子策略权重、**不是** score」，
+>   并记录了当时的写入链路（`scripts/run_live_strategy.py:2399-2413` 汇总、`:2986-2990` 取值、
+>   `:3051` 写入、`round(...,4)`）；行号已漂移，现行汇总/取值块即 `:9896-9928`。
+>   本项**不改**该字段语义（仍是每腿自身簿内份额），只修它的**入参来源**。
+> - `ZR1`（§2.30，`[x]`）：修零请求语义（非否决零不得推进出场确认）与前置值 `pre_gate_weight`
+>   可观测性，同样在 `dimension_signals` 写点插桩过，但不校验子策略重算所用 params
+>   是否等同引擎 params，与本项正交。
+> - `AT1`–`AT7`（§2.24，除 `AT6` 外均 `[x]`）：Brinson 归因 / 特质残差 / 信号快照与 IC 衰减 /
+>   容量 / 警报矩阵 / 重演化协议 / advisory 接线，全部是**报告与监控层新增**，
+>   均以「`dimension_signals` 已是可信输入」为隐含前提，无一校验其生产入参；
+>   `AT8`（`:2487`，`[x]`）记的是**运行级** `effective_params` 快照且明确「不做全参数逐决策日志」，
+>   不覆盖「同一 run 内两处调用点传入不同 params」这一形态；`AT9` / `AT11` 各管 R1 锚点与
+>   CLI/dump 优先级，不相干。
+> - `LV10` / `LV17`（2026-11-18 裁定后已移入 `docs/development_plan_archive.md` 并标 deprecated）：
+>   分别为三套净值分母与 `sort_priority` 死键，与本项零交集，**不复活、不再立项**。
+> - `CD1`（§2.43，`[ ]`）：同批（2026-12-08/10）实盘运行复核的姊妹登记，机制不同
+>   （冷却状态来源 vs 归因入参来源），互不阻塞、**不合并**。
+> - `docs/version.md`：`dimension_signals` 仅 3 处 —— §10 的 Fix F（宏观冲力残差原以生命周期后
+>   `tgt_w` 计算，改回生命周期前冻结的 `raw_tgt_w`，`:818` / `:835`）与其单测 `:896`；
+>   `_gen_params` 2 处 —— §91（`:9809` 记注入 `held_symbols`）与 §92（`:9849` 记改为注入
+>   `risk_book_source="caller_book"` 与 `live_book`），佐证 `_gen_params` 早已是引擎侧既有入参载体；
+>   `sub_strategy` 3 处均为 `test_blend_sub_strategy_class_resolution_regression` 的类名解析回归。
+>   §52（`:7064`）单列「存量标重新资格化」与退出写**显式 `0.0`**（非 `NaN`），
+>   解释了 `sub_strategy_weights_by_symbol` 里为何会出现显式零条目，但未覆盖 `:11012` 标记不可达。
+>   **未检索到**任何章节记录「观测层用 `params` 而非 `_gen_params` 重算子策略」这一形态，故为净新增。
+>
+> **现象（登记依据，均为可复核的代码位置）**：
+> 1. 观测本体（2026-12-10 `chan_four_state_blend` 实盘模拟，产物
+>    `/home/stone/Work/stock/simulate/202609/runs/chan_four_state_blend/custom_astock_202609_20_new/2026-12-10/132834/live_trading_ticket.json`）：
+>    `601919.SH` 为在手持仓，`detail_reason.lifecycle_decision.raw_target_weight = 0.1305268268453647`，
+>    而同一行 `detail_reason.dimension_signals = {chan_three_type: 0.0, chan_vaa_compound: 0.0,
+>    chan_four_state: 0.0}`；同一票据两笔买入 `601088.SH` / `601728.SH` 则为
+>    `{chan_three_type: 0.166703, chan_vaa_compound: 0.166703, chan_four_state: 0.0}`（票据内 `round(...,4)`
+>    落 `0.1667`）。同一张票据、同一天、同一组子策略，同一腿对三个标的一个非零一个全零。
+> 2. 入参不同源（机制层）：引擎在 `scripts/run_live_strategy.py:9250` 调用
+>    `template.generate_weights(universe, _gen_params)`；产出 `dimension_signals` 的观测层在
+>    `scripts/run_live_strategy.py:9919`（块 `:9896-9928`，子策略枚举于 `:9902`）调用
+>    `s_strat.generate_weights(universe, params)` —— 用的是**原始** `params`。
+> 3. `_gen_params` 在 `:9180-9249` 组装，在 `params` 之上另带 `market`（`:9183`）、
+>    `chan_vaa_canary_bars`（`:9185`）、`intraday_5m_universe`（`:9182`）、
+>    `risk_book_source="caller_book"`（`:9248`）、`live_book`（`:9249`）。
+> 4. 缺键只影响一条腿：`chan_vaa_compound` 读 `market`
+>    （`pipeline/research_strategy/rs/chan_advanced_strategies.py:1438` 的 `resolve_strategy_market`）
+>    与 `chan_vaa_canary_bars`（`:1525`），二者驱动其 regime 分桶（`:1534-1541`）与
+>    攻守与 Chan 结构配置（`:1496-1503`）；`chan_three_type`
+>    （`pipeline/research_strategy/rs/strategy.py:820-888`）与 `chan_four_state`
+>    （`chan_advanced_strategies.py:1819+`）对这两个键**零读取**，故两路逐位一致 ——
+>    与票据上「两笔买入三路皆为 0.1667」及「601919 的另外两路亦为 0.0」完全自洽。
+> 5. 后果一（归因失真）：观测层以退化 regime 重算 VAA 腿，为 `601919.SH` 记 `0.0`，
+>    读起来即「无任何子策略持有它、该权重纯属 blend 惯性」—— 这正是取证前审计得出的错误结论。
+>    后果二（标识不可达）：`:11012-11014` 仅在 `sym not in sub_strategy_weights_by_symbol` 时
+>    写 `blend_only_incumbent`，而 `:10986` / `:11009` 已把该标的以**显式 `0.0`** 放进该字典
+>    （`common/allocation_templates.py:819-828` 的 `_fill_out_columns`、`:891-923` 的
+>    `_sparse_from_daily`），故「在册但全零」与「被子策略持有」不可区分，标记形同不可达。
+> 6. 行选取细节：`:9921-9923` 取 `latest_rebalance_rows(w_sp).iloc[-1]`
+>    （`pipeline/live_signal/lsig/signal.py:26-31` 即 `dropna(how="all")`），
+>    即每条腿**最后一个稀疏调仓行**，而非引擎 ffill 后的有效持仓
+>    （`pipeline/research/blend/blend_base.py:1473-1478`）；这决定「份额」口径，本项不改它，
+>    但须在修复时明文保留。
+> 7. **已确认非缺陷（不得作为改动理由）**：`0.1305268268453647` 本身是合法的
+>    `regime_ic_ir_hybrid` 输出（正交化 `blend_base.py:1916-1927`、上限 `:2386`、
+>    部署护栏 `:2093`）；`lifecycle_decision` 同时显示 `current_weight = 0.1437451950557796469`、
+>    `delta_w = -0.013218368210414888`，即「新鲜的模型目标」被惯性过滤后 **HOLD**。
+>    权重是对的，错的是归因。
+> 8. **明确的未证实项（须写成无法证实，不得当事实引用）**：`0.1305268` 的闭式来源、
+>    三个标的数值逐位相同的具体归一化步骤、引擎 VAA 腿实际持有 `601919.SH` 的份额
+>    —— 内部 `sub_daily` / `mat_ortho` 未持久化，三者均**无法证实**。
+>
+> **拟议方向（只登记，不实现）**：
+> 观测层改为消费与引擎**同一份** `_gen_params`（参数单一事实源），使 `dimension_signals`
+> 反映引擎自己用的那组输入；每腿权重语义保持原样 —— 仍是**该腿自身簿内份额**，
+> 不是它对 blend 的贡献。不新建第二套参数解析：能直接引用同一变量就不重新构造，
+> 避免再出现「同一个 run 内两处调用点各自拼一遍 params」。
+> 派生决定**只登记、不预判**，留待 owner 裁定：
+> (a) 已不可达的 `blend_only_incumbent` 标记（`:11012`）是否同批修，还是另立一行；
+> (b) 是否随修复新增下列字段（若加，语义按此定义，不得挪作他用）：
+> `sub_strategy_effective_weight` = 该腿在引擎 ffill 后**有效持仓**中对该标的的份额
+> （区别于当前「最后稀疏调仓行」口径）；
+> `sub_strategy_params_source` = 该行归因的计算入参来源，取值枚举
+> `engine_gen_params` / `raw_params`（用于本次这类缺陷的**当场**可判）；
+> `sleeve_membership` = 该标的在各腿中的**名义成员**关系（与份额数值解耦）；
+> `blend_contribution_per_sub` = 该腿对本行权重的 blend 贡献
+> （权重 × 正交化后系数），与 `dimension_signals` 的「簿内份额」严格区分、不得混写。
+>
+> **风险与硬约束**：
+> - **不得**改 blend 权重引擎、`regime_ic_ir_hybrid` 模式、`blend_enable_orthogonalization`、
+>   上限 `effective_cap`、惯性 / 生命周期行为；**不得**改变任何下单结果 ——
+>   修复前后票据的 orders / weights / cash sweep 必须**逐位一致**（本项是监控与归因修复）。
+> - **不得**把「`0.1305268` 可疑」当作改动理由（见现象 7）；也不得为了让
+>   `dimension_signals`「看起来对」而改每腿语义 —— 把 blend 贡献写进 `dimension_signals`
+>   会与 `LV8` 的语义裁定冲突，并污染 `AT3` 之后的所有消费方。
+> - **不得**顺手「修正」§2 章头计数行或 §2.43、§2.44 以外的任何小节；本节只追加。
+> - **不得**用全 universe 扫盘当作主证据（本缺陷总体只有一条腿、一个标的、一天，
+>   见 Rule 10 口径）；零差分不得写成「无害」或「机制正确」。
+> - 版本轴：若实现最终触及策略类或 `pipeline/research/blend/blend_base.py`，
+>   按 Rule 7 必须 bump（对应类 `version` 或 `BASE_VERSION`）；若完全落在
+>   `run_live_strategy.py` 观测块内，则零版本轴变动 —— 由实现时确定，**登记阶段不预判**。
+
+> **Rule 9 / Rule 10 / Rule 11 验收要点**：
+> - Rule 10（判别性探针）：探针 = `601919.SH` 的 `dimension_signals.chan_vaa_compound`，
+>   修复前必须读到 `0.0`、修复后必须读到与引擎一致的非零份额，且**同一 run 回放**两侧可查；
+>   两臂逐位相同 = **UNADJUDICATED**，绝不当 closure。禁止以全策略/全 universe 扫盘作主要证据。
+> - Rule 9（非退化）：本项的**预期下单增量为零**，故验证的是**同一性**而非增益 ——
+>   orders、目标权重、现金归集逐位一致（字节级或 `< 1e-12`）；任何下单变化即视为越界，
+>   不得以「性能未退化」放行。
+> - Rule 11（parity）：只改观测路径，引擎路径已是参照；不向共享内核新增输入，
+>   故**不需要** parity 开关 —— 实现时须保持这一性质，若被迫改动共享内核则本项须重审。
+
+| 任务编号 | 状态 | 任务名称 | 涉及核心文件与符号 | 核心交付内容与验收标准 | 配套离线单测 | 规模 | 前置依赖 |
+| :--- | :---: | :--- | :--- | :--- | :--- | :---: | :--- |
+| **`DA1`** | `[x]` | 观测层以原始 `params` 重算子策略归因，与引擎 `_gen_params` 不同源致 `dimension_signals` 失真（持仓标的被记全零、`blend_only_incumbent` 标记不可达）<br>（Tier P2，优先级 **中**，2026-12-10 登记，**仅登记、不执行**） | `scripts/run_live_strategy.py`（`:9180-9249` 组装 `_gen_params`、`:9250` 引擎调用、`:9896-9928` 观测块、`:9902` 子策略枚举、`:9919` 观测层调用、`:9921-9923` 行选取、`:10986`、`:11009`、`:11012-11014` 标记）<br>`pipeline/research_strategy/rs/chan_advanced_strategies.py`（`:1438`、`:1496-1503`、`:1525`、`:1534-1541`、`:1819`+）<br>`pipeline/research_strategy/rs/strategy.py`（`:820-888`）<br>`common/allocation_templates.py`（`:819-828`、`:891-923`）<br>`pipeline/live_signal/lsig/signal.py`（`:26-31`）<br>`pipeline/research/blend/blend_base.py`（`:1473-1478`、`:1916-1927`、`:2093`、`:2386`，**只读参照、不改**） | 1. **取证先行**：在 2026-12-10 该 run 的回放中留存 `601919.SH` 的 `dimension_signals = {0.0, 0.0, 0.0}` 与两笔买入的 `{0.166703, 0.166703, 0.0}` 三路快照（含 `raw_target_weight 0.1305268`）；该产物落盘前不得改任何代码。<br>2. **修复方向**：观测层消费与引擎**同一份** `_gen_params`（参数单一事实源），使 `dimension_signals` 反映引擎自己的输入；每腿权重语义保持「该腿自身簿内份额」，**不是** blend 贡献。<br>3. **硬约束**：不改 blend 权重引擎、`regime_ic_ir_hybrid`、正交化、上限、惯性 / 生命周期行为，不改任何下单结果；票据 orders / weights / cash sweep 修复前后**逐位一致**。<br>4. **派生决定待 owner 裁定（只登记、不预判）**：不可达的 `blend_only_incumbent`（`:11012`）同批修还是另立；是否新增 `sub_strategy_effective_weight` / `sub_strategy_params_source` / `sleeve_membership` / `blend_contribution_per_sub`（语义见本节「拟议方向」）<br>5. **Rule 10 判别性探针**：`601919.SH` 的 `dimension_signals.chan_vaa_compound` 必须在修复前读 `0.0`、修复后读与引擎一致的非零份额，**同一 run 回放**；零差分 = UNADJUDICATED，绝不当 closure；禁止以全 universe 扫盘作主证据。<br>6. **Rule 9 同一性优先**：预期下单增量为零，故验证的是 orders / 权重 / 现金归集**逐位一致**，而非性能增益；出现任何下单变化即越界。<br>7. **Rule 11**：只改观测路径，引擎路径已是参照，不向共享内核新增输入，故无需 parity 开关；实现时须保持该性质。<br>8. **Rule 7**：若实现触及策略类或 `blend_base.py` 则按 Rule 7 bump 并同步 `--dump-strategies`、版本断言、`docs/version.md`；若全落在 `run_live_strategy.py` 观测块内则零版本轴变动 —— 由实现时裁定，登记阶段不预判。 | 新增 `pipeline/tests/test_live_observation_params_parity.py`：断言观测层与引擎两处 `generate_weights` 收到**同一份** params（键集与取值逐一相等）、改观测层后票据 orders 逐位不变、`sub_strategy_params_source` 若落地则为合法枚举；100% 离线合成，禁止读 `data/runs/**` 与生产缓存 | **S** | 无硬阻塞前置（`WV1` / `LV8` / `AT3` 均为已闭环的语义底座，非前置）；触发条件为 **owner 决定开工** |
+
+> **状态**：`[ ]` **未开始** —— **仅登记、不执行**；触发条件为 **owner 决定开工**，
+> 且开工前须先完成第 1 条取证（把 `601919.SH` 的全零三路与两笔买入的 `0.166703` 两路快照落盘），
+> 第 4 条派生决定亦须先由 owner 裁定。规模定 **`S`**：实质改动只有一处调用点 + 一条离线用例，
+> 无 schema、无版本轴变更。本轮零代码改动、零配置改动、零版本轴变动。
+
+> **开工补记（2026-12-11 UTC 落地；回放归档轮次 = 2026-12-10 `132834`）**：
+> 改动仅落 `scripts/run_live_strategy.py` 观测块三处 —— `:9904` 绑定 `obs_params = _gen_params`、
+> `:9905` 在 `try:` **之前**（即会吞异常的 `except Exception: pass` 之外）加 fail-closed
+> `assert "market" in obs_params`、`:9907` / `:9924` 两个调用点改传 `obs_params`；
+> 原 `:9915-9917`（补丁后 `:9920-9922`）的 `resolve_param(params, "weighting_mode", ...)`
+> 依约定**保持 `params`**。引擎 `:9250` 未动，
+> 零版本轴变动（无 `BASE_VERSION` / 类 `version` 变更，故未改 `docs/version.md`）。
+> 单测：新增 `pipeline/tests/test_live_observation_params_parity.py`（以 AST 取真实块源码后
+> `exec`，spy 记录入参对象；`5 passed`），覆盖「同一对象 / 同键集 / 取值相等」与
+> 「缺 `market` 时**抛错而非静默降级**」—— 若 `assert` 滑进 `try`，会被 `except Exception: pass`
+> 吞掉，用例即失败。
+> 回放：因归档次日开盘已过（`MissedExecutionOpenError`），以 harness 仅冻结
+> `market_clock.market_now` 到归档生成时刻 `2026-12-10T21:30:56Z`（未改任何生产文件），
+> 离线、同一 cache 状态、`--start-date 2024-01-01 --portfolio-value 195345.66`；
+> 打补丁**前**票据与归档 `132834` 全字段逐位相同（diff = 0），故两侧可直接对比。
+> Rule 10 探针：`601919.SH` 的 `dimension_signals.chan_vaa_compound` 修复前后**均为 `0.0`**
+> → **UNADJUDICATED**，不得当作 closure 或「机制已验证」。实测差分落在另外 5 个标的上
+> （`601088` / `601728` / `300394` `0.1667→0.0429`、`000999` `0.1667→0.0375`、`600660` `0.1667→0.05`），
+> 进程内重算逐值吻合 `round(recomputed, 4)`；而 `601919` 两侧皆 `0.0`，说明其归零属 `LV8` 裁定的
+> 「最后稀疏调仓行对该标的无目标」语义，**不是**本项伪零 —— 登记时「`601919` 为伪 0.0」的判断
+> 未被本次修复证实，留待复核。
+> 同一性（Rule 9）：`orders` 的 symbol / action / shares / trade_value_rmb / 目标权重、
+> `weights_normalized`、BIL 现金行、`post_holdings.json`（sha256 相同）全部逐位一致；
+> 全票据仅 5 处差异，且全部是 `detail_reason.dimension_signals.chan_vaa_compound`。
+> 明确未动：`blend_only_incumbent`（`:11012`）与四个候选字段（`sub_strategy_effective_weight` /
+> `sub_strategy_params_source` / `sleeve_membership` / `blend_contribution_per_sub`）**均未实现**，
+> 仍等 owner 裁定。状态保持 `[ ]`，由独立复核关闭。
+
+> **结项补记（2026-12-10，owner 裁定：探针重挂，`[ ]` → `[x]`）**：
+> 本表现行 **1 项 = 1 `[x]` + 0 `[ ]`**；标题中「0 `[x]` + 1 `[ ]`」为登记时点留痕、不回改。
+>
+> 1. **原登记探针按 Rule 10 判 UNADJUDICATED**：`601919.SH` 的
+>    `dimension_signals.chan_vaa_compound` 实测 **0.0 → 0.0**（修复前 → 修复后），
+>    两臂逐位相同 ⇒ 不作为结项证据。
+> 2. **主探针经 owner 批准改挂下列 5 只**（同一 2026-12-10 run 的离线回放，修复前 → 修复后，
+>    `round(...,4)`）：`601088.SH 0.1667 → 0.0429`、`601728.SH 0.1667 → 0.0429`、
+>    `000999.SZ 0.1667 → 0.0375`、`600660.SH 0.1667 → 0.05`、`300394.SZ 0.1667 → 0.0429`。
+>    三腿中 `chan_three_type` / `chan_four_state` **全部不变**，`chan_vaa_compound` 是唯一分裂量
+>    ⇒ 该量正是「两处调用点此前用了不同入参」这一缺陷本身，**不是**它的代理。
+> 3. **Rule 9 同一性**：`orders` / `target_weight` / `target_weight_model` / BIL 现金行 /
+>    `post_holdings`（sha256 与归档一致）/ `macro_thrust_w` **逐位一致**；全票据 diff 仅这 5 个
+>    `chan_vaa_compound` 单元格。
+> 4. **实施证据**：`scripts/run_live_strategy.py:9904-9907`（`obs_params = _gen_params` 与两个
+>    调用点改传 `obs_params`）、`:9924`；`assert "market" in obs_params` 位于吞异常的 `try`
+>    **之外**（`:9905` 对 `:9906` 的 `try:`，`except Exception: pass` 在 `:9934-9935`）；
+>    测试 `pipeline/tests/test_live_observation_params_parity.py`（**5 passed**，经独立复核确认
+>    在旧代码下必失败）；`assert "market" in obs_params` 经复核**安全**（`market` 在 `:9183`
+>    无条件注入，静态模板无 `get_sub_strategies` 直接跳过）。
+> 5. **独立复核结论**：可合入，无 BLOCKER / MAJOR / MINOR。
+> 6. **更正一条既有判断**：开工补记中「`raw_target_weight 0.1305268` 是当日新算目标、
+>    `delta_w −0.0132` 是当日减仓」的说法**不成立**。实测该值是 blend 引擎 **2026-12-07 指令行**
+>    经 ffill 延续（12-10 行全 NaN）；`delta_w −0.0132` 度量的是「当前实际权重 vs 3 日前的陈旧
+>    指令」，不是当日风控动作。该更正同时是 `DA2`（§2.45）的登记依据。
+> 7. **未动项声明**：`:11012` 的 `blend_only_incumbent` 逻辑与四个候选字段
+>    （`sub_strategy_effective_weight` / `sub_strategy_params_source` / `sleeve_membership` /
+>    `blend_contribution_per_sub`）仍未改动，转由 `DA2`（§2.45）承接。
+
+---
+
+### 2.45 观测层归因读取的子策略行日期与权重指令行日期错位（`DA2`，共 1 项 = 0 `[x]` + 1 `[ ]`，2026-12-10 登记，仅登记不执行）
+
+> **编号说明**：`DA` = Dimension Attribution（`detail_reason.dimension_signals` 的产出方），
+> 与 §2.44 的 `DA1` 同族，是同一次回放发现的**第二个独立缺陷**、不合并。
+> 登记前已执行
+> `grep -n "DA2" docs/development_plan.md docs/development_plan_archive.md docs/version.md`，
+> 三份文档零命中（退出码 `1`），确认 `DA2` 为净新增编号；
+> `grep -n "^### 2.45" docs/development_plan.md` 亦零命中，`§2.45` 为首个空闲小节。
+> **行号口径（必读）**：本节代码行号按 `DA1` 补丁后（`:9901-9905` 插入 5 行）的**现行**位置书写，
+> 与 `DA1` 各块历史行号不同时，差额即这 5 行 —— 属同一函数的同一段代码，
+> **不是**另一处调用点；两处写法并列给出，便于审计互认。
+>
+> **Rule 8 交叉引用（只列实际检索到的编号）**：
+> - `LV8`（§2.21，`[x]`，2026-11-13 负结果结案）：该结案冻结的是**值语义** ——
+>   `dimension_signals` 是「按标的按腿的原始目标权重（稀疏）」，单腿 `0.0` 只表示
+>   「该腿当日对该标的无目标」，**不是**归一化向量被摊薄。本项**沿用**该裁定、**不重开** `LV8`：
+>   `LV8` 判的是「这个 0.0 代表什么」，本项判的是「这个 0.0 读自哪一天」——
+>   日期错位是它结案时**未覆盖**的维度，故不是复活，而是并列的第二类缺陷。
+> - `LV10` / `LV17`（2026-11-18 裁定后已移入 `docs/development_plan_archive.md` 并标 deprecated）：
+>   分别为权重分母闭合与 `sort_priority` 死键，与本项零交集，**不复活、不再立项**。
+> - `WV1`（§2.29，`[x]`，2026-11-25 闭环）：交付的是 Web 展示层**透传**
+>   `detail_reason.dimension_signals` 并显式禁止展示层重算；它消费票据里**已写好的**值，
+>   不校验该值取自哪条腿行、哪一天 —— 故其固定夹具（2026-11-25 `152522`）全绿也不能发现本缺陷。
+> - `AT1`–`AT11`（§2.24，除 `AT6` / `AT9` 外均 `[x]`）：归因轨（Brinson / 特质残差 / 信号快照 /
+>   容量 / 警报矩阵 / 重演化 / advisory 接线 / 运行级 `effective_params` 快照 / R1 锚点 /
+>   CLI-dump 优先级）。全部以「`dimension_signals` 已是可信输入」为隐含前提，无一记录
+>   「该字段的行日期是否与权重指令行同日」，与本项正交。
+> - `ZR1`（§2.30，`[x]`）：修零请求语义（非否决零不得推进出场确认）与前置值 `pre_gate_weight`
+>   可观测性，同样在 `dimension_signals` 写点插桩过；它处理「零的含义与推进」，
+>   不处理「零读自哪一天」，不覆盖本项。
+> - `DA1`（§2.44，`[x]`）：入参同源修复（观测层改消费引擎的 `_gen_params`）。
+>   本项是**同一回放发现、机制完全不同**的第二缺陷（行日期对齐 vs 入参来源），
+>   故**不得**并入 `DA1`、**不得**以 `DA1` 的结项证据充当本项证据。
+> - `CD1`（§2.43，`[ ]`）：同批（2026-12-08/10）实盘运行复核的姊妹登记，机制不同
+>   （冷却状态来源），互不阻塞、**不合并**。
+> - `docs/version.md`：`dimension_signals` 仅 3 处 —— §10 的 Fix F（宏观冲力残差原以生命周期后
+>   `tgt_w` 计算，改回生命周期前冻结的 `raw_tgt_w`，`:818` / `:835`）与其单测 `:896`；
+>   `_gen_params` 2 处 —— §91 与 §92（注入 `entry_cost_basis` / `risk_book_source` / `live_book`）；
+>   §52（`:7064`）记 blend 底座「存量标重新资格化」与退出写**显式 `0.0`**（非 `NaN`），
+>   解释了 `sub_strategy_weights_by_symbol` 里为何会出现显式零条目，但未覆盖行日期。
+>   **未检索到**任何章节记录「观测层归因行日期与权重指令行日期错位」这一形态，故为净新增。
+>
+> **现象（登记依据，均为可复核的代码位置与实测值）**：
+> 1. 观测本体：2026-12-10 `chan_four_state_blend` 实盘模拟，产物
+>    `/home/stone/Work/stock/simulate/202609/runs/chan_four_state_blend/custom_astock_202609_20_new/2026-12-10/132834`。
+> 2. 两条读取路径不同源（机制层）：
+>    观测层在 `scripts/run_live_strategy.py:9921-9923`（`DA1` 补丁后现行 `:9926-9928`）取
+>    `rebal_sub = latest_rebalance_rows(w_sp)` → `last_w = rebal_sub.iloc[-1]`，
+>    `latest_rebalance_rows` 定义于 `pipeline/live_signal/lsig/signal.py:26-31`（`dropna(how="all")`），
+>    即每条腿**自己最后一个稀疏调仓行**；
+>    而 `raw_target_weight` 取自 blend 引擎**自己的最后一条指令行** ——
+>    `:10108`（现行 `:10113`）`tgt_w = float(target_series[sym])`、`:10124`（现行 `:10129`）
+>    `raw_tgt_w = tgt_w`，`target_series` 由 `:9251` `rebalances = latest_rebalance_rows(sparse_weights)` 与
+>    `:9257` `current_targets = rebalances.iloc[-1].fillna(0.0)` 得到（`blend_base.py` 稀疏契约）。
+>    两条路径各自用 `iloc[-1]`，但**各自取到自己那一帧的最后一行**，彼此不校验日期。
+> 3. 实测该 run 的腿行日期：`chan_three_type` → 2026-12-10；`chan_vaa_compound` → 2026-12-10；
+>    `chan_four_state` → **2026-12-04**（12-10 未写行；其 12-04 那行是 20/20 个显式零）。
+>    实测 blend 侧：最后一条非 NaN 指令 = **2026-12-07**（单元格
+>    `601919.SH = 0.1305268268453647`）；2026-12-10 行存在但整行 NaN，经 `dropna(how="all")`
+>    被丢弃、ffill 到 12-10 仍得同值 —— 这正是票据冻结为 `raw_target_weight` 的那个值。
+> 4. 因此记录的归因是「**2026-12-10 的腿状态**」对「**2026-12-07 的权重指令**」。
+>    具体到 `601919.SH`：12-10 腿 = `0.0 / 0.0 / 0.0`（该行内无 NaN 单元格，是显式零）；
+>    12-07 腿 = `chan_three_type 0.14285714285714285`、`chan_vaa_compound 0.04285714285714285`、
+>    `chan_four_state 0.0`。⇒ 该持仓在它的**指令日是可归因的**，在**读取日不可归因**。
+> 5. 零的性质：`601919` 的零是显式 `np.float64(0.0)`，**键存在**，既非 `NaN` 也非缺格 ——
+>    即两条腿在 12-10 真的写下了「取消选择」；而 `chan_four_state` 干脆没写 12-10 行，
+>    用它 12-04 的行只会更旧。
+> 6. 后果：`detail_reason.dimension_signals` 可以为一只**合法承载模型权重**的标的读成全零，
+>    而审计者无法区分「今日被取消选择」与「按更旧的指令日归因」。
+>    这正是先前得出「601919 的 13% **无任何信号却强给**」这一错误结论的机制。
+> 7. 一并承接 `DA1` 中 owner 延后的子问题：`run_live_strategy.py:11012-11014`
+>    （现行 `:11017-11019`）的 `blend_only_incumbent` 标记不可达 —— 其写入门槛是
+>    `sym not in sub_strategy_weights_by_symbol`，而填充点 `:9931-9933` 已把每条腿的**每个**标的
+>    键写进该字典（含 `common/allocation_templates.py:819-828` 的 `_fill_out_columns`、
+>    `:891-923` 的 `_sparse_from_daily` 补出的显式 `0.0`），故「在册但全零」与
+>    「被子策略持有」不可区分，标记形同不可达。（登记文本只写到 `:10986` / `:10909` 两处判定，
+>    实测第二处应为 `:11009`，`DA1` 补丁后现行 `:10991` / `:11014`，
+>    二者都是 `if sym in sub_strategy_weights_by_symbol` 的**成员判定**，真正写入在 `:9931-9933`。）
+>    它是并入本项还是另立一行，**仍待 owner 裁定，本节不预判**。
+> 8. 与 §2.44 的关系：同一次回放、同一天、同一张票据，但机制正交（行日期对齐 vs 入参来源）；
+>    两者可独立修复、独立验收，**不合并**。
+>
+> **拟议方向（只登记，不实现）**：
+> 归因必须在**解释该权重的那条指令日**上计算，或在票据里**显式标注**它是按哪一天算的；
+> 每腿语义保持原样 —— 仍是**该腿自身簿内份额**，不是它对 blend 的贡献。
+> 不新建第二套腿读取路径：能复用同一份稀疏帧 + 同一行选择谓词，就不另拼一遍
+> （与 §2.44「参数单一事实源」同构，此处是「**日期单一事实源**」）。
+> 派生决定**只登记、不预判**，留待取证后由 owner 裁定：
+> 是否需要新增日期留痕字段（如 `dimension_signals_as_of` / `weight_instruction_as_of`），
+> 以及「腿无当日行」时应取旧行还是显式标注「该腿当日无行」。
+>
+> **风险与硬约束**：
+> - **归因专用**：orders / 目标权重 / 现金归集**零改动**（本项不参与任何下单计算）。
+> - **不得**改动 blend 稀疏契约、惯性 / 生命周期内核、`regime_ic_ir_hybrid` 模式。
+> - **不得**把 `chan_four_state` 的 12-04 行直接搬到 12-10 充数 —— 那是用一种错位替换另一种错位。
+> - **不得**回退或改动 `DA1` 已批准的入参同源修复。
+> - **不得**用全 universe 扫盘当作主证据（本缺陷总体只有一只标的、两个日期，见 Rule 10 口径）；
+>   零差分不得写成「无害」或「机制正确」。
+> - **不得**顺手「修正」§2 章头计数行或 §2.43、§2.44、§2.45 以外的任何小节；本节只追加。
+> - 版本轴：若实现完全落在 `run_live_strategy.py` 观测块内，则**零版本轴变动**；
+>   若触及策略类或 `pipeline/research/blend/blend_base.py`，按 Rule 7 必须 bump
+>   （对应类 `version` 或 `BASE_VERSION`）—— 由实现时裁定，**登记阶段不预判**。
+>
+> **Rule 9 / Rule 10 / Rule 11 验收要点**：
+> - Rule 10（判别性探针）：探针 = `601919.SH` 的 `dimension_signals`，必须在**同一回放**下从
+>   `0.0 / 0.0 / 0.0` 移到 2026-12-07 指令日值（`0.142857 / 0.042857 / 0.0`）；
+>   两臂逐位相同 = **UNADJUDICATED**，绝不当 closure。禁止以全 universe 扫盘作主要证据。
+> - Rule 9（同一性）：本项预期下单增量为零，故验证的是 orders / 权重 / 现金**逐位一致**
+>   （字节级或 `< 1e-12`），**不是**性能主张；任何下单变化即视为越界。
+> - Rule 11（parity）：不向共享内核新增输入；若必须读取更旧的腿行，须确认回测路径
+>   已记录等价日期，否则**显式写明 parity 缺口**（不得以「回测不需要」了事）。
+
+| 任务编号 | 状态 | 任务名称 | 涉及核心文件与符号 | 核心交付内容与验收标准 | 配套离线单测 | 规模 | 前置依赖 |
+| :--- | :---: | :--- | :--- | :--- | :--- | :---: | :--- |
+| **`DA2`** | `[x]` | 观测层归因读取的子策略行日期与权重指令行日期错位（归因按 12-10 的腿状态解释 12-07 的权重指令，致持仓标的可读成全零）<br>（Tier P2，优先级 **中**，2026-12-10 登记，**仅登记、不执行**） | `scripts/run_live_strategy.py`（`:9921-9923`／现行 `:9926-9928` 腿行读取、`:10108`／`:10113` `tgt_w` 取值、`:10124`／`:10129` `raw_tgt_w` 冻结、`:9251` / `:9257` 引擎指令行、`:11012-11014`／`:11017-11019` 标记、`:10986`／`:10991`、`:11009`／`:11014` 成员判定）<br>`pipeline/live_signal/lsig/signal.py`（`:26-31` `latest_rebalance_rows`）<br>`common/allocation_templates.py`（`:819-828`、`:891-923`）<br>`pipeline/research/blend/blend_base.py`（稀疏契约，**只读参照、不改**） | 1. **取证先行**：在同一回放中为 `601919.SH` 及至少一只 `DA1` 的五只标的，逐一落盘「实际使用的腿行 + 其日期」「实际使用的引擎指令行 + 其日期」，把当前记录器的日期错位固化为**字段级快照**；该快照落盘前不得改任何代码。<br>2. **修复方向**：归因在**解释该权重的那条指令日**上计算（或显式标注它是按哪一天算的）；每腿权重语义保持「该腿自身簿内份额」，**不是** blend 贡献。<br>3. **硬约束**：orders / 权重 / 现金归集**零改动**，本项仅归因；不得改 blend 稀疏契约、惯性 / 生命周期内核、`regime_ic_ir_hybrid`。<br>4. **Rule 10 判别性探针**：`601919.SH` 的 `dimension_signals` 必须在**同一回放**下从 `0.0 / 0.0 / 0.0` 移到 2026-12-07 指令日值（`0.142857 / 0.042857 / 0.0`）；零差分 = UNADJUDICATED，绝不当 closure；明令禁止以全 universe 扫盘作主证据。<br>5. **Rule 9**：orders / 权重 / 现金的同一性检查（预期 delta 为零），不是性能主张。<br>6. **Rule 11**：不向共享内核新增输入；若腿帧必须按更旧日期读取，须确认回测路径已记录等价日期，否则写明 parity 缺口。<br>7. **Rule 7**：若实现留在 `run_live_strategy.py` 观测块内，零版本轴变动；若触及策略类或 `blend_base.py`，按 Rule 7 bump —— 由实现时裁定，登记阶段不预判。<br>8. **排除项**：不复活 `LV10` / `LV17`；不改 `DA1` 已批准的入参同源修复；不把 `blend_only_incumbent` 的取舍写死（仍待 owner 裁定）。 | 新增离线用例断言「归因行日期 == 权重指令行日期」（合成稀疏帧：两条腿同日有行、一条腿只有旧行、引擎指令行为 ffill 延续；断言归因读数与指令日一致、删掉日期对齐判据即转红；100% 离线合成，禁止读 `data/runs/**` 与生产缓存） | **S** | **无硬阻塞**（`DA1` 已 `[x]`，其入参同源修复为本项取证前提而非阻塞）；触发条件为 **owner 决定开工** |
+
+> **状态**：`[ ]` **未开始** —— **仅登记、不执行**；触发条件为 **owner 决定开工**，
+> 且开工前须先完成第 1 条取证（把「腿行日期 + 引擎指令行日期」逐只落盘）。
+> 规模定 **`S`**：实质改动是行选择日期对齐 + 一条离线用例，无 schema、无版本轴变更（若如预期落在观测块内）。
+> 派生决定（日期留痕字段是否新增、`blend_only_incumbent` 并入还是另立）仍待 owner 裁定。
+> 本轮零代码改动、零配置改动、零版本轴变动。
+>
+> **开工补记（2026-12-10 实施轮，状态仍 `[ ]`）**：
+> 已按「日期单一事实源」落地观测块修复，状态保持 `[ ]`，等独立复核后再结项。
+> - **补丁**：`scripts/run_live_strategy.py` 观测块改为 `instruction_ts = rebalances.index[-1]`，
+>   每腿按 `w_sp.ffill()` 取**该指令日**的腿状态（与引擎 `ffill().fillna(0.0)` 同变换），
+>   值仍按 `round(float(v), 4)`、仅记有限值；`detail_reason` 新增审计字段
+>   `dimension_signals_as_of`（指令日 ISO）与 `dimension_signals_row_dates`
+>   （每腿实际供数的最后一条真实稀疏行日期）；两者不进 sizing。
+> - **探针（同一回放、同一 argv，冻结 2026-12-10T21:30:56Z）**：
+>   blend 最后指令行 = **2026-12-07**；`601919.SH` 归因由 `0.0 / 0.0 / 0.0` →
+>   `0.1429 / 0.0429 / 0.0`（`chan_three_type / chan_vaa_compound / chan_four_state`）；
+>   `601088.SH` 的 `chan_three_type` 由 `0.1667` → `0.1429`；行日期标签为
+>   `chan_four_state 2026-12-04`、其余两腿 `2026-12-07`。`raw_target_weight`
+>   仍为 `0.1305268453647`，未动。
+> - **同一性（Rule 9）**：两臂 orders / 目标权重 / `target_shares` / `trade_value` /
+>   `post_holdings` / 现金归集逐位一致，CSV 除 `detail_reason` 外全列一致；
+>   `macro_breadth_thrust` / `summary_reason` 无变化，仅 `detail_reason` 变化。
+> - **单测**：新增 `pipeline/tests/test_live_observation_row_date_alignment.py`
+>   （合成稀疏帧：两腿在指令日有行、一腿只有旧行、blend 末行全 NaN；改掉日期对齐即全红）；
+>   版本轴零变动（改动全在 `run_live_strategy.py` 观测块）。
+>
+> **结项补记（2026-12-10，`[ ]` → `[x]`）**：
+> 本轮在「开工补记」之上收口两条残留 MINOR 复核意见，重跑同一回放复核，`DA2` 结项。
+> 本节标题按登记时点保留原文（「共 1 项 = 0 `[x]` + 1 `[ ]`」），**不回改**：
+> 本表现行 1 项 = 1 `[x]` + 0 `[ ]`；标题为登记时点留痕、不回改。
+>
+> **一、修复（两处，均在 `scripts/run_live_strategy.py:9939-10012` 观测块内，零版本轴）**
+> - **MINOR-1（日期比较可静默抹掉整块归因）**：`instruction_ts` 统一经 `pd.Timestamp(...)`，
+>   腿索引与 `rebal_sub.index` 均先 `pd.DatetimeIndex(...)`；两侧一方 tz-aware、一方 naive
+>   时，在**比较副本**上双侧 `tz_localize(None)`（局部闭包 `_cmp_dates`），绝不回写 /
+>   改写任何帧。每条腿的日期轴解析单独包一层窄 `try/except Exception`：失败只跳过该腿
+>   （值先算进局部变量、全部成功才落库，杜绝「值已写、行日期才失败」的半条腿），并以
+>   一行 `[DA2] warning: 子策略 <leg> 的日期轴解析失败…` 写 `sys.stderr`；外层既有
+>   `except Exception: pass`（`:10013-10014`）原样保留。命中路径行为不变：仍是
+>   「≤ 指令日的最后位置行」取值 + 「≤ 指令日的最后一条真实稀疏行」标日期。
+>   守卫用例：`test_tz_aware_leg_index_still_produces_attribution`、
+>   `test_tz_aware_instruction_axis_still_produces_attribution`、
+>   `test_date_axis_failure_is_loud_and_only_skips_that_leg`（坏腿置于首位：旧形状下外层
+>   处理器把整块归因吞成 `{}` 且无告警；改坏即转红）。
+> - **MINOR-2（兜底行误挂腿归因标签）**：`dimension_signals_as_of` /
+>   `dimension_signals_row_dates` 改为按行判定 `sym in sub_strategy_weights_by_symbol`；
+>   无腿归因的行（现金腿 `BIL`、以及任何未被任何子策略持有的标的）**保留键、置空值**
+>   （`None` / `{}`）—— 保 schema 稳定，下游不必区分「键缺失」与「无归因」；
+>   `dimension_signals` 与其余 `detail_reason` 键不动。守卫用例：
+>   `test_labels_are_suppressed_on_rows_without_leg_attribution`、
+>   `test_label_gate_is_a_per_row_membership_test`（结构守卫：改回无条件输出即转红）。
+>
+> **二、判别性探针（同一回放、同一 argv、冻结 2026-12-10T21:30:56Z）**
+> 探针 = `601919.SH` 的 `dimension_signals`。两臂同归档输入：blend 最后指令行
+> **2026-12-07**，`raw_target_weight = 0.1305268453647`（两臂逐位相同、未动）；
+> `dimension_signals_as_of = 2026-12-07`，`chan_four_state` 的供数行日期 **2026-12-04**。
+> 三元组按（`chan_three_type` / `chan_vaa_compound` / `chan_four_state`）排列：
+>
+> | 标的 | 修复前（`DA1` 后） | 修复后（本条） | 腿行日期 |
+> | :--- | :--- | :--- | :--- |
+> | `601919.SH` | `0.0 / 0.0 / 0.0` | **`0.1429 / 0.0429 / 0.0`** | `12-07 / 12-07 / 12-04` |
+> | `601088.SH` | `0.1667 / 0.0429 / 0.0` | `0.1429 / 0.0429 / 0.0` | 同上 |
+> | `601728.SH` | `0.1667 / 0.0429 / 0.0` | `0.1429 / 0.0429 / 0.0` | 同上 |
+> | `000999.SZ` | `0.1667 / 0.0375 / 0.0` | `0.1429 / 0.0375 / 0.0` | 同上 |
+> | `600660.SH` | `0.1667 / 0.05 / 0.0` | `0.1429 / 0.05 / 0.0` | 同上 |
+> | `300394.SZ` | `0.1667 / 0.0429 / 0.0` | `0.1429 / 0.0429 / 0.0` | 同上 |
+>
+> 判别性成立：发生变化的那一格（`chan_three_type` `0.1667 → 0.1429`，以及 `601919.SH`
+> 的整个三元组）正是「读哪一个日期」这一被修行为本身，不是它的代理；两臂并非零差分，
+> 故不构成 UNADJUDICATED。
+>
+> **三、Rule 9 同一性（不是性能主张）**：8 张工单的 action / target_weight /
+> target_shares / trade_value / current_weight / delta_weight 与现金字段（`BIL` 的
+> `RELEASE_CASH`）逐位一致；`post_holdings.json` 两臂 sha256 同为 `9c12fa6d4d9ae3be…`，
+> `execution_timing.json` 相同，`summary.json` 唯一差异是 `prior_state_log` 里的 scratch
+> 目录名。全票据唯一变化是 `BIL` 行的两个标签键（`dimension_signals_as_of`
+> `2026-12-07` → `None`、`dimension_signals_row_dates` → `{}`），其
+> `dimension_signals` 仍为 `{"chan_four_state_blend": 0.1465}`。
+>
+> **四、单测**：`pipeline/tests/test_live_observation_row_date_alignment.py` 12 passed +
+> `pipeline/tests/test_live_observation_params_parity.py` 5 passed = **17 passed**；
+> 全 `pipeline/tests` 离线套件 **1917 passed / 1 skipped**（100% 合成数据、无网络、
+> 不读 `data/runs/**`）。
+>
+> **五、未动项**：零版本轴（策略类 `version` 与 `BASE_VERSION` 均未 bump，改动全在
+> 观测块与测试）；blend 稀疏契约、惯性 / 生命周期内核、`regime_ic_ir_hybrid` 未改。
+> `blend_only_incumbent` 标记的可达性仍是 **owner 未裁定**的开放项：本轮既不并入、
+> 也不改写，后续裁决另行登记。
+
+---
+
 ## 三、 六级主优先级执行路线图与并行波次编排（`Tier P0` $\to$ `Tier P5`）
 
 ```mermaid
