@@ -11067,11 +11067,32 @@ def main(cli_args: Optional[List[str]] = None):
         # Sector throttle and dimension signals
         sec = _get_symbol_sector(sym) if sym != cash_proxy else "cash"
         cur_sec_holdings = sector_counts.get(sec, 0)
-        if sym in sub_strategy_weights_by_symbol:
-            dim_signals = dict(sub_strategy_weights_by_symbol[sym])
+        # (2026-12-10 owner ruling) 「子策略持有这个标的」必须按**真实腿归因**判定，不能按
+        # 字典成员资格。`sub_strategy_weights_by_symbol` 由腿行填充，而腿会显式写 0.0
+        # （`common/allocation_templates.py:819-828` / `:891-923`），记录器只跳过 NaN ——
+        # 于是「在字典里、但整条向量全 0」被旧判据当成「子策略持有」。后果有两个：
+        #   1. `macro_thrust_w = max(0.0, raw_tgt_w - sub_total_w)` 退化成整个模型权重，
+        #      一个纯存量 incumbent 因此被记成「宏观宽度冲力预部署」（`:11085-11092` 记的
+        #      600362.SH 误标类；11-03 的 `BIL` 行又复现过一次）；
+        #   2. `blend_only_incumbent` 对任何把簿子显式清零的 blend 都不可达（实测
+        #      2026-12-04 的 chan_four_state 行是 20/20 显式 0）。
+        # 判据用 `abs()`：`-0.0` 向量（两个符号相反的零相加）不得算作持有。口径取腿帧原始
+        # 值，不取已 `round(..., 4)` 的展示值的符号（`0.0` 与 `-0.0` 在展示层不可分）。
+        _leg_vec = sub_strategy_weights_by_symbol.get(sym)
+        _has_leg_attribution = bool(_leg_vec) and any(
+            abs(float(_v)) > 1e-12 for _v in _leg_vec.values()
+        )
+        if _has_leg_attribution:
+            dim_signals = dict(_leg_vec)
         else:
             dim_signals = {strategy_key: round(tgt_w, 4)}
-        sub_total_w = sum(dim_signals.values()) if sym in sub_strategy_weights_by_symbol else 0.0
+            if _leg_vec:
+                # 显式零腿成员：兜底 `{strategy_key: tgt_w}` 之上**保留原始 0.0 腿值** ——
+                # 信息正在这里：「腿说 0，blend 仍持有它」。`setdefault` 保证同名腿不会
+                # 覆盖兜底键的值。
+                for _leg_name, _leg_val in _leg_vec.items():
+                    dim_signals.setdefault(_leg_name, _leg_val)
+        sub_total_w = sum(dim_signals.values()) if _has_leg_attribution else 0.0
         # (2026-10-22 incident, Fix 6) Residual thrust attribution must be measured
         # against the PRE-lifecycle target `raw_tgt_w`, not the post-lifecycle
         # `tgt_w`. When the lifecycle machine flattens an allocation (PENDING_ENTRY
@@ -11090,15 +11111,18 @@ def main(cli_args: Optional[List[str]] = None):
         # 现金腿（Phase-4 归集/释放，`SWEEP_CASH`/`RELEASE_CASH`）既不是冲力部署也不是
         # blend-only 存量，两个桶都不进；旧实现曾把它记成 `macro_breadth_thrust`
         # （见 11-03 的 `BIL` 行 0.1192）。
-        if sym in sub_strategy_weights_by_symbol:
+        if _has_leg_attribution:
             # 子策略持有：残差仍是真·冲力（叠在子策略之上）
             macro_thrust_w = max(0.0, raw_tgt_w - sub_total_w)
         elif sym != cash_proxy and cur_w > 1e-4:
-            # blend-only 存量：不是新增冲力买入
+            # blend-only 存量：不是新增冲力买入。显式零腿成员也走这一支 —— 腿说 0 而
+            # blend 仍持有它，恰是 `blend_only_incumbent` 要表达的事实。
             dim_signals["blend_only_incumbent"] = round(raw_tgt_w, 4)
             macro_thrust_w = 0.0
         else:
-            # 空仓 → 真·冲力预部署（现金腿除外：它不承载任何冲力/存量桶）
+            # 空仓 → 真·冲力预部署（现金腿除外：它不承载任何冲力/存量桶）。
+            # 显式零腿成员若 `cur_w == 0` 也落在这里，`sub_total_w` 为 0.0，残差即
+            # `raw_tgt_w`，与旧实现取值一致。
             macro_thrust_w = 0.0 if sym == cash_proxy else max(0.0, raw_tgt_w - sub_total_w)
         if macro_thrust_w > 0.001 and thrust_active:
             dim_signals["macro_breadth_thrust"] = round(macro_thrust_w, 4)

@@ -4435,6 +4435,109 @@ Track MS 确立**零存量污染、零 `BASE_VERSION = 2.0.0` 变更、零 58 �
 > `blend_only_incumbent` 标记的可达性仍是 **owner 未裁定**的开放项：本轮既不并入、
 > 也不改写，后续裁决另行登记。
 
+> **补记（2026-12-10，owner 裁定：修 `blend_only_incumbent` 判据，`[x]` 状态不变）**：
+> 结项补记「五、未动项」挂起的开放项（`blend_only_incumbent` 可达性）已由 owner 裁定为
+> **修**。本节标题与其后全部既有记录**不改一字**，本块只追加；`DA2` 状态仍为 `[x]`。
+>
+> **一、判据（单谓词，逐标的算一次，零版本轴）**
+> - 位置：`scripts/run_live_strategy.py:11067-11131` 归因桶（本轮唯一改动点）。
+> - 旧判据：`if sym in sub_strategy_weights_by_symbol`，即字典**成员资格**。该字典由腿行填充
+>   （`:10008-10011`），而腿会写显式 `0.0`（`common/allocation_templates.py:819-828` /
+>   `:891-923`），记录器只跳过 `NaN`；故「在册、但整条向量全 0」被旧判据当成「子策略持有」。
+>   后果有二：其一 `macro_thrust_w = max(0.0, raw_tgt_w - sub_total_w)` 退化成整个模型权重，
+>   纯存量 incumbent 被记成宏观宽度冲力预部署（`:11106-11113` 记的 `600362.SH` 误标类，
+>   11-03 的 `BIL` 行 `0.1192` 又复现过一次）；其二 `blend_only_incumbent` 对任何把簿子
+>   显式清零的 blend 都不可达（实测 2026-12-04 的 `chan_four_state` 行是 20/20 显式 0）。
+> - 新判据（`:11081-11084`）：
+>   `_leg_vec = sub_strategy_weights_by_symbol.get(sym)`；
+>   `_has_leg_attribution = bool(_leg_vec) and any(abs(float(v)) > 1e-12 for v in _leg_vec.values())`。
+>   `abs()` 让 `-0.0` 向量不计持有；口径取腿帧原始值，不取已 `round(..., 4)` 的展示值之符号
+>   （`0.0` 与 `-0.0` 在展示层不可分）。
+> - 块内三处成员判定一并改为该谓词：`:11085`（`dim_signals` 取值）、`:11095`（`sub_total_w`，
+>   对显式零腿成员仍为 `0.0`，与旧取值逐位相同）、`:11114`（桶选择）。
+> - 结果字典形状（精确）：
+>   - 真归因：`{leg: v, ...}`，与旧实现逐位相同，**不**混入兜底键；
+>   - 显式零腿成员且 `cur_w > 1e-4`：
+>     `{strategy_key: round(tgt_w,4), <每腿原始 0.0>, "blend_only_incumbent": round(raw_tgt_w,4)}`，
+>     且 `macro_thrust_w = 0.0`；
+>   - 显式零腿成员且 `cur_w == 0`：
+>     `{strategy_key: round(tgt_w,4), <每腿原始 0.0>}`，残差仍取 `raw_tgt_w`（取值与旧实现相同），
+>     冲力激活时再加 `macro_breadth_thrust`；
+>   - 非成员（含现金腿）：`{strategy_key: round(tgt_w,4)}`，现金腿行为不变。
+>   保留原始 0.0 腿值正是此处要留下的信息：「腿说 0，blend 仍持有它」。
+> - 现金腿：`sym != cash_proxy` 守卫不变，两个桶都不进、不加标记。
+> - `:11127` 的 `if macro_thrust_w > 0.001 and thrust_active:` 与 `:11154-11156` 的冲力标签
+>   逻辑未改；`raw_tgt_w` 的取值与生命周期未动。
+> - 未动（不在本块所属范围）：`:11194` / `:11197` 的 `dimension_signals_as_of` /
+>   `dimension_signals_row_dates` 仍按成员判定挂载 —— 显式零腿成员确有腿行、只是值为 0，
+>   日期标签仍属实，故本轮不改。
+>
+> **二、Rule 10 判别性探针**
+> 合成探针是**主证据**（合成数据、100% 离线，`pipeline/tests/test_live_path_hardening.py`，
+> 占位模板 `equal_weight` + 桩腿，腿帧写显式 0.0）。同一次运行内只改 `cur_w` / 腿向量，
+> 被观察量即缺陷本身（桶归属），不是代理：
+>
+> | 用例 | 腿向量 | `cur_w` | 冲力 | 修复前 | 修复后 |
+> | :--- | :--- | :--- | :--- | :--- | :--- |
+> | (a) 存量 + 显式零腿 | `0.0/0.0` | `0.10` | 激活 | 冲力 `0.30`、**无**标记 | `blend_only_incumbent 0.30`、无冲力键 |
+> | (b) 空仓 + 显式零腿 | `0.0/0.0` | `0.0` | 激活 | 冲力 `0.30` | 同左（控制组，不变） |
+> | (c) 部分腿真值 | `0.10/0.0` | `0.10` | 激活 | 残差 `0.20` | 同左（控制组，不变） |
+> | (d) 现金腿 + 显式零腿 | `0.0/0.0` | `>0` | 激活 | 冲力 `0.7`、无兜底键 | 两桶皆无、保留原始 0.0 腿值 |
+>
+> 失败证据（把 `scripts/run_live_strategy.py` 换回 HEAD 版本后跑同一批用例）：
+> (a) 在 `test_live_path_hardening.py:697` 断言 `blend_only_incumbent` 得 `None` 而转红；
+> (d) 在 `:814` 断言现金腿 `dim` 不含 `macro_breadth_thrust`，实测仍为
+> `{'chan_four_state': 0.0, 'chan_three_type': 0.0, 'macro_breadth_thrust': 0.7}` 而转红。
+> (b)、(c) 两臂皆绿 —— 它们是控制组，本就该在两版一致。故该探针具备判别力。
+>
+> **三、真实回放（同一 harness、同一 argv、冻结 2026-12-10T21:30:56Z）—— 非判别性，如实记录**
+> 归档输入 + fuyao + `--start-date 2024-01-01` + `--portfolio-value 195345.66` +
+> `--enable-intraday-5m` + `--guard-latency-bars 2` + `--max-single-position 0.2` +
+> `--use-operator-cost-basis`，回放两次（修复前 = `da2_work/out_after2`，修复后 =
+> `da3_work/out_after3`，均为 `/tmp/opencode` 下的 scratch 目录，真实归档只读）。
+> 本次回放**不含**「显式零腿成员且 `cur_w > 1e-4`」的标的，**且** `thrust_active=False`
+> （`stage1_health_report.json`：`market_macro.thrust = 0.5 < thrust_thresh 0.6`），
+> 冲力键在本 run 中**结构上不可能出现**。⇒ 真实回放对本缺陷**非判别性**，
+> 不得据此宣布正确性；判别证据是上节合成探针。
+>
+> | 标的 | 归属（新谓词） | 修复前 `dimension_signals` | 修复后 | `macro_thrust_w` |
+> | :--- | :--- | :--- | :--- | :--- |
+> | `601088.SH` | 真归因（`chan_three_type 0.1429`） | `{0.0, 0.1429, 0.0429}` | 同左 | `0.0`（不变） |
+> | `601728.SH` | 真归因 | `{0.0, 0.1429, 0.0429}` | 同左 | `0.0`（不变） |
+> | `000999.SZ` | 真归因 | `{0.0, 0.1429, 0.0375}` | 同左 | `max(0, 0.2-0.1804)=0.0196`（不变） |
+> | `600660.SH` | 真归因 | `{0.0, 0.1429, 0.05}` | 同左 | `0.0`（不变） |
+> | `601919.SH` | 真归因 | `{0.0, 0.1429, 0.0429}` | 同左 | `0.0`（不变） |
+> | `300394.SZ` | 真归因 | `{0.0, 0.1429, 0.0429}` | 同左 | `0.0`（不变） |
+> | `BIL` | 非成员（现金腿） | `{chan_four_state_blend: 0.1465}` | 同左 | `0.0`（不变） |
+> | `000938.SZ` | 显式零腿成员、`cur_w == 0` | 三个腿键全 `0.0` | 兜底键 `chan_four_state_blend: 0.0` + 三个腿键 | `0.0`（不变） |
+>
+> 三元组按（`chan_four_state` / `chan_three_type` / `chan_vaa_compound`）排列。
+> 结论：**无一标的换桶**；唯一变化是 `000938.SZ` 这一「显式零腿成员 + 空仓」行补上了兜底键
+> `chan_four_state_blend: 0.0`（正是「腿说 0」的留痕），数值与桶归属均未动。
+>
+> **四、Rule 9 同一性（不是性能主张）**：8 张工单、标的顺序与全部顶层票据键
+> （`target_weight_sum` / `weight_budget_ok` / `lot_rounding_drag` / `intraday_gate` 等）逐位一致。
+> 逐单 diff 键：`601088.SH` / `601728.SH` / `BIL` / `000999.SZ` / `300394.SZ` / `600660.SH` /
+> `601919.SH` 为**空**（`BIL` 的 `intraday_vwap` / `price_bar_date` / `vwap_premium_pct`
+> 两侧同为 `NaN`，只是 `NaN != NaN` 的比较假象）；`000938.SZ` 仅 `detail_reason`，其内仅
+> `dimension_signals`。`post_holdings.json` 两臂 sha256 同为 `9c12fa6d4d9ae3be…`；
+> `execution_timing.json` 相同；`post_holdings.meta.json` 只差 `generated_at` 墙钟戳
+> （任何重放必然不同，非代码变更）；CSV 仅 `detail_reason` 那一列的文本不同。
+> 即**只有 `detail_reason` / `summary_reason` 类审计文本可变化**。
+>
+> **五、单测**：`pipeline/tests/test_live_path_hardening.py` 新增 4 例
+> （`test_explicit_zero_leg_member_held_is_blend_only_incumbent`、
+> `test_explicit_zero_leg_member_flat_is_genuine_thrust`、
+> `test_partial_leg_attribution_keeps_residual_thrust`、
+> `test_cash_proxy_zero_leg_member_stays_out_of_both_buckets`）+ 桩腿 fixture
+> `patched_blend_legs`；该文件 **51 passed**（原 `:496` 用例保持绿）。
+> 全 `pipeline/tests` 离线套件 **1921 passed / 1 skipped**（577s，100% 合成数据、无网络、
+> 不读 `data/runs/**` 与生产缓存）。
+>
+> **六、未动项**：零版本轴（策略类 `version` 与 `BASE_VERSION` 均未 bump，改动全在观测块）；
+> `raw_tgt_w` 的取值与生命周期、blend 稀疏契约、`regime_ic_ir_hybrid`、惯性 / 生命周期内核、
+> 行 / 目标权重 / 股数 / `trade_value` / 现金归集 / `post_holdings` 全部未动；无新增 CLI 开关。
+
 ---
 
 ## 三、 六级主优先级执行路线图与并行波次编排（`Tier P0` $\to$ `Tier P5`）

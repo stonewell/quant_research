@@ -578,6 +578,252 @@ def test_blend_only_incumbent_not_labelled_thrust(tmp_path, patched_weights):
 
 
 # ---------------------------------------------------------------------------
+# FIX 6c (2026-12-10 owner ruling) -- "a sub-strategy holds it" means REAL leg
+# attribution, not dictionary membership
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def patched_blend_legs():
+    """Give a static template the leg frames a blend would expose.
+
+    `run_live_strategy` only populates `sub_strategy_weights_by_symbol` when the
+    template has `get_sub_strategies` (`equal_weight` does not), so the fix's
+    dictionary shapes are unreachable from `--strategy equal_weight` alone. Each
+    stub leg writes ONE sparse rebalance row holding the caller's weights
+    VERBATIM -- which is exactly how a real leg says "explicit 0.0": a present
+    cell that is not NaN (`common/allocation_templates.py:819-828`, `:891-923`).
+    The row is dated 1990-01-01 so the recorder's `ffill` to the instruction date
+    reads it, like a leg that last rebalanced long ago.
+
+    Yields a setter taking `{leg_name: {symbol: weight}}`.
+    """
+    from unittest.mock import patch
+
+    from common.allocation_templates import EqualWeightAllocation
+
+    state = {"legs": {}}
+
+    class _StubLeg:
+        def __init__(self, weights):
+            self._weights = dict(weights)
+
+        def generate_weights(self, universe, params=None):
+            return pd.DataFrame(
+                [self._weights], index=pd.DatetimeIndex([pd.Timestamp("1990-01-01")])
+            )
+
+    def _get_sub_strategies(self, universe, params=None):
+        return {name: _StubLeg(w) for name, w in state["legs"].items()}
+
+    def setter(legs):
+        state["legs"] = {name: dict(w) for name, w in legs.items()}
+
+    # `create=True`: the attribute does not exist on the static template, and that
+    # absence is exactly what the shim supplies (removed again on fixture teardown).
+    with patch.object(
+        EqualWeightAllocation, "get_sub_strategies", _get_sub_strategies, create=True
+    ):
+        yield setter
+
+
+def _run_thrust_pair(tmp_path, patched_weights, *, holdings, targets, tag):
+    """Run the SAME book twice: thrust armed (0.70) then disarmed (0.10).
+
+    Returns `(thrust_on_orders, thrust_off_orders)`. Only the attribution label
+    may differ between the two: the thrust bucket is audit-only.
+    """
+    from scripts.run_live_strategy import main as live_main
+
+    universe_file = _write_universe(tmp_path, ["600000.SH", "601857.SH", "BIL"])
+    holdings_file = _write_json(tmp_path, f"holdings_{tag}.json", holdings)
+    patched_weights(targets)
+
+    def _run(suffix, macro):
+        out_dir = tmp_path / f"{tag}_{suffix}"
+        out_dir.mkdir()
+        _write_json(out_dir, "stage1_health_report.json", {"market_macro": macro})
+        return live_main(
+            _live_args(
+                tmp_path,
+                universe_file,
+                str(out_dir / "account_state.json"),
+                _AS_OF_SECOND,
+                extra=[
+                    "--current-holdings-file", holdings_file,
+                    "--entry-confirm-bars", "1",
+                    "--exit-confirm-bars", "1",
+                ],
+                out_dir=out_dir,
+            )
+        )
+
+    on = _run("thrust_on", {"thrust": 0.70, "breadth": 0.50})
+    off = _run("thrust_off", {"thrust": 0.10, "breadth": 0.50})
+    return on, off
+
+
+_LEG_ZERO_BOOK = {"600000.SH": 0.0, "601857.SH": 0.0, "BIL": 0.0}
+
+
+def test_explicit_zero_leg_member_held_is_blend_only_incumbent(
+    tmp_path, patched_weights, patched_blend_legs
+):
+    """(a) A HELD symbol whose legs all write explicit `0.0` is an incumbent.
+
+    Regression for the owner-ruled defect: membership in
+    `sub_strategy_weights_by_symbol` used to stand for "the legs hold it", but a
+    blend leg commonly writes explicit zeros for names it has exited. Such a
+    name then took the residual branch, so `macro_thrust_w = raw_tgt_w - 0.0`
+    became the FULL model weight and the incumbent was relabelled as fresh macro
+    breadth-thrust deployment -- and `blend_only_incumbent` was unreachable for
+    any blend that zeroes its books explicitly.
+    """
+    patched_blend_legs(
+        {"chan_four_state": _LEG_ZERO_BOOK, "chan_three_type": _LEG_ZERO_BOOK}
+    )
+    on, off = _run_thrust_pair(
+        tmp_path,
+        patched_weights,
+        holdings={"601857.SH": 0.10},
+        targets={"600000.SH": 0.0, "601857.SH": 0.30, "BIL": 0.70},
+        tag="all_zero",
+    )
+
+    row = on[on["symbol"] == "601857.SH"].iloc[0]
+    dim = row["detail_reason"]["dimension_signals"]
+
+    # (1) The incumbent bucket fires at the RAW model target.
+    assert dim.get("blend_only_incumbent") == pytest.approx(0.30, abs=1e-6)
+    # (2) ...and the residual-thrust bucket does NOT. `macro_thrust_w == 0` is
+    # observable as the absence of the key on a provably thrust-armed run: the
+    # `cur_w == 0` control below emits it from the same health report.
+    assert "macro_breadth_thrust" not in dim
+    assert "宏观动量冲力" not in str(row["reason"])
+    # (3) The raw leg zeros survive on the row -- "the legs say 0, the blend
+    # still holds it" is the informative part -- plus the `{strategy_key: tgt_w}`
+    # fallback every non-attributed row carries.
+    assert dim.get("chan_four_state") == 0.0
+    assert dim.get("chan_three_type") == 0.0
+    assert dim.get("equal_weight") == pytest.approx(0.30, abs=1e-6)
+
+    # (4) Audit-only: nothing economic moves when the label gate is disarmed.
+    off_row = off[off["symbol"] == "601857.SH"].iloc[0]
+    for col in ("action", "target_weight", "target_shares", "delta_shares", "shares", "price"):
+        assert row[col] == off_row[col], f"{col} moved when only the thrust label changed"
+    assert row["action"] == "BUY"
+    assert int(row["shares"]) > 0
+
+
+def test_explicit_zero_leg_member_flat_is_genuine_thrust(
+    tmp_path, patched_weights, patched_blend_legs
+):
+    """(b) The same all-zero legs on a FLAT name keep the genuine thrust branch.
+
+    Control for (a): only `cur_w` differs. With no position there is no
+    incumbent to protect, so the residual (`raw_tgt_w - 0.0`) IS fresh thrust
+    pre-deployment and must still be labelled -- and still carry no marker.
+    """
+    patched_blend_legs(
+        {"chan_four_state": _LEG_ZERO_BOOK, "chan_three_type": _LEG_ZERO_BOOK}
+    )
+    on, off = _run_thrust_pair(
+        tmp_path,
+        patched_weights,
+        holdings={"BIL": 100000},
+        targets={"600000.SH": 0.0, "601857.SH": 0.30, "BIL": 0.70},
+        tag="flat_member",
+    )
+
+    row = on[on["symbol"] == "601857.SH"].iloc[0]
+    dim = row["detail_reason"]["dimension_signals"]
+    assert dim.get("macro_breadth_thrust") == pytest.approx(0.30, abs=1e-6)
+    assert "blend_only_incumbent" not in dim
+    assert row["action"] == "BUY"
+    assert int(row["shares"]) > 0
+
+    off_row = off[off["symbol"] == "601857.SH"].iloc[0]
+    assert "macro_breadth_thrust" not in off_row["detail_reason"]["dimension_signals"]
+    for col in ("action", "target_weight", "target_shares", "delta_shares", "shares", "price"):
+        assert row[col] == off_row[col], f"{col} moved when only the thrust label changed"
+
+
+def test_partial_leg_attribution_keeps_residual_thrust(
+    tmp_path, patched_weights, patched_blend_legs
+):
+    """(c) ONE non-zero leg is real attribution: residual thrust is preserved.
+
+    `chan_three_type` holds 10% of the name while `chan_four_state` explicitly
+    zeroes it. The blend targets 30%, so 10% is leg-attributed and the 20%
+    residual stays a genuine thrust deployment -- and the incumbent marker must
+    NOT fire.
+    """
+    patched_blend_legs(
+        {
+            "chan_four_state": _LEG_ZERO_BOOK,
+            "chan_three_type": {"600000.SH": 0.0, "601857.SH": 0.10, "BIL": 0.0},
+        }
+    )
+    on, off = _run_thrust_pair(
+        tmp_path,
+        patched_weights,
+        holdings={"601857.SH": 0.10},
+        targets={"600000.SH": 0.0, "601857.SH": 0.30, "BIL": 0.70},
+        tag="partial",
+    )
+
+    row = on[on["symbol"] == "601857.SH"].iloc[0]
+    dim = row["detail_reason"]["dimension_signals"]
+    assert dim.get("macro_breadth_thrust") == pytest.approx(0.20, abs=1e-6)
+    assert "blend_only_incumbent" not in dim
+    # An attributed row keeps the LEG dict verbatim -- no fallback key is mixed in.
+    assert dim.get("chan_three_type") == pytest.approx(0.10, abs=1e-6)
+    assert dim.get("chan_four_state") == 0.0
+    assert "equal_weight" not in dim
+
+    off_row = off[off["symbol"] == "601857.SH"].iloc[0]
+    assert "macro_breadth_thrust" not in off_row["detail_reason"]["dimension_signals"]
+    for col in ("action", "target_weight", "target_shares", "delta_shares", "shares", "price"):
+        assert row[col] == off_row[col], f"{col} moved when only the thrust label changed"
+
+
+def test_cash_proxy_zero_leg_member_stays_out_of_both_buckets(
+    tmp_path, patched_weights, patched_blend_legs
+):
+    """(d) The CASH LEG carries NEITHER bucket, even as an explicit-zero member.
+
+    This is the 11-03 `BIL` mislabel (0.1192) reached through the leg dictionary:
+    the cash proxy is a legitimately-held symbol with legs that zero it, and the
+    blend holds it at its residual cash weight. Membership used to send it down
+    the residual branch with `sub_total_w == 0.0`, i.e. `macro_thrust_w` = the
+    full cash weight, labelled as a thrust buy.
+    """
+    patched_blend_legs(
+        {"chan_four_state": _LEG_ZERO_BOOK, "chan_three_type": _LEG_ZERO_BOOK}
+    )
+    on, off = _run_thrust_pair(
+        tmp_path,
+        patched_weights,
+        holdings={"601857.SH": 0.10},
+        targets={"600000.SH": 0.0, "601857.SH": 0.30, "BIL": 0.70},
+        tag="cash_leg",
+    )
+
+    cash_row = on[on["symbol"] == "BIL"].iloc[0]
+    cash_dim = cash_row["detail_reason"]["dimension_signals"]
+    assert "macro_breadth_thrust" not in cash_dim
+    assert "blend_only_incumbent" not in cash_dim
+    # The cash leg's book is untouched by the label: same sweep verdict and same
+    # arithmetic either way, and its leg zeros are still carried for the auditor.
+    assert cash_row["action"] in ("SWEEP_CASH", "RELEASE_CASH")
+    off_cash = off[off["symbol"] == "BIL"].iloc[0]
+    for col in ("action", "target_weight", "target_shares", "delta_shares", "trade_value"):
+        assert cash_row[col] == off_cash[col], f"{col} moved on the cash leg"
+    assert cash_dim == off_cash["detail_reason"]["dimension_signals"]
+    assert cash_dim.get("chan_four_state") == 0.0
+
+
+# ---------------------------------------------------------------------------
 # FIX 7 (2026-11-20 audit, second iteration) -- forced-exit live side channel
 # ---------------------------------------------------------------------------
 
