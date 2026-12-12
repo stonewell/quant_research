@@ -3257,7 +3257,17 @@ class ExecutionService:
         universe_key: Optional[str],
         exclude_dir: Optional[str] = None,
     ) -> Tuple[Dict[str, str], List[str]]:
-        """``(anchors, missing)`` -- first ARCHIVED session each held symbol was > 0.
+        """``(anchors, missing)`` -- start of each held symbol's CURRENT holding spell.
+
+        SEMANTICS: ``anchors[symbol]`` is the archived session, STRICTLY before ``as_of``,
+        of the most recent 0 -> >0 transition in that symbol's book -- i.e. the start of
+        the CURRENT holding spell, not the earliest-ever appearance of the symbol.  A name
+        that was sold and later re-bought is a NEW spell: keeping the stale pre-exit date
+        would let ``factor_mark / factor_anchor`` fold in every dividend paid while the
+        position was flat, crediting it with distributions it was never entitled to
+        (over-valuation).  Real evidence: ``601728.SH`` is held 2026-10-20..11-30, flat
+        2026-12-01..12-10, re-entered 2026-12-11 in the live archive; anchoring it to
+        2026-10-20 marks a fresh one-day old position as a three-month holding.
 
         WHY THIS EXISTS: the engine's total-return mark is
         ``shares x raw_close x (factor_mark / factor_anchor)``, and ``factor_hfq`` is
@@ -3270,9 +3280,33 @@ class ExecutionService:
         Resolution is deliberately reuse-only (no new path logic): `StorageManager`
         already owns the archive layout via `list_runs`, `_load_snapshot_holdings`
         (that session's pre-trade `holdings.json`) and `extract_post_run_holdings`
-        (fallback for pre-`holdings.json` archives).  Scanned oldest -> newest, so the
-        first hit IS the open date; every symbol is resolved independently (a book
-        built over several rounds gets per-name anchors).
+        (fallback for pre-`holdings.json` archives).  Scanned oldest -> newest, keeping a
+        per-symbol OPEN flag: ``held > 0`` opens a spell and records that session's date,
+        ``held == 0`` closes it and drops the anchor.  The resolution granularity is the
+        SESSION: the known books of one date are unioned, and only a session in which NO
+        known book holds the symbol ends the spell.  That is required, not cosmetic --
+        a sibling dir of the same date can carry an empty pre-trade book
+        (`2026-10-19/summary.json` declares `date=2026-10-20`), and sibling order inside a
+        date is write-time, not chronological, so replaying books one by one would let an
+        empty seed close a spell that never ended.  A key MISSING from a KNOWN book counts
+        as 0 -- that is exactly how the 2026-12-01..12-10 flat stretch of ``601728.SH`` is
+        recorded -- so a flat session is as informative as a held one and the WHOLE
+        pre-``as_of`` history must be walked; there is no early exit once every symbol has
+        an anchor (that shortcut is only sound for "earliest ever").  Every symbol is
+        resolved independently (a book built over several rounds gets per-name anchors).
+
+        An UNKNOWN book (both `_load_snapshot_holdings` and the legacy fallback return
+        None) says nothing about any symbol: the session is skipped WITHOUT closing any
+        spell, otherwise an unreadable snapshot would invent a sell.
+
+        DISCLOSED APPROXIMATION (legacy fallback only): `extract_post_run_holdings` may
+        return a TICKET-derived book, which is a ``next_open`` PLAN -- its
+        ``post_holdings.meta.json`` sidecar marks it ``source: "ticket"`` -- whose zeros are
+        targets, not fills.  A planned flat on a name that is in fact still held ENDS the
+        spell early, making the derived anchor LATER than the truth: a lower bound on the
+        dividend credit, the same safe direction as ``anchor_unavailable``.  It only
+        affects archives that carry no pre-trade `holdings.json`, which is why the
+        snapshot is always preferred.
 
         Best effort by design: an unreadable/empty archive yields ``({}, missing)`` and
         the engine reports ``anchor_unavailable`` -- never a guessed date.
@@ -3288,13 +3322,23 @@ class ExecutionService:
             logging.warning("[nav] 建仓日回溯失败（忽略，按裸价下限估值）：%s", exc)
             return {}, sorted(wanted)
 
-        # Oldest first: the FIRST observation of a symbol is its open date.
+        # Oldest first.  Order WITHIN a date is not trusted (see the union below), so the
+        # sort is by `date` alone -- exactly the pre-existing ordering.
         ordered = sorted(
             (r for r in runs if r.get("path") and r.get("date")),
             key=lambda r: str(r.get("date")),
         )
         exclude = os.path.abspath(exclude_dir) if exclude_dir else None
-        anchors: Dict[str, str] = {}
+        #: date -> symbols seen > 0 in ANY known book of that session.  A session is
+        #: UNIONED rather than replayed run-by-run because sibling dirs of one date are
+        #: not reliably in chronological order: the live archive's `2026-10-19/` carries
+        #: `summary.date=2026-10-20` (the as_of it was planned for) with an EMPTY pre-trade
+        #: book, and `_instance_sort_key` sorts it AFTER the real `2026-10-20/` book of the
+        #: same stamp -- replaying it last would close a spell that never ended and push
+        #: that name's anchor one day forward.  Positions in this archive are recorded
+        #: PRE-trade and A-shares are T+1, so "held on any known book of the day" is the
+        #: day's state; a FULLY flat session (every known book 0) still closes the spell.
+        held_by_date: Dict[str, set] = {}
         for run in ordered:
             run_path = str(run.get("path"))
             if exclude and os.path.abspath(run_path) == exclude:
@@ -3313,14 +3357,28 @@ class ExecutionService:
             snapshot = self.storage._load_snapshot_holdings(run_path)
             if snapshot is None:
                 snapshot = self.storage.extract_post_run_holdings(run_path)
-            if not snapshot:
+            if snapshot is None:
+                # UNKNOWN, not flat: no information about any symbol, so no spell may be
+                # closed here (a missing/unreadable snapshot must never read as "sold").
                 continue
             held = _shares_book(snapshot)
-            for symbol in wanted - set(anchors):
-                if held.get(symbol, 0) > 0:
-                    anchors[symbol] = date_val
-            if len(anchors) == len(wanted):
-                break
+            held_today = held_by_date.setdefault(date_val, set())
+            held_today.update(s for s in wanted if held.get(s, 0) > 0)
+        anchors: Dict[str, str] = {}
+        #: symbols currently inside an open holding spell (started, not yet closed)
+        open_spells: set = set()
+        for date_val in sorted(held_by_date):
+            held_today = held_by_date[date_val]
+            for symbol in wanted:
+                if symbol in held_today:
+                    if symbol not in open_spells:
+                        open_spells.add(symbol)
+                        anchors[symbol] = date_val
+                else:
+                    # A key missing from every known book of a KNOWN session is 0: the
+                    # position is flat, so the spell is over and any earlier anchor stale.
+                    open_spells.discard(symbol)
+                    anchors.pop(symbol, None)
         return anchors, sorted(wanted - set(anchors))
 
     @staticmethod

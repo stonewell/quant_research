@@ -1099,6 +1099,119 @@ def test_derive_anchors_never_uses_a_same_day_run_as_the_open_date(temp_workspac
     assert missing == ["TODAY"]
 
 
+def test_derive_anchors_uses_the_start_of_the_current_spell_after_a_flat_gap(
+    temp_workspace,
+):
+    """A re-entry starts a NEW spell; the stale pre-exit date must not survive.
+
+    Real evidence (live archive, ``chan_four_state_blend/custom_astock_202609_20_new``):
+    ``601728.SH`` is held on 2026-10-20, flat from 2026-12-01 through 2026-12-10 (the
+    key is simply ABSENT from those books), then re-entered on 2026-12-11.  Anchoring the
+    re-entry to 2026-10-20 would fold every dividend paid over the flat stretch into
+    ``factor_mark / factor_anchor``, i.e. credit shares the book did not own.
+
+    re-break: drop the spell state (restore "first ever appearance wins") and the anchor
+    goes back to day 1 while the position is one day old.
+    """
+    storage, _ = temp_workspace
+    service = ExecutionService(storage=storage)
+    _make_run(storage, "s1", "u1", "2026-12-06", holdings={"601728.SH": 2900})
+    _make_run(storage, "s1", "u1", "2026-12-08", holdings={})  # known-flat: spell ends
+    _make_run(storage, "s1", "u1", "2026-12-10", holdings={"601728.SH": 3700})
+
+    anchors, missing = service._derive_anchors(
+        {"601728.SH": 3700},
+        as_of="2026-12-11",
+        strategy_key="s1",
+        universe_key="u1",
+    )
+
+    assert anchors == {"601728.SH": "2026-12-10"}, "the CURRENT spell's first session"
+    assert missing == []
+
+
+def test_derive_anchors_does_not_drift_while_continuously_held(temp_workspace):
+    """Continuous holding keeps its original open date -- the state machine is inert.
+
+    The whole pre-``as_of`` history is walked now (no early exit), so a bug here would
+    show up as the anchor sliding forward to the last held session.
+    """
+    storage, _ = temp_workspace
+    service = ExecutionService(storage=storage)
+    for day in ("2026-12-01", "2026-12-02", "2026-12-03", "2026-12-04"):
+        _make_run(storage, "s1", "u1", day, holdings={"600660.SH": 400})
+
+    anchors, missing = service._derive_anchors(
+        {"600660.SH": 400},
+        as_of="2026-12-05",
+        strategy_key="s1",
+        universe_key="u1",
+    )
+
+    assert anchors == {"600660.SH": "2026-12-01"}, "no drift on a continuous hold"
+    assert missing == []
+
+
+def test_derive_anchors_unknown_book_does_not_close_a_spell(temp_workspace):
+    """A session with NO book at all is UNKNOWN, not flat: the spell must survive it.
+
+    ``{}`` (all cash) and ``None`` (no evidence) are deliberately different states --
+    reading the second as "sold" would end the spell and let the next readable book
+    re-open it, inventing a re-entry date (an over-valuation).
+
+    re-break: close the spell on an unknown book too (drop the ``is None`` guard and use
+    ``if not snapshot``) -- the anchor then moves forward to 2026-12-05.
+    """
+    storage, _ = temp_workspace
+    service = ExecutionService(storage=storage)
+    _make_run(storage, "s1", "u1", "2026-12-03", holdings={"601919.SH": 1600})
+    _make_run(storage, "s1", "u1", "2026-12-04")  # summary only: no book, no ticket
+    _make_run(storage, "s1", "u1", "2026-12-05", holdings={"601919.SH": 1600})
+
+    anchors, missing = service._derive_anchors(
+        {"601919.SH": 1600},
+        as_of="2026-12-06",
+        strategy_key="s1",
+        universe_key="u1",
+    )
+
+    assert anchors == {"601919.SH": "2026-12-03"}, "the unknown session closes nothing"
+    assert missing == []
+
+
+def test_derive_anchors_same_date_books_are_unioned_not_replayed_in_order(
+    temp_workspace,
+):
+    """A sibling dir of one date holding an EMPTY book must not end the spell.
+
+    Real evidence: ``2026-10-19/summary.json`` declares ``date=2026-10-20`` (the as_of it
+    was planned for) and its pre-trade book is ``{}`` -- it is the first-of-session seed of
+    the very same session whose ``2026-10-20/`` dir holds the book.  `list_runs` orders
+    those two by write time, so the empty one lands LAST and a book-by-book replay would
+    close a spell that never ended, pushing the anchor to the next day.
+
+    re-break: drop the per-date union and apply the state machine per book -- the anchor
+    moves to 2026-10-21.
+    """
+    storage, _ = temp_workspace
+    service = ExecutionService(storage=storage)
+    _make_run(
+        storage, "s1", "u1", "2026-10-19", holdings={}, summary={"date": "2026-10-20"}
+    )
+    _make_run(storage, "s1", "u1", "2026-10-20", holdings={"600660.SH": 400})
+    _make_run(storage, "s1", "u1", "2026-10-21", holdings={"600660.SH": 400})
+
+    anchors, missing = service._derive_anchors(
+        {"600660.SH": 400},
+        as_of="2026-10-22",
+        strategy_key="s1",
+        universe_key="u1",
+    )
+
+    assert anchors == {"600660.SH": "2026-10-20"}, "an empty sibling book is not an exit"
+    assert missing == []
+
+
 # --------------------------------------------------------------------------- #
 # 6. API: `latest_only` + `instance` are the only front-end contract changes
 # --------------------------------------------------------------------------- #
