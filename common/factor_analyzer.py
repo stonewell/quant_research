@@ -57,6 +57,66 @@ def compute_forward_returns(
     return result
 
 
+def _vectorized_spearman_rows(
+    x_arr: np.ndarray,
+    y_arr: np.ndarray,
+    *,
+    min_assets: int = 3,
+    constant_value: float = 0.0,
+    require_finite: bool = True,
+) -> np.ndarray:
+    """Compute row-wise Spearman rank correlations across columns of two 2D arrays.
+
+    Only rows with at least ``min_assets`` jointly valid entries are ranked
+    (using average ranks for ties via Cython-backed ``pandas.DataFrame.rank``).
+    Constant rows (zero rank variance) receive ``constant_value``; rows with
+    fewer than ``min_assets`` valid pairs receive ``np.nan``.
+    """
+    x = np.asarray(x_arr, dtype=np.float64)
+    y = np.asarray(y_arr, dtype=np.float64)
+    n_rows = x.shape[0]
+    out = np.full(n_rows, np.nan, dtype=np.float64)
+    if n_rows == 0 or x.ndim != 2 or x.shape[1] < min_assets:
+        return out
+
+    if require_finite:
+        valid = np.isfinite(x) & np.isfinite(y)
+    else:
+        valid = (~np.isnan(x)) & (~np.isnan(y))
+
+    n_valid = valid.sum(axis=1)
+    active = n_valid >= min_assets
+    if not active.any():
+        return out
+
+    va = valid[active]
+    na = n_valid[active].astype(np.float64)
+    xa = np.where(va, x[active], np.nan)
+    ya = np.where(va, y[active], np.nan)
+
+    rx = pd.DataFrame(xa, copy=False).rank(
+        axis=1, method="average", na_option="keep"
+    ).to_numpy(dtype=np.float64)
+    ry = pd.DataFrame(ya, copy=False).rank(
+        axis=1, method="average", na_option="keep"
+    ).to_numpy(dtype=np.float64)
+
+    mean_r = (0.5 * (na + 1.0))[:, None]
+    dx = np.where(va, rx - mean_r, 0.0)
+    dy = np.where(va, ry - mean_r, 0.0)
+
+    ss_x = np.einsum("ij,ij->i", dx, dx)
+    ss_y = np.einsum("ij,ij->i", dy, dy)
+    cov_xy = np.einsum("ij,ij->i", dx, dy)
+
+    denom = np.sqrt(ss_x * ss_y)
+    row_corr = np.full(na.shape[0], constant_value, dtype=np.float64)
+    non_const = denom > 1e-15
+    row_corr[non_const] = np.clip(cov_xy[non_const] / denom[non_const], -1.0, 1.0)
+    out[active] = row_corr
+    return out
+
+
 def compute_rank_ic(
     factor_df: pd.DataFrame,
     forward_returns_df: pd.DataFrame,
@@ -78,38 +138,32 @@ def compute_rank_ic(
     pd.Series:
         Daily Rank IC series indexed by DatetimeIndex.
     """
-    common_idx = factor_df.index.intersection(forward_returns_df.index)
-    common_cols = factor_df.columns.intersection(forward_returns_df.columns)
+    if (
+        factor_df.index.equals(forward_returns_df.index)
+        and factor_df.columns.equals(forward_returns_df.columns)
+    ):
+        common_idx = factor_df.index
+        common_cols = factor_df.columns
+        if len(common_idx) == 0 or len(common_cols) < min_assets:
+            return pd.Series(dtype=float, index=common_idx)
+        f_arr = factor_df.to_numpy(dtype=np.float64, copy=False)
+        r_arr = forward_returns_df.to_numpy(dtype=np.float64, copy=False)
+    else:
+        common_idx = factor_df.index.intersection(forward_returns_df.index)
+        common_cols = factor_df.columns.intersection(forward_returns_df.columns)
+        if len(common_idx) == 0 or len(common_cols) < min_assets:
+            return pd.Series(dtype=float, index=common_idx)
+        f_arr = factor_df.loc[common_idx, common_cols].to_numpy(dtype=np.float64, copy=False)
+        r_arr = forward_returns_df.loc[common_idx, common_cols].to_numpy(dtype=np.float64, copy=False)
 
-    if len(common_idx) == 0 or len(common_cols) < min_assets:
-        return pd.Series(dtype=float, index=common_idx)
-
-    f_sub = factor_df.loc[common_idx, common_cols]
-    r_sub = forward_returns_df.loc[common_idx, common_cols]
-
-    ic_values = []
-    for dt in common_idx:
-        f_row = f_sub.loc[dt]
-        r_row = r_sub.loc[dt]
-        valid_mask = f_row.notna() & r_row.notna() & np.isfinite(f_row) & np.isfinite(r_row)
-        n_valid = int(valid_mask.sum())
-
-        if n_valid < min_assets:
-            ic_values.append(np.nan)
-            continue
-
-        f_valid = f_row[valid_mask]
-        r_valid = r_row[valid_mask]
-
-        # Check for non-constant series
-        if f_valid.nunique() <= 1 or r_valid.nunique() <= 1:
-            ic_values.append(0.0)
-            continue
-
-        corr, _ = stats.spearmanr(f_valid, r_valid)
-        ic_values.append(float(corr) if np.isfinite(corr) else 0.0)
-
-    return pd.Series(ic_values, index=common_idx, name="rank_ic")
+    corr = _vectorized_spearman_rows(
+        f_arr,
+        r_arr,
+        min_assets=min_assets,
+        constant_value=0.0,
+        require_finite=True,
+    )
+    return pd.Series(corr, index=common_idx, name="rank_ic")
 
 
 def compute_factor_autocorrelation_half_life(
@@ -129,26 +183,22 @@ def compute_factor_autocorrelation_half_life(
     float:
         Estimated half-life in days (clipped to [0.0, 252.0]).
     """
-    if len(factor_df) < 2:
+    if len(factor_df) < 2 or factor_df.shape[1] < min_assets:
         return 0.0
 
-    rank_df = factor_df.rank(axis=1, pct=True)
-    rank_shifted = rank_df.shift(1)
-
-    daily_rhos = []
-    for i in range(1, len(rank_df)):
-        r_t = rank_df.iloc[i]
-        r_prev = rank_shifted.iloc[i]
-        valid = r_t.notna() & r_prev.notna() & np.isfinite(r_t) & np.isfinite(r_prev)
-        if valid.sum() >= min_assets:
-            corr, _ = stats.spearmanr(r_t[valid], r_prev[valid])
-            if np.isfinite(corr):
-                daily_rhos.append(corr)
-
-    if not daily_rhos:
+    arr = factor_df.to_numpy(dtype=np.float64, copy=False)
+    rhos = _vectorized_spearman_rows(
+        arr[1:],
+        arr[:-1],
+        min_assets=min_assets,
+        constant_value=np.nan,
+        require_finite=False,
+    )
+    finite_rhos = rhos[np.isfinite(rhos)]
+    if finite_rhos.size == 0:
         return 0.0
 
-    mean_rho1 = float(np.mean(daily_rhos))
+    mean_rho1 = float(np.mean(finite_rhos))
     if mean_rho1 <= 0.0:
         return 0.0
     if mean_rho1 >= 0.999:

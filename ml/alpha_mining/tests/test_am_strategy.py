@@ -2,7 +2,7 @@
 
 100% offline: uses synthetic universes and precomputed score panels only.
 Verifies sparse weights contract, explicit 0.0 for excluded symbols,
-semantic version == "1.1.0", and ZERO lightgbm import dependency.
+semantic version == "1.3.0", and ZERO lightgbm import dependency.
 """
 
 import builtins
@@ -54,7 +54,7 @@ def test_strategy_imports_without_lightgbm(monkeypatch):
     monkeypatch.setattr(builtins, "__import__", _block_lgb)
     try:
         mod = importlib.import_module("amine.strategy")
-        assert mod.AlphaMiningStrategy.version == "1.2.0"
+        assert mod.AlphaMiningStrategy.version == "1.3.0"
         assert "lightgbm" not in sys.modules
     finally:
         # Restore original module state cleanly
@@ -73,9 +73,9 @@ def test_strategy_sparse_weights_explicit_zeros_and_cadence():
     scores.iloc[10:] = [1.0, 2.0, 8.0, 10.0]    # top-2: D, C (A, B now excluded -> explicit 0.0)
 
     strat = AlphaMiningStrategy(score_panel=scores, top_n=2, rebalance_every=5, warmup=10)
-    assert strat.version == "1.2.0"
+    assert strat.version == "1.3.0"
     assert strat.warmup_bars() == 10
-    assert "AlphaMiningStrategy v1.2.0" in strat.explain_weights()
+    assert "AlphaMiningStrategy v1.3.0" in strat.explain_weights()
 
     weights = strat.generate_weights(universe)
     expected_rebal_pos = {2, 7, 12, 17}
@@ -239,3 +239,86 @@ def test_ml2_inv_vol_weighting_and_sector_cap():
     assert np.isclose(w_cap["A"] + w_cap["C"], 0.50, atol=1e-10)
     assert np.isclose(w_cap["B"], 0.50, atol=1e-10)
     assert w_cap["D"] == 0.0
+
+
+def test_ml10_max_single_weight_alone_and_joint_sector_cap():
+    """ML10: verify opt-in max_single_weight alone, jointly with max_sector_weight, and legacy parity."""
+    from amine.strategy import AlphaMiningStrategy
+
+    dates = pd.bdate_range("2023-01-02", periods=30)
+    rng = np.random.default_rng(11)
+    symbols = [f"S{i:02d}" for i in range(18)]
+    universe = {}
+    for i, sym in enumerate(symbols):
+        # Give S00/S01 much lower vol so inv_vol tries to overweight them well above 0.08
+        vol = 0.002 if i < 2 else 0.025
+        c = 100.0 * np.cumprod(1.0 + rng.normal(0.0, vol, size=len(dates)))
+        universe[sym] = pd.DataFrame(
+            {"Open": c, "High": c, "Low": c, "Close": c, "Volume": 1000.0}, index=dates
+        )
+
+    base_scores = np.linspace(18.0, 1.0, len(symbols))
+    scores = pd.DataFrame(
+        np.tile(base_scores, (len(dates), 1)), index=dates, columns=symbols, dtype=float
+    )
+    sector_groups = {sym: f"sec_{i % 4}" for i, sym in enumerate(symbols)}
+
+    # 1. Legacy parity when max_single_weight=None
+    w_legacy_a = AlphaMiningStrategy(
+        score_panel=scores, top_n=15, rebalance_every=10, weighting_mode="inv_vol"
+    ).generate_weights(universe)
+    w_legacy_b = AlphaMiningStrategy(
+        score_panel=scores,
+        top_n=15,
+        rebalance_every=10,
+        weighting_mode="inv_vol",
+        max_single_weight=None,
+    ).generate_weights(universe)
+    pd.testing.assert_frame_equal(w_legacy_a, w_legacy_b)
+    # Without cap, low-vol S00 exceeds 0.08
+    assert float(w_legacy_a.iloc[20]["S00"]) > 0.08
+
+    # 2. max_single_weight=0.08 alone (top_n=15 => 15 * 0.08 = 1.20 >= 1.0)
+    strat_single = AlphaMiningStrategy(
+        score_panel=scores,
+        top_n=15,
+        rebalance_every=10,
+        weighting_mode="inv_vol",
+        max_single_weight=0.08,
+    )
+    assert "max_single_weight=0.08" in strat_single.explain_weights()
+    w_single = strat_single.generate_weights(universe)
+    for pos in range(len(dates)):
+        row = w_single.iloc[pos]
+        if pos % 10 == 0:
+            assert row.notna().all()
+            assert float(row.max()) <= 0.08 + 1e-12
+            assert float(row.sum()) <= 1.0 + 1e-12
+            assert np.isclose(float(row.sum()), 1.0, atol=1e-9)
+            # Excluded symbols S15..S17 must be explicit 0.0
+            for ex in ("S15", "S16", "S17"):
+                assert row[ex] == 0.0
+        else:
+            assert row.isna().all()
+
+    # 3. Joint max_single_weight=0.08 + max_sector_weight=0.25
+    strat_joint = AlphaMiningStrategy(
+        score_panel=scores,
+        top_n=15,
+        rebalance_every=10,
+        weighting_mode="inv_vol",
+        max_single_weight=0.08,
+        max_sector_weight=0.25,
+        sector_groups=sector_groups,
+    )
+    w_joint = strat_joint.generate_weights(universe)
+    row20 = w_joint.iloc[20]
+    assert row20.notna().all()
+    assert float(row20.max()) <= 0.08 + 1e-12
+    assert float(row20.sum()) <= 1.0 + 1e-12
+    for sec in ("sec_0", "sec_1", "sec_2", "sec_3"):
+        sec_sum = float(sum(row20[s] for s in symbols if sector_groups[s] == sec))
+        assert sec_sum <= 0.25 + 1e-12
+    for ex in ("S15", "S16", "S17"):
+        assert row20[ex] == 0.0
+    assert w_joint.iloc[21].isna().all()

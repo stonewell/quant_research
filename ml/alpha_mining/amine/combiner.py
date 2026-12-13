@@ -23,7 +23,7 @@ Design Notes:
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
-from typing import Any, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import lightgbm as lgb
 import numpy as np
@@ -188,6 +188,8 @@ def prepare_long_dataset(
     asymmetric_long_only: bool = False,
     long_leg_weight_multiplier: float = 2.0,
     winsorize_mad: bool = True,
+    regime_context_df: Optional[pd.DataFrame] = None,
+    regime_interaction_cols: Optional[Sequence[str]] = None,
 ) -> Tuple[pd.DataFrame, List[str]]:
     """Build a ``(date, symbol)``-sorted long-format table for LightGBM.
 
@@ -255,6 +257,35 @@ def prepare_long_dataset(
                 long_df["sample_weight"] = np.empty(0, dtype=float)
     elif labels is not None:
         long_df["target"] = np.nan
+
+    if regime_context_df is not None and not regime_context_df.empty:
+        base_factor_names = list(feature_names)
+        extra_feature_names: List[str] = []
+        dts = pd.Index(long_df["date"]) if not long_df.empty else pd.Index([])
+        macro_col_map: Dict[str, str] = {}
+        for rcol in regime_context_df.columns:
+            mcol = f"macro_{rcol}"
+            if not long_df.empty:
+                long_df[mcol] = regime_context_df[rcol].reindex(dts).to_numpy(dtype=float)
+            else:
+                long_df[mcol] = np.empty(0, dtype=float)
+            macro_col_map[str(rcol)] = mcol
+            extra_feature_names.append(mcol)
+
+        if regime_interaction_cols:
+            inter_targets = [str(c) for c in regime_interaction_cols if str(c) in macro_col_map]
+            for fn in base_factor_names:
+                f_arr = long_df[fn].to_numpy(dtype=float) if not long_df.empty else np.empty(0, dtype=float)
+                for rcol in inter_targets:
+                    mcol = macro_col_map[rcol]
+                    icol = f"inter_{fn}_x_{rcol}"
+                    if not long_df.empty:
+                        long_df[icol] = f_arr * long_df[mcol].to_numpy(dtype=float)
+                    else:
+                        long_df[icol] = np.empty(0, dtype=float)
+                    extra_feature_names.append(icol)
+
+        feature_names = base_factor_names + extra_feature_names
 
     return long_df, feature_names
 
@@ -684,6 +715,8 @@ def fit_predict_holdout(
     embargo: int = 5,
     all_dates: Optional[pd.Index] = None,
     apply_lowdin: bool = False,
+    regime_context_df: Optional[pd.DataFrame] = None,
+    regime_interaction_cols: Optional[Sequence[str]] = None,
 ) -> HoldoutResult:
     """Fit native LightGBM on ``train_dates`` and predict on ``holdout_dates``.
 
@@ -735,6 +768,8 @@ def fit_predict_holdout(
         asymmetric_long_only=comb_cfg.asymmetric_long_only,
         long_leg_weight_multiplier=comb_cfg.long_leg_weight_multiplier,
         winsorize_mad=comb_cfg.winsorize_mad,
+        regime_context_df=regime_context_df,
+        regime_interaction_cols=regime_interaction_cols,
     )
     if train_df.empty:
         raise ValueError("Empty training set in fit_predict_holdout.")
@@ -748,6 +783,8 @@ def fit_predict_holdout(
         n_relevance_bins=comb_cfg.n_relevance_bins,
         require_label=False,
         winsorize_mad=comb_cfg.winsorize_mad,
+        regime_context_df=regime_context_df,
+        regime_interaction_cols=regime_interaction_cols,
     )
     if holdout_df.empty:
         raise ValueError("Empty holdout set in fit_predict_holdout.")

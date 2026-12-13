@@ -37,7 +37,7 @@ from common.allocation_templates import AllocationTemplate, _get_master_index
 class AlphaMiningStrategy(AllocationTemplate):
     """Equal-weight top-N cross-sectional allocation driven by a precomputed ML1 score panel."""
 
-    version: str = "1.2.0"
+    version: str = "1.3.0"
 
     def __init__(
         self,
@@ -48,6 +48,7 @@ class AlphaMiningStrategy(AllocationTemplate):
         exit_rank_n: Optional[int] = None,
         score_ema_span: Optional[int] = None,
         weighting_mode: str = "equal",
+        max_single_weight: Optional[float] = None,
         max_sector_weight: Optional[float] = None,
         sector_groups: Optional[Mapping[str, str]] = None,
         warmup: int = 0,
@@ -67,6 +68,10 @@ class AlphaMiningStrategy(AllocationTemplate):
             raise ValueError(
                 f"weighting_mode must be 'equal' or 'inv_vol', got {weighting_mode!r}"
             )
+        if max_single_weight is not None and not (0.0 < float(max_single_weight) <= 1.0):
+            raise ValueError(
+                f"max_single_weight must be in (0, 1], got {max_single_weight}"
+            )
         if max_sector_weight is not None and not (0.0 < float(max_sector_weight) <= 1.0):
             raise ValueError(
                 f"max_sector_weight must be in (0, 1], got {max_sector_weight}"
@@ -80,6 +85,9 @@ class AlphaMiningStrategy(AllocationTemplate):
         self.exit_rank_n = int(exit_rank_n) if exit_rank_n is not None else None
         self.score_ema_span = int(score_ema_span) if score_ema_span is not None else None
         self.weighting_mode = str(weighting_mode)
+        self.max_single_weight = (
+            float(max_single_weight) if max_single_weight is not None else None
+        )
         self.max_sector_weight = (
             float(max_sector_weight) if max_sector_weight is not None else None
         )
@@ -136,6 +144,10 @@ class AlphaMiningStrategy(AllocationTemplate):
         score_ema_span_raw = p.get("score_ema_span", self.score_ema_span)
         score_ema_span = int(score_ema_span_raw) if score_ema_span_raw is not None else None
         weighting_mode = str(p.get("weighting_mode", self.weighting_mode))
+        max_single_weight_raw = p.get("max_single_weight", self.max_single_weight)
+        max_single_weight = (
+            float(max_single_weight_raw) if max_single_weight_raw is not None else None
+        )
         max_sector_weight_raw = p.get("max_sector_weight", self.max_sector_weight)
         max_sector_weight = (
             float(max_sector_weight_raw) if max_sector_weight_raw is not None else None
@@ -153,6 +165,10 @@ class AlphaMiningStrategy(AllocationTemplate):
         if weighting_mode not in ("equal", "inv_vol"):
             raise ValueError(
                 f"weighting_mode must be 'equal' or 'inv_vol', got {weighting_mode!r}"
+            )
+        if max_single_weight is not None and not (0.0 < max_single_weight <= 1.0):
+            raise ValueError(
+                f"max_single_weight must be in (0, 1], got {max_single_weight}"
             )
         if max_sector_weight is not None and not (0.0 < max_sector_weight <= 1.0):
             raise ValueError(
@@ -268,7 +284,75 @@ class AlphaMiningStrategy(AllocationTemplate):
                 for c in chosen:
                     row_w[c] = alloc
 
-            if max_sector_weight is not None and len(chosen) > 0:
+            if max_single_weight is not None and len(chosen) > 0:
+                sec_map = {
+                    c: (
+                        str(sector_groups.get(symbols[c], symbols[c]))
+                        if sector_groups is not None
+                        else str(symbols[c])
+                    )
+                    for c in chosen
+                }
+                single_capped: set[int] = set()
+                sec_capped: set[str] = set()
+                for _ in range(30):
+                    changed = False
+                    for c in chosen:
+                        if row_w[c] > max_single_weight + 1e-12:
+                            row_w[c] = max_single_weight
+                            single_capped.add(c)
+                            changed = True
+                    if max_sector_weight is not None:
+                        sec_totals: Dict[str, float] = {}
+                        for c in chosen:
+                            sec_totals[sec_map[c]] = sec_totals.get(sec_map[c], 0.0) + float(row_w[c])
+                        for s, tot in sec_totals.items():
+                            if tot > max_sector_weight + 1e-12:
+                                sc = max_sector_weight / tot
+                                for c in chosen:
+                                    if sec_map[c] == s:
+                                        row_w[c] *= sc
+                                sec_capped.add(s)
+                                changed = True
+                    if not changed:
+                        break
+                    rem = 1.0 - float(sum(row_w[c] for c in chosen))
+                    if rem <= 1e-12:
+                        break
+                    free_cols = [
+                        c for c in chosen
+                        if c not in single_capped and sec_map[c] not in sec_capped
+                    ]
+                    if not free_cols:
+                        break
+                    free_sum = float(sum(row_w[c] for c in free_cols))
+                    if free_sum > 1e-12:
+                        for c in free_cols:
+                            row_w[c] += rem * (row_w[c] / free_sum)
+                    else:
+                        add = rem / float(len(free_cols))
+                        for c in free_cols:
+                            row_w[c] += add
+                # Final safety clamp guaranteeing single, sector, and total <= 1.0 invariants
+                for c in chosen:
+                    if row_w[c] > max_single_weight:
+                        row_w[c] = max_single_weight
+                if max_sector_weight is not None:
+                    sec_totals = {}
+                    for c in chosen:
+                        sec_totals[sec_map[c]] = sec_totals.get(sec_map[c], 0.0) + float(row_w[c])
+                    for s, tot in sec_totals.items():
+                        if tot > max_sector_weight + 1e-12:
+                            sc = max_sector_weight / tot
+                            for c in chosen:
+                                if sec_map[c] == s:
+                                    row_w[c] *= sc
+                row_sum = float(sum(row_w[c] for c in chosen))
+                if row_sum > 1.0 + 1e-12:
+                    inv_sum = 1.0 / row_sum
+                    for c in chosen:
+                        row_w[c] *= inv_sum
+            elif max_sector_weight is not None and len(chosen) > 0:
                 sec_map = {
                     c: (
                         str(sector_groups.get(symbols[c], symbols[c]))
@@ -279,7 +363,7 @@ class AlphaMiningStrategy(AllocationTemplate):
                 }
                 capped_secs: set[str] = set()
                 for _ in range(len(chosen) + 1):
-                    sec_totals: Dict[str, float] = {}
+                    sec_totals = {}
                     for c in chosen:
                         sec_totals[sec_map[c]] = sec_totals.get(sec_map[c], 0.0) + float(row_w[c])
                     over = [
@@ -318,12 +402,15 @@ class AlphaMiningStrategy(AllocationTemplate):
         weighting_mode = str(p.get("weighting_mode", self.weighting_mode))
         exit_rank_n = p.get("exit_rank_n", self.exit_rank_n)
         score_ema_span = p.get("score_ema_span", self.score_ema_span)
+        max_single_weight = p.get("max_single_weight", self.max_single_weight)
         max_sector_weight = p.get("max_sector_weight", self.max_sector_weight)
         extras = []
         if exit_rank_n is not None:
             extras.append(f"exit_rank_n={exit_rank_n}")
         if score_ema_span is not None:
             extras.append(f"score_ema_span={score_ema_span}")
+        if max_single_weight is not None:
+            extras.append(f"max_single_weight={max_single_weight}")
         if max_sector_weight is not None:
             extras.append(f"max_sector_weight={max_sector_weight}")
         extra_str = f" ({', '.join(extras)})" if extras else ""

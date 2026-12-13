@@ -31,6 +31,7 @@ Critical Safeguards:
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
@@ -38,6 +39,28 @@ import numpy as np
 import pandas as pd
 
 from common.alpha101_operators import (
+    _build_group_idx_list,
+    _np_cs_demean,
+    _np_cs_group_demean,
+    _np_cs_rank,
+    _np_cs_scale,
+    _np_cs_zscore,
+    _np_sigmoid,
+    _np_signed_log,
+    _np_signed_power,
+    _np_ts_argmax,
+    _np_ts_argmin,
+    _np_ts_corr,
+    _np_ts_cov,
+    _np_ts_decay_linear,
+    _np_ts_delay,
+    _np_ts_delta,
+    _np_ts_max,
+    _np_ts_mean,
+    _np_ts_min,
+    _np_ts_rank,
+    _np_ts_std,
+    _np_ts_sum,
     adv,
     cs_demean,
     cs_indneutralize,
@@ -66,7 +89,10 @@ from amine.config import DEFAULT_GP_WINDOWS, GPConfig
 from amine.fitness import (
     FitnessResult,
     SelectedFactor,
+    _FitnessContext,
+    _RankedPanel,
     evaluate_factor_fitness,
+    evaluate_factor_fitness_cached,
     select_top_k_factors,
 )
 
@@ -398,6 +424,59 @@ def build_terminals(
     return terminals, avail
 
 
+class _SubtreeLRUCache:
+    """Memory-bounded LRU cache for evaluated GP subtrees ``(values, valid_mask)``."""
+
+    def __init__(self, max_bytes: int = 256 * 1024 * 1024) -> None:
+        self.max_bytes = max(0, int(max_bytes))
+        self._cur_bytes = 0
+        self._store: OrderedDict[str, Tuple[np.ndarray, np.ndarray, int]] = OrderedDict()
+
+    def get(self, key: str) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+        entry = self._store.get(key)
+        if entry is None:
+            return None
+        self._store.move_to_end(key)
+        return entry[0], entry[1]
+
+    def put(self, key: str, value: Tuple[np.ndarray, np.ndarray]) -> None:
+        if self.max_bytes <= 0:
+            return
+        arr, mask = value
+        nbytes = int(arr.nbytes) + int(mask.nbytes)
+        if nbytes > self.max_bytes:
+            return
+        old = self._store.pop(key, None)
+        if old is not None:
+            self._cur_bytes -= old[2]
+        while self._store and (self._cur_bytes + nbytes > self.max_bytes):
+            _, evicted = self._store.popitem(last=False)
+            self._cur_bytes -= evicted[2]
+        self._store[key] = (arr, mask, nbytes)
+        self._cur_bytes += nbytes
+
+    def __len__(self) -> int:
+        return len(self._store)
+
+    @property
+    def current_bytes(self) -> int:
+        return self._cur_bytes
+
+
+def _sanitize_array(
+    arr: np.ndarray,
+    avail_arr: np.ndarray,
+    input_validity: Optional[np.ndarray] = None,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Map ±inf -> NaN, re-apply tradability mask and input validity mask."""
+    out = np.array(arr, dtype=np.float64, copy=True)
+    valid = np.isfinite(out) & avail_arr
+    if input_validity is not None:
+        valid = valid & input_validity
+    out[~valid] = np.nan
+    return out, valid
+
+
 def _sanitize_panel(
     df: pd.DataFrame,
     avail_arr: np.ndarray,
@@ -412,12 +491,121 @@ def _sanitize_panel(
     ``NaN`` so an operator's neutral fill (``cs_rank`` -> 0.5,
     ``cs_zscore`` -> 0.0) can never masquerade as a real percentile/value.
     """
-    arr = df.to_numpy(dtype=float, copy=True)
-    arr[~np.isfinite(arr)] = np.nan
-    arr[~avail_arr] = np.nan
-    if input_validity is not None:
-        arr[~input_validity] = np.nan
+    arr, _ = _sanitize_array(
+        df.to_numpy(dtype=np.float64, copy=False),
+        avail_arr,
+        input_validity=input_validity,
+    )
     return pd.DataFrame(arr, index=index, columns=columns)
+
+
+def _evaluate_node_numpy(
+    node: GPNode,
+    terminals_np: Mapping[str, np.ndarray],
+    avail_arr: np.ndarray,
+    *,
+    group_idx_list: Optional[List[np.ndarray]] = None,
+    subtree_cache: Optional[_SubtreeLRUCache] = None,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Pure-NumPy AST evaluator for all 28 standard operators in ``OPERATOR_TABLE``."""
+    term_masks: Dict[str, np.ndarray] = {}
+
+    def _eval(n: GPNode) -> Tuple[Any, Optional[np.ndarray]]:
+        if n.is_window():
+            return int(n.value), None  # type: ignore[arg-type]
+        if n.is_terminal():
+            name = str(n.value)
+            arr = terminals_np[name]
+            mask = term_masks.get(name)
+            if mask is None:
+                mask = np.isfinite(arr)
+                term_masks[name] = mask
+            return arr, mask
+
+        canon: Optional[str] = None
+        if subtree_cache is not None:
+            canon = n.canonical()
+            cached = subtree_cache.get(canon)
+            if cached is not None:
+                return cached
+
+        args: List[Any] = []
+        input_validity: Optional[np.ndarray] = None
+        for c in n.children:
+            val, mask = _eval(c)
+            args.append(val)
+            if mask is not None:
+                input_validity = mask if input_validity is None else (input_validity & mask)
+
+        op = n.op
+        if op == "ts_sum":
+            raw = _np_ts_sum(args[0], int(args[1]))
+        elif op == "ts_std":
+            raw = _np_ts_std(args[0], int(args[1]))
+        elif op == "ts_corr":
+            raw = _np_ts_corr(args[0], args[1], int(args[2]))
+        elif op == "ts_cov":
+            raw = _np_ts_cov(args[0], args[1], int(args[2]))
+        elif op == "ts_rank":
+            raw = _np_ts_rank(args[0], int(args[1]))
+        elif op == "ts_argmax":
+            raw = _np_ts_argmax(args[0], int(args[1]))
+        elif op == "ts_argmin":
+            raw = _np_ts_argmin(args[0], int(args[1]))
+        elif op == "ts_decay_linear":
+            raw = _np_ts_decay_linear(args[0], int(args[1]))
+        elif op == "cs_rank":
+            raw = _np_cs_rank(args[0])
+        elif op == "cs_demean":
+            raw = _np_cs_demean(args[0])
+        elif op == "cs_zscore":
+            raw = _np_cs_zscore(args[0])
+        elif op == "signed_power_half":
+            raw = _np_signed_power(args[0], 0.5)
+        elif op == "signed_power_sq":
+            raw = _np_signed_power(args[0], 2.0)
+        elif op == "ts_delay":
+            raw = _np_ts_delay(args[0], int(args[1]))
+        elif op == "ts_delta":
+            raw = _np_ts_delta(args[0], int(args[1]))
+        elif op == "ts_mean":
+            raw = _np_ts_mean(args[0], int(args[1]))
+        elif op == "ts_min":
+            raw = _np_ts_min(args[0], int(args[1]))
+        elif op == "ts_max":
+            raw = _np_ts_max(args[0], int(args[1]))
+        elif op == "cs_scale":
+            raw = _np_cs_scale(args[0], 1.0)
+        elif op == "cs_indneutralize":
+            raw = _np_cs_group_demean(args[0], group_idx_list)
+        elif op == "sigmoid":
+            raw = _np_sigmoid(args[0])
+        elif op == "signed_log":
+            raw = _np_signed_log(args[0])
+        elif op == "add":
+            raw = args[0] + args[1]
+        elif op == "sub":
+            raw = args[0] - args[1]
+        elif op == "mul":
+            raw = args[0] * args[1]
+        elif op == "div":
+            denom_ok = np.abs(args[1]) > 1e-12
+            with np.errstate(divide="ignore", invalid="ignore"):
+                raw = np.where(denom_ok, args[0] / np.where(denom_ok, args[1], 1.0), np.nan)
+        elif op == "neg":
+            raw = -args[0]
+        elif op == "abs":
+            raw = np.abs(args[0])
+        else:
+            raise KeyError(f"Unsupported operator for NumPy evaluation: {op!r}")
+
+        sanitized, valid = _sanitize_array(raw, avail_arr, input_validity=input_validity)
+        if subtree_cache is not None and canon is not None:
+            subtree_cache.put(canon, (sanitized, valid))
+        return sanitized, valid
+
+    arr, valid = _eval(node)
+    return arr, valid  # type: ignore[return-value]
 
 
 def evaluate_node(
@@ -436,10 +624,21 @@ def evaluate_node(
     cells whose contributing inputs were non-finite (e.g. ``volume`` NaN while
     ``close`` is finite).
     """
-    table = op_table if op_table is not None else OPERATOR_TABLE
-    avail_arr = availability_mask.to_numpy(dtype=bool)
+    avail_arr = availability_mask.to_numpy(dtype=bool, copy=False)
     index = availability_mask.index
     columns = availability_mask.columns
+
+    if op_table is None or op_table is OPERATOR_TABLE:
+        terminals_np = {
+            k: df.to_numpy(dtype=np.float64, copy=False)
+            for k, df in terminals.items()
+        }
+        arr, _ = _evaluate_node_numpy(
+            node, terminals_np, avail_arr, group_idx_list=None, subtree_cache=None
+        )
+        return pd.DataFrame(arr, index=index, columns=columns)
+
+    table = op_table
 
     def _eval(n: GPNode):
         """Return ``(panel_or_window, validity_mask_or_None)`` for ``n``."""
@@ -672,6 +871,7 @@ class _EvalCacheEntry:
     canonical: str
     result: FitnessResult
     oriented_panel: Optional[pd.DataFrame]
+    oriented_rp: Optional[_RankedPanel] = None
 
 
 class GPFactorMiner:
@@ -684,6 +884,7 @@ class GPFactorMiner:
         sector_groups: Optional[Dict[str, str]] = None,
     ) -> None:
         self.config = config if config is not None else GPConfig()
+        self._sector_groups = sector_groups
         base_terms = (
             DIMENSIONLESS_TERMINAL_NAMES
             if self.config.dimensionless_terminals_only
@@ -786,6 +987,24 @@ class GPFactorMiner:
         active_terminal_names = tuple(t for t in self.terminal_names if t in terminals)
         cache: Dict[str, _EvalCacheEntry] = {}
 
+        disc_index = avail_mask.index
+        disc_columns = avail_mask.columns
+        avail_arr = avail_mask.to_numpy(dtype=bool, copy=False)
+        terminals_np = {
+            k: df.to_numpy(dtype=np.float64, copy=False)
+            for k, df in terminals.items()
+        }
+        group_idx_list = _build_group_idx_list(disc_columns, self._sector_groups)
+        fitness_ctx = _FitnessContext.build(
+            disc_index,
+            disc_columns,
+            avail_arr,
+            fwd_disc,
+            library=lib_disc,
+            regime_weights=regime_weights,
+        )
+        subtree_cache = _SubtreeLRUCache(max_bytes=256 * 1024 * 1024)
+
         def _evaluate(node: GPNode) -> _EvalCacheEntry:
             canon = node.canonical()
             if canon in cache:
@@ -814,8 +1033,12 @@ class GPFactorMiner:
                 return entry
 
             try:
-                raw_panel = evaluate_node(
-                    node, terminals, avail_mask, op_table=self.op_table
+                raw_arr, _ = _evaluate_node_numpy(
+                    node,
+                    terminals_np,
+                    avail_arr,
+                    group_idx_list=group_idx_list,
+                    subtree_cache=subtree_cache,
                 )
             except Exception:  # noqa: BLE001
                 res = FitnessResult(
@@ -835,12 +1058,10 @@ class GPFactorMiner:
                 cache[canon] = entry
                 return entry
 
-            res = evaluate_factor_fitness(
-                raw_panel,
-                fwd_disc,
+            res, raw_rp = evaluate_factor_fitness_cached(
+                raw_arr,
+                fitness_ctx,
                 node_count=node.size(),
-                library=lib_disc,
-                availability_mask=avail_mask,
                 lambda_turnover=cfg.lambda_turnover,
                 lambda_corr=cfg.lambda_corr,
                 lambda_length=cfg.lambda_length,
@@ -850,10 +1071,26 @@ class GPFactorMiner:
                 max_nan_fraction=cfg.max_nan_fraction,
                 max_zero_std_fraction=cfg.max_zero_std_fraction,
                 holding_period=holding_period,
-                regime_weights=regime_weights,
             )
-            oriented = (raw_panel * res.sign) if np.isfinite(res.fitness) else None
-            entry = _EvalCacheEntry(node=node, canonical=canon, result=res, oriented_panel=oriented)
+            if np.isfinite(res.fitness):
+                oriented = pd.DataFrame(
+                    raw_arr * res.sign, index=disc_index, columns=disc_columns
+                )
+                oriented_rp = (
+                    (raw_rp if res.sign >= 0.0 else raw_rp.negated())
+                    if raw_rp is not None
+                    else None
+                )
+            else:
+                oriented = None
+                oriented_rp = None
+            entry = _EvalCacheEntry(
+                node=node,
+                canonical=canon,
+                result=res,
+                oriented_panel=oriented,
+                oriented_rp=oriented_rp,
+            )
             cache[canon] = entry
             return entry
 
@@ -928,11 +1165,14 @@ class GPFactorMiner:
 
         # Build deduplicated candidate list from cache
         candidates: List[SelectedFactor] = []
+        precomputed_ranks: Dict[int, _RankedPanel] = {}
         for idx, entry in enumerate(
             sorted(cache.values(), key=lambda e: (-e.result.fitness, e.canonical))
         ):
             if entry.oriented_panel is None or not np.isfinite(entry.result.fitness):
                 continue
+            if entry.oriented_rp is not None:
+                precomputed_ranks[id(entry.oriented_panel)] = entry.oriented_rp
             candidates.append(
                 SelectedFactor(
                     name=f"gp_{idx:03d}",
@@ -957,6 +1197,7 @@ class GPFactorMiner:
             min_discovery_t=cfg.min_discovery_t,
             sequential_residual=cfg.sequential_residual,
             require_half_sign_consistency=cfg.require_half_sign_consistency,
+            _precomputed_ranks=precomputed_ranks,
         )
         # Re-number accepted factors cleanly gp_00 .. gp_{K-1}
         for rank_idx, factor in enumerate(selected):
@@ -979,5 +1220,15 @@ class GPFactorMiner:
             intraday_5m_universe=intraday_5m_universe,
             dimensionless_terminals_only=self.config.dimensionless_terminals_only,
         )
-        raw = evaluate_node(node, terminals, avail_mask, op_table=self.op_table)
-        return raw * float(sign)
+        avail_arr = avail_mask.to_numpy(dtype=bool, copy=False)
+        terminals_np = {
+            k: df.to_numpy(dtype=np.float64, copy=False)
+            for k, df in terminals.items()
+        }
+        group_idx_list = _build_group_idx_list(avail_mask.columns, self._sector_groups)
+        raw_arr, _ = _evaluate_node_numpy(
+            node, terminals_np, avail_arr, group_idx_list=group_idx_list
+        )
+        return pd.DataFrame(
+            raw_arr * float(sign), index=avail_mask.index, columns=avail_mask.columns
+        )

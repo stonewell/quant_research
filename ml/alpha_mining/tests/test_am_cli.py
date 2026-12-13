@@ -86,7 +86,7 @@ def test_cli_end_to_end_synthetic_writes_report_and_oof(tmp_path):
     with open(report_path, "r", encoding="utf-8") as fh:
         report = json.load(fh)
 
-    assert report["strategy_version"] == "1.2.0"
+    assert report["strategy_version"] == "1.3.0"
     assert set(report["holdout_arms"].keys()) == {
         "lgbm_top_n",
         "equal_weight_universe",

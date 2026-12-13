@@ -365,6 +365,7 @@ class AlphaMiningConfig:
     exit_rank_n: Optional[int] = None
     score_ema_span: Optional[int] = None
     weighting_mode: str = "equal"
+    max_single_weight: Optional[float] = None
     max_sector_weight: Optional[float] = None
     china_trading: bool = False
     min_shares: int = 1
@@ -417,6 +418,10 @@ class AlphaMiningConfig:
         if self.weighting_mode not in ("equal", "inv_vol"):
             raise ValueError(
                 f"AlphaMiningConfig.weighting_mode must be 'equal' or 'inv_vol', got {self.weighting_mode!r}"
+            )
+        if self.max_single_weight is not None and not (0.0 < self.max_single_weight <= 1.0):
+            raise ValueError(
+                f"AlphaMiningConfig.max_single_weight must be in (0, 1], got {self.max_single_weight}"
             )
         if self.max_sector_weight is not None and not (0.0 < self.max_sector_weight <= 1.0):
             raise ValueError(

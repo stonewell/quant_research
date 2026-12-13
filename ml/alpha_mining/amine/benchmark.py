@@ -189,6 +189,7 @@ def _evaluate_arm(
     exit_rank_n: Optional[int] = None,
     score_ema_span: Optional[int] = None,
     weighting_mode: str = "equal",
+    max_single_weight: Optional[float] = None,
     max_sector_weight: Optional[float] = None,
     sector_groups: Optional[Mapping[str, str]] = None,
 ) -> Dict[str, Any]:
@@ -211,6 +212,7 @@ def _evaluate_arm(
         exit_rank_n=exit_rank_n,
         score_ema_span=score_ema_span,
         weighting_mode=weighting_mode,
+        max_single_weight=max_single_weight,
         max_sector_weight=max_sector_weight,
         sector_groups=sector_groups,
         name=arm_name,
@@ -607,6 +609,7 @@ def run_alpha_mining_benchmark(
         exit_rank_n=cfg.exit_rank_n,
         score_ema_span=cfg.score_ema_span,
         weighting_mode=cfg.weighting_mode,
+        max_single_weight=cfg.max_single_weight,
         max_sector_weight=cfg.max_sector_weight,
         sector_groups=resolved_sector_groups,
     )
@@ -846,6 +849,7 @@ def run_rolling_walkforward_benchmark(
         exit_rank_n=cfg.exit_rank_n,
         score_ema_span=cfg.score_ema_span,
         weighting_mode=cfg.weighting_mode,
+        max_single_weight=cfg.max_single_weight,
         max_sector_weight=cfg.max_sector_weight,
         sector_groups=resolved_sector_groups,
         name="alpha_mining_rolling_wf",
@@ -1075,6 +1079,7 @@ def run_conditional_cjm_benchmark(
             exit_rank_n=cfg.exit_rank_n,
             score_ema_span=cfg.score_ema_span,
             weighting_mode=cfg.weighting_mode,
+            max_single_weight=cfg.max_single_weight,
             max_sector_weight=cfg.max_sector_weight,
             sector_groups=resolved_sector_groups,
         )

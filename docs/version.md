@@ -9946,3 +9946,22 @@ ERS/因子口径、本文件以外文档。
 **测试**：新增 `pipeline/tests/test_live_peak_window_batch_start.py`（16 例）；17 个实盘夹具补种
 最小可读归档，断言未放宽。`pipeline/tests` 1889 passed / 1 skipped；
 `pipeline/research_strategy/tests` 694 passed / 1 xfailed；`web/livetrading/tests` 574 passed / 1 skipped。
+
+## 95. 2026-12-13 `ML10` Phase 2 拆分支 `opt-in` 落地：`AlphaMiningStrategy` `1.2.0 -> 1.3.0` 与非对称因果 CJM / 宏观交互扩展
+
+- **版本变更（Rule 7）**：
+  - `AlphaMiningStrategy.version`（`ml/alpha_mining/amine/strategy.py`）：**`1.2.0` → `1.3.0`**（向后兼容 `opt-in` 扩展，默认参数下与 `1.2.0` 逐位一致；零 `lightgbm` 导入依赖）。
+  - `BaseBlendAllocationStrategy.BASE_VERSION`（`pipeline/research/blend/blend_base.py`）：**未变更（保持 `3.4.0`）**；未触碰任何模块化 Blend 策略配置或 `strategy_dumps/*.json`。
+- **核心量化与工程改动（全部默认关闭 `opt-in`，零默认行为漂移）**：
+  1. **`ml/alpha_mining/amine/strategy.py`、`config.py`、`benchmark.py`（单票权重上限去脆弱化）**：
+     - 在 `AlphaMiningStrategy` 与 `AlphaMiningConfig` 新增 `max_single_weight: Optional[float] = None`（校验 `(0, 1]`），并在 `benchmark.py`（`_evaluate_arm`、`run_alpha_mining_benchmark`、`run_rolling_walkforward_benchmark`、`run_conditional_cjm_benchmark`）全链路透传。
+     - 当 `max_single_weight` 启用时，与 `max_sector_weight` 执行联合迭代封顶并施加终态安全钳制（`row_w[c] <= max_single_weight`、`sector_sum <= max_sector_weight`、`sum(row_w) <= 1.0`），严格遵守稀疏权重契约（非调仓日 `NaN`、剔除标的显式 `0.0`）；`max_single_weight=None` 时走原分支，与 `1.2.0` 逐位一致。同步更新 `explain_weights()`。
+  2. **`ml/alpha_mining/amine/regime_cjm.py`（非对称低滞后因果 CJM）**：
+     - 在 `OnlineCausalCJM`、`fit_causal_cjm`、`filter_regime_probs` 新增可选参数 `jump_penalty_up: Optional[float] = None`、`jump_penalty_down: Optional[float] = None`、`use_fast_slow_features: bool = False`、`volume_panel: Optional[pd.DataFrame] = None`，并新增 `extract_fast_slow_market_features()`（严格 `<= t` 计算 `trend_20_60`、`breadth_20`、`breadth_thrust_5d`、`vol_thrust_5_20`、`down_vol_ratio`、`cs_dispersion`）。默认参数下与原对称 CJM 逐位一致。
+  3. **`ml/alpha_mining/amine/combiner.py`（Stage-2 宏观条件交互特征）**：
+     - 在 `prepare_long_dataset` 与 `fit_predict_holdout` 新增可选 `regime_context_df: Optional[pd.DataFrame] = None` 与 `regime_interaction_cols: Optional[Sequence[str]] = None`，按交易日严格对齐并注入 `macro_<col>` 与 `inter_<fn>_x_<rcol>` 交互列；默认 `None` 时与原逻辑逐位一致。
+  4. **Rule-9 NO-GO 未入库项**：`A3_dual_horizon`（`SR=0.492`）与 `A4`/`A5` 稀疏 20 日调仓熊市门控（`-0.064 / -0.063` SR）依 Phase 1 实证（`docs/alpha_mining_enhancement_research.md` §十、`@review` `#31` `APPROVE`）否决入库。
+- **验证测试状态**：
+  - 同步更新 `ml/alpha_mining/tests/test_am_strategy.py`、`test_am_cli.py` 版本断言至 `1.3.0`，并新增 5 项 100% 离线单测（`test_regime_cjm.py`、`test_am_strategy.py`、`test_am_combiner.py`）。
+  - `cd ml/alpha_mining && uv run pytest tests -q`：**`74 passed`**（exit 0）。
+  - `pipeline/.venv` 跨环境隔离校验：`AlphaMiningStrategy.version == '1.3.0'` 且 `'lightgbm' not in sys.modules` → **`ISOLATION_OK`**。

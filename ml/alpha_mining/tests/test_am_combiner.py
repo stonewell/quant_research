@@ -337,3 +337,80 @@ def test_p3_bagging_seeds_determinism_and_parity():
     assert isinstance(hold3.booster, _BaggedLGBMBooster)
     assert len(hold3.booster.boosters) == 3
     assert np.isfinite(hold3.holdout_scores.to_numpy(dtype=float)).all()
+
+
+def test_ml10_regime_context_and_interaction_features_and_legacy_parity():
+    """ML10: verify macro_* + inter_* regime interaction features and regime_context_df=None parity."""
+    factors, labels = _make_factor_and_label_panels(n_dates=130, n_syms=10, seed=91)
+    dates = factors["f1"].index
+    train_d = dates[:90]
+    hold_d = dates[100:]
+
+    comb_cfg = CombinerConfig(
+        objective="huber",
+        max_depth=3,
+        num_leaves=7,
+        lambda_l2=5.0,
+        feature_fraction=0.9,
+        min_child_samples=5,
+        num_boost_round=25,
+        seed=42,
+    )
+
+    # 1. Legacy parity when regime_context_df=None
+    hold_base_a = fit_predict_holdout(
+        factors,
+        labels,
+        train_dates=train_d,
+        holdout_dates=hold_d,
+        combiner_config=comb_cfg,
+        h=6,
+        embargo=3,
+        all_dates=dates,
+    )
+    hold_base_b = fit_predict_holdout(
+        factors,
+        labels,
+        train_dates=train_d,
+        holdout_dates=hold_d,
+        combiner_config=comb_cfg,
+        h=6,
+        embargo=3,
+        all_dates=dates,
+        regime_context_df=None,
+        regime_interaction_cols=None,
+    )
+    pd.testing.assert_frame_equal(hold_base_a.holdout_scores, hold_base_b.holdout_scores)
+
+    # 2. With causal regime_context_df + regime_interaction_cols
+    rng = np.random.default_rng(91)
+    regime_df = pd.DataFrame(
+        {
+            "p_bear_asym": np.clip(np.linspace(0.1, 0.9, len(dates)) + rng.normal(0.0, 0.05, len(dates)), 0.0, 1.0),
+            "down_vol_ratio": np.clip(1.0 + rng.normal(0.0, 0.2, len(dates)), 0.3, 2.5),
+        },
+        index=dates,
+        dtype=float,
+    )
+    hold_reg = fit_predict_holdout(
+        factors,
+        labels,
+        train_dates=train_d,
+        holdout_dates=hold_d,
+        combiner_config=comb_cfg,
+        h=6,
+        embargo=3,
+        all_dates=dates,
+        regime_context_df=regime_df,
+        regime_interaction_cols=("p_bear_asym",),
+    )
+
+    assert hold_reg.holdout_scores.shape == (len(hold_d), 10)
+    assert np.isfinite(hold_reg.holdout_scores.to_numpy(dtype=float)).all()
+    assert "macro_p_bear_asym" in hold_reg.feature_names
+    assert "macro_down_vol_ratio" in hold_reg.feature_names
+    for fn in factors.keys():
+        inter_col = f"inter_{fn}_x_p_bear_asym"
+        assert inter_col in hold_reg.feature_names
+        assert inter_col in hold_reg.feature_importance
+    assert sum(hold_reg.feature_importance.values()) > 0.0
